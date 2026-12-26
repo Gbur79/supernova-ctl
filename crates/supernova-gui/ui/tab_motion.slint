@@ -1,0 +1,313 @@
+// Tab 4: Motion / Gyroscope — Live IMU stacked waveform (PingPongRgbCanvas <= 760x300,
+// 3 continuous polylines LineCap::Butt / LineJoin::Bevel) + full 0x04/0x01–0x04 config.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    ActionButton,
+    BlueprintPanel,
+    Card,
+    KpiTile,
+    LabeledSliderRow,
+    ResponseCurvePanel,
+    SegmentButton,
+    StatusPill,
+    ToggleSwitch,
+} from "widgets.slint";
+
+export component TabMotion inherits HorizontalLayout {
+    in property <string> hz-text: "0 Hz";
+    in property <image> imu-image;
+    in property <string> accel-text: "0, 0, 0";
+    in property <string> gyro-text: "0, 0, 0";
+
+    // Motion Mapping (0x04/0x03–0x04)
+    in property <int> mode: 0;              // 0=Off, 1=LS, 2=RS, 3=Key, 4=Mouse
+    in property <int> sensor-type: 0;       // 0=Shooting (Gyro), 1=Racing (Accel)
+    in property <int> shooting-mode: 0;     // 0=YZ, 1=XY, 2=XYZ
+    in property <int> trigger-mode: 0;      // 0=Off, 1=OneShot, 2=Hold, 3=AlwaysOn
+    in property <int> sens-x: 50;
+    in property <int> sens-y: 50;
+    in property <int> cross-angle: 40;
+    in property <int> output-range: 40;
+    in property <bool> invert-x: false;
+    in property <bool> invert-y: false;
+    in property <string> activation-key-label: "None (0x00)";
+
+    // Motion Curve (0x04/0x01–0x02)
+    in property <int> axis-ratio: 50;
+    in property <int> dz-begin: 0;
+    in property <int> dz-end: 100;
+    in property <int> anti-dz-begin: 0;
+    in property <int> anti-dz-end: 100;
+    in property <image> curve-image;
+    in property <int> curve-type: 0;
+    in property <int> curvature: 50;
+    in property <int> p1-x: 30;
+    in property <int> p1-y: 30;
+    in property <int> p2-x: 50;
+    in property <int> p2-y: 50;
+    in property <int> p3-x: 70;
+    in property <int> p3-y: 70;
+
+    callback imu-resized(length, length);
+    callback mode-changed(int);
+    callback sensor-type-changed(int);
+    callback shooting-mode-changed(int);
+    callback trigger-mode-changed(int);
+    callback activation-key-step(int);
+    callback mapping-slider(int, int);      // 0=sens_x, 1=sens_y, 2=cross, 3=out_range, 4=axis_ratio
+    callback invert-toggled(int, bool);     // 0=invert_x, 1=invert_y
+    callback dz-changed(int, int);          // 0..3
+    callback preset-selected(int);
+    callback curve-pointer(float, float, bool);
+    callback curvature-changed(int);
+    callback curve-resized(length, length);
+    callback apply-motion();
+
+    spacing: 12px;
+
+    // LEFT COLUMN — Live IMU Waveform Plot (<= 760x300 PingPongRgbCanvas)
+    BlueprintPanel {
+        horizontal-stretch: 1.1;
+        vertical-stretch: 1;
+
+        HorizontalLayout {
+            height: 28px;
+            vertical-stretch: 0;
+            spacing: 8px;
+            Text {
+                text: "LIVE IMU TELEMETRY";
+                font-size: Theme.fs-title;
+                font-weight: 600;
+                letter-spacing: 0.4px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+            VerticalLayout { alignment: center; StatusPill { text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+            VerticalLayout { alignment: center; StatusPill { text: "0x04/0x01–04"; fg: Theme.text-label; } }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            VerticalLayout { alignment: center; StatusPill { text: "X"; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+            VerticalLayout { alignment: center; StatusPill { text: "Y"; fg: Theme.green; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.5); } }
+            VerticalLayout { alignment: center; StatusPill { text: "Z"; fg: #D8B4FE; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
+        }
+
+        // Stacked Gyro (top) + Accel (bottom) plot capped at 760x300 physical pixels
+        imu-area := Rectangle {
+            vertical-stretch: 0;
+            height: 300px;
+            background: transparent;
+
+            property <length> plot-w: max(240px, min(760px, self.width));
+            property <length> plot-h: max(180px, min(300px, self.height));
+
+            init => { root.imu-resized(self.plot-w, self.plot-h); }
+            changed width => { root.imu-resized(self.plot-w, self.plot-h); }
+            changed height => { root.imu-resized(self.plot-w, self.plot-h); }
+
+            Image {
+                x: (parent.width - parent.plot-w) / 2;
+                y: (parent.height - parent.plot-h) / 2;
+                width: parent.plot-w;
+                height: parent.plot-h;
+                source: root.imu-image;
+                image-fit: fill;
+            }
+
+            Text {
+                x: (parent.width - parent.plot-w) / 2 + 18px;
+                y: (parent.height - parent.plot-h) / 2 + 14px;
+                text: "GYRO (X / Y / Z)";
+                font-size: Theme.fs-meta;
+                font-family: Theme.font-mono;
+                color: Theme.text-muted;
+            }
+            Text {
+                x: (parent.width - parent.plot-w) / 2 + 18px;
+                y: (parent.height - parent.plot-h) / 2 + parent.plot-h * 0.5 + 12px;
+                text: "ACCEL (X / Y / Z • ~4096 LSB/g)";
+                font-size: Theme.fs-meta;
+                font-family: Theme.font-mono;
+                color: Theme.text-muted;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            vertical-stretch: 0;
+            KpiTile { title: "GYRO (X, Y, Z)"; value: root.gyro-text; sub: "0x0A/0x03 live i16 BE"; value-color: Theme.purple; }
+            KpiTile { title: "ACCEL (X, Y, Z)"; value: root.accel-text; sub: "0x0A/0x03 live i16 BE"; value-color: Theme.accent; }
+        }
+
+        Card {
+            vertical-stretch: 0;
+            Text { text: "Gyro Calibration Note (T4NPro)"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+            Text {
+                text: "GameSir Connect v1.17.12 does not expose software gyro calibration UI for T4NPro (0x0A/0x08 status = 0x01). Place the controller flat on a level surface for hardware rest calibration, or tune Deadzone / Sensitivity on the right.";
+                font-size: Theme.fs-body;
+                color: Theme.text-label;
+                wrap: word-wrap;
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+
+    // RIGHT COLUMN — Motion Mapping + Response Curve
+    ScrollView {
+        horizontal-stretch: 1.0;
+        vertical-stretch: 1;
+        min-width: 590px;
+        max-width: 680px;
+
+        VerticalLayout {
+            spacing: 12px;
+            padding-right: 6px;
+            alignment: start;
+
+            Card {
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    height: 26px;
+                    vertical-stretch: 0;
+                    spacing: 8px;
+                    Text { text: "MOTION MAPPING"; font-size: Theme.fs-title; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center; StatusPill { text: "0x04/0x03–04"; fg: Theme.text-label; } }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    Text { width: Theme.row-label-w; text: "Output Mode"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        VerticalLayout { alignment: center; SegmentButton { text: "Off"; selected: root.mode == 0; btn-height: 24px; clicked => { root.mode-changed(0); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "LS"; selected: root.mode == 1; btn-height: 24px; clicked => { root.mode-changed(1); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "RS"; selected: root.mode == 2; btn-height: 24px; clicked => { root.mode-changed(2); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "Key"; selected: root.mode == 3; btn-height: 24px; clicked => { root.mode-changed(3); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "Mouse"; selected: root.mode == 4; btn-height: 24px; clicked => { root.mode-changed(4); } } }
+                    }
+                    Text { width: Theme.row-value-w; text: root.mode == 0 ? "Off" : "On"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: root.mode == 0 ? Theme.text-muted : Theme.accent; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    Text { width: Theme.row-label-w; text: "Sensor Type"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        VerticalLayout { alignment: center; SegmentButton { text: "Shooting (Gyro)"; selected: root.sensor-type == 0; btn-height: 24px; clicked => { root.sensor-type-changed(0); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "Racing (Accel)"; selected: root.sensor-type == 1; btn-height: 24px; clicked => { root.sensor-type-changed(1); } } }
+                    }
+                    Text { width: Theme.row-value-w; text: root.sensor-type == 1 ? "Accel" : "Gyro"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    Text { width: Theme.row-label-w; text: "Shooting Axes"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        VerticalLayout { alignment: center; SegmentButton { text: "YZ (Pitch+Yaw)"; selected: root.shooting-mode == 0; btn-height: 24px; clicked => { root.shooting-mode-changed(0); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "XY"; selected: root.shooting-mode == 1; btn-height: 24px; clicked => { root.shooting-mode-changed(1); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "XYZ"; selected: root.shooting-mode == 2; btn-height: 24px; clicked => { root.shooting-mode-changed(2); } } }
+                    }
+                    Text { width: Theme.row-value-w; text: root.shooting-mode == 0 ? "YZ" : (root.shooting-mode == 1 ? "XY" : "XYZ"); font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    Text { width: Theme.row-label-w; text: "Trigger Mode"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        VerticalLayout { alignment: center; SegmentButton { text: "Off"; selected: root.trigger-mode == 0; btn-height: 24px; clicked => { root.trigger-mode-changed(0); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "Once"; selected: root.trigger-mode == 1; btn-height: 24px; clicked => { root.trigger-mode-changed(1); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "Hold"; selected: root.trigger-mode == 2; btn-height: 24px; clicked => { root.trigger-mode-changed(2); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "Always"; selected: root.trigger-mode == 3; btn-height: 24px; clicked => { root.trigger-mode-changed(3); } } }
+                    }
+                    Text { width: Theme.row-value-w; text: ""; }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    Text { width: Theme.row-label-w; text: "Activation Key"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        VerticalLayout { alignment: center; ActionButton { text: "◀"; btn-height: 24px; clicked => { root.activation-key-step(-1); } } }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 24px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.bg-well;
+                            Text { text: root.activation-key-label; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        VerticalLayout { alignment: center; ActionButton { text: "▶"; btn-height: 24px; clicked => { root.activation-key-step(1); } } }
+                    }
+                    Text { width: Theme.row-value-w; text: ""; }
+                }
+
+                LabeledSliderRow { label: "Sensitivity X"; value: root.sens-x; min-value: 0; max-value: 100; suffix: ""; changed(v) => { root.mapping-slider(0, v); } }
+                LabeledSliderRow { label: "Sensitivity Y"; value: root.sens-y; min-value: 0; max-value: 100; suffix: ""; changed(v) => { root.mapping-slider(1, v); } }
+                LabeledSliderRow { label: "Cross Angle"; value: root.cross-angle; min-value: 0; max-value: 100; suffix: ""; changed(v) => { root.mapping-slider(2, v); } }
+                LabeledSliderRow { label: "Output Range"; value: root.output-range; min-value: 0; max-value: 100; suffix: ""; changed(v) => { root.mapping-slider(3, v); } }
+                LabeledSliderRow { label: "Axis Ratio"; value: root.axis-ratio; min-value: 0; max-value: 100; suffix: ""; changed(v) => { root.mapping-slider(4, v); } }
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 16px;
+                    VerticalLayout { alignment: center; ToggleSwitch { label: "Invert X"; checked: root.invert-x; toggled(b) => { root.invert-toggled(0, b); } } }
+                    VerticalLayout { alignment: center; ToggleSwitch { label: "Invert Y"; checked: root.invert-y; toggled(b) => { root.invert-toggled(1, b); } } }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+            }
+
+            Card {
+                vertical-stretch: 0;
+                HorizontalLayout {
+                    height: 24px;
+                    vertical-stretch: 0;
+                    spacing: 8px;
+                    Text { text: "MOTION DEADZONES"; font-size: Theme.fs-title; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center; StatusPill { text: "0x04/0x01–02"; fg: Theme.text-label; } }
+                }
+                LabeledSliderRow { label: "Deadzone Begin"; value: root.dz-begin; min-value: 0; max-value: 99; suffix: "%"; fill-color: Theme.amber; changed(v) => { root.dz-changed(0, v); } }
+                LabeledSliderRow { label: "Deadzone End"; value: root.dz-end; min-value: 1; max-value: 100; suffix: "%"; fill-color: Theme.amber; changed(v) => { root.dz-changed(1, v); } }
+                LabeledSliderRow { label: "Anti-DZ Begin"; value: root.anti-dz-begin; min-value: 0; max-value: 99; suffix: "%"; changed(v) => { root.dz-changed(2, v); } }
+                LabeledSliderRow { label: "Anti-DZ End"; value: root.anti-dz-end; min-value: 1; max-value: 100; suffix: "%"; changed(v) => { root.dz-changed(3, v); } }
+            }
+
+            Card {
+                vertical-stretch: 0;
+                ResponseCurvePanel {
+                    curve-image: root.curve-image;
+                    curve-type: root.curve-type;
+                    curvature: root.curvature;
+                    p1-x: root.p1-x; p1-y: root.p1-y;
+                    p2-x: root.p2-x; p2-y: root.p2-y;
+                    p3-x: root.p3-x; p3-y: root.p3-y;
+                    apply-label: "Apply Motion to RAM";
+                    preset-selected(t) => { root.preset-selected(t); }
+                    curve-pointer(nx, ny, d) => { root.curve-pointer(nx, ny, d); }
+                    curvature-changed(v) => { root.curvature-changed(v); }
+                    plot-resized(w, h) => { root.curve-resized(w, h); }
+                    apply-clicked => { root.apply-motion(); }
+                }
+            }
+        }
+    }
+}

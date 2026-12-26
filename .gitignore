@@ -1,0 +1,15 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Local captures, backups & scratch files
+*_backup.json
+*-backup.json
+*.backup.json
+*.pcapng
+*.log
+*.ppm
+*.tmp
+*_spec*.md
+devices.toml
+config.env

@@ -1,0 +1,56 @@
+# Maintainer: Replace with maintainer name and email before AUR submission
+pkgname=supernova-ctl
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Linux configurator (CLI, ZERO-GL Slint GUI, and SNI tray) for the GameSir Super Nova (T4NPro) controller'
+arch=('x86_64')
+url='https://github.com/Gbur79/supernova-ctl'
+license=('MIT')
+depends=('fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxkbcommon')
+makedepends=('cargo')
+optdepends=(
+    'wayland: Wayland display server support'
+    'libx11: X11 display server support'
+    'systemd: udev uaccess non-root hidraw permissions'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    export CARGO_TARGET_DIR=target
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$srcdir=/usr/src/debug/$pkgname"
+    cargo build --frozen --release -p supernova-cli -p supernova-gui -p supernova-tray
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen -p supernova-core -p supernova-cli -p supernova-gui -p supernova-tray
+    local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so|libdrm\.so'
+    for bin in supernova-ctl supernova-gui supernova-tray; do
+        ! LC_ALL=C ldd "target/release/$bin" | grep -qE "$gl_re"
+    done
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm755 target/release/supernova-ctl "$pkgdir/usr/bin/supernova-ctl"
+    install -Dm755 target/release/supernova-gui "$pkgdir/usr/bin/supernova-gui"
+    install -Dm755 target/release/supernova-tray "$pkgdir/usr/bin/supernova-tray"
+    install -Dm644 udev/70-gamesir-supernova.rules "$pkgdir/usr/lib/udev/rules.d/70-gamesir-supernova.rules"
+    install -Dm644 assets/supernova-gui.desktop "$pkgdir/usr/share/applications/supernova-gui.desktop"
+    install -Dm644 assets/supernova-tray.desktop "$pkgdir/usr/share/applications/supernova-tray.desktop"
+    install -Dm644 assets/supernova-gui.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/supernova-gui.svg"
+    if [[ -f LICENSE ]]; then
+        install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    fi
+}

@@ -1,0 +1,8 @@
+# GameSir Super Nova (Dongle 2.4GHz 3537:103e & Wired USB-C 3537:100e)
+# Grant logged-in desktop user access to hidraw nodes without sudo.
+# NOTE: filename must sort before 73-seat-late.rules so TAG+="uaccess" applies.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", ATTRS{idProduct}=="103e", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", ATTRS{idProduct}=="100e", MODE="0660", TAG+="uaccess"
+
+# Disable USB autosuspend for 2.4GHz dongle (prevents periodic disconnects).
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="3537", ATTR{idProduct}=="103e", ATTR{power/control}="on"

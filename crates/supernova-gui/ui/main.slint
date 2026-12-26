@@ -1,0 +1,1103 @@
+// Super Nova (T4NPro) — Slint ZERO-GL Blueprint HUD Shell (Phase 1–3)
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    ActionButton,
+    BlueprintPanel,
+    Card,
+    KpiTile,
+    StatusPill,
+    SupernovaStarLogo,
+    ToggleSwitch,
+} from "widgets.slint";
+import { ButtonOverlayState, MacroStepItem, QuickDockItem, TabButtons } from "tab_buttons.slint";
+import { TabSticks } from "tab_sticks.slint";
+import { TabTriggers } from "tab_triggers.slint";
+import { TabMotion } from "tab_motion.slint";
+import { TabPowerRgb } from "tab_power_rgb.slint";
+import { TabTester } from "tab_tester.slint";
+
+export { ButtonOverlayState, MacroStepItem, QuickDockItem }
+
+export struct BackupListItem {
+    file-name: string,
+    size-text: string,
+}
+
+export struct BackupDiffRow {
+    block: string,
+    before: string,
+    after: string,
+}
+
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 40px;
+    vertical-stretch: 0;
+    background: root.active ? Theme.accent-soft : (ta.has-hover ? Theme.bg-control.with-alpha(0.5) : transparent);
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: Theme.fs-label;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? Theme.text-primary : (ta.has-hover ? Theme.text-primary : Theme.text-label);
+            vertical-alignment: center;
+        }
+    }
+
+    // Active bottom indicator bar
+    if root.active: Rectangle {
+        x: 0;
+        y: parent.height - 2px;
+        width: parent.width;
+        height: 2px;
+        background: Theme.accent;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "supernova-gui — SUPER NOVA (T4NPro)";
+    icon: root.app-icon;
+    background: Theme.bg-app;
+    preferred-width: 1280px;
+    preferred-height: 860px;
+    min-width: 920px;
+    min-height: 620px;
+
+    in property <image> app-icon;
+
+    // Header & status properties
+    in property <bool> connected: false;
+    in property <bool> demo-mode: false;
+    in property <string> transport-pill: "Disconnected";
+    in property <string> pad-fw-pill: "FW —";
+    in property <string> dongle-fw-pill: "Dongle: N/A";
+    in property <bool> dongle-present: false;
+    in property <string> battery-pill: "Batt —";
+    in property <bool> battery-charging: false;
+    in property <string> poll-hz-pill: "125 Hz";
+    in property <bool> unsaved-changes: false;
+    in-out property <bool> auto-save: false;
+    in property <string> disconnect-reason: "";
+    in property <string> disconnect-hint: "";
+
+    // Navigation
+    in-out property <int> active-tab: 1;       // Start on 2. Sticks (Phase 2 centerpiece)
+    in property <int> stream-mode: 1;          // Preferred live mode: 0=Off, 1=Raw, 2=Mapped
+    in property <bool> stream-effective-active: false;
+    in property <string> stream-effective-text: "Stream: Off (idle)";
+    in property <string> live-hz-text: "0 Hz";
+    in property <string> last-op-text: "Starting worker…";
+    in property <bool> last-op-error: false;
+
+    // Device identity / Tester info
+    in property <string> pad-mac-text: "—";
+    in property <string> dongle-mac-text: "N/A (USB wired)";
+    in property <string> stick-cal-text: "—";
+    in property <string> gyro-cal-text: "—";
+    in property <string> pressed-buttons-text: "None";
+    in property <string> sticks-summary-text: "LS(128,128)  RS(128,128)";
+    in property <string> triggers-summary-text: "LT: 0   RT: 0";
+    in property <string> accel-text: "0, 0, 0";
+    in property <string> gyro-text: "0, 0, 0";
+    in property <string> total-samples-text: "0";
+    in property <[string]> raw-frames: [];
+
+    // Tab 0: 1. Buttons
+    in property <image> pad-base-image;
+    in property <string> pad-override-note: "";
+    in property <bool> btn-live-preview: false;
+    in property <int> btn-selected-id: 36;
+    in property <string> btn-selected-label: "L4";
+    in property <string> btn-selected-hex: "0x24";
+    in property <[ButtonOverlayState]> btn-overlays: [];
+    in property <[QuickDockItem]> btn-quick-dock: [];
+    in property <float> pad-ls-x: 0.0;
+    in property <float> pad-ls-y: 0.0;
+    in property <float> pad-rs-x: 0.0;
+    in property <float> pad-rs-y: 0.0;
+    in property <bool> pad-ls-pressed: false;
+    in property <bool> pad-rs-pressed: false;
+    in property <string> pad-ls-xy-text: "0, 0";
+    in property <string> pad-rs-xy-text: "0, 0";
+    in property <int> btn-map-mode: 1;
+    in property <int> btn-map-target-code: 36;
+    in property <string> btn-map-target-label: "L4 (0x24)";
+    in property <int> btn-map-kb-mod: 0;
+    in property <int> btn-map-turbo-hz: 0;
+    in property <bool> btn-map-toggle: false;
+    in property <string> btn-map-kind-text: "Default";
+    in property <int> dpad-type: 0;
+    in property <int> dpad-mode: 0;
+    in property <int> dpad-layout: 1;
+    in property <bool> dpad-smart-dock: true;
+    in property <bool> dpad-fast-trigger: true;
+    in property <int> macro-slot-key: 36;
+    in property <int> macro-trigger: 1;
+    in property <bool> macro-loop: false;
+    in property <int> macro-cycle-ms: 0;
+    in property <[MacroStepItem]> macro-steps: [];
+    in property <int> macro-new-btn-id: 1;
+    in property <string> macro-new-btn-label: "A";
+    in property <int> macro-new-start-ms: 0;
+    in property <int> macro-new-dur-ms: 96;
+
+    // Tab 2: Sticks
+    in property <int> stick-selected: 0;
+    in property <image> stick-radar-image;
+    in property <string> stick-pos-text: "X: 128  Y: 128";
+    in property <string> stick-circ-text: "—";
+    in property <string> stick-circ-sub: "Rotate outer rim";
+    in property <color> stick-circ-color: Theme.text-muted;
+    in property <string> stick-dz-kpi-text: "In: 5% / Out: 100%";
+    in property <string> stick-dz-kpi-sub: "0 / 128 pts";
+    in property <int> stick-shape: 1;
+    in property <int> stick-dz-begin: 5;
+    in property <int> stick-dz-end: 100;
+    in property <int> stick-anti-dz-begin: 0;
+    in property <int> stick-anti-dz-end: 100;
+    in property <image> stick-curve-image;
+    in property <int> stick-curve-type: 0;
+    in property <int> stick-curvature: 50;
+    in property <int> stick-p1-x: 30;
+    in property <int> stick-p1-y: 30;
+    in property <int> stick-p2-x: 50;
+    in property <int> stick-p2-y: 50;
+    in property <int> stick-p3-x: 70;
+    in property <int> stick-p3-y: 70;
+    in property <int> stick-axis-ratio: 50;
+    in property <int> stick-cross-angle: 100;
+    in property <bool> stick-invert-x: false;
+    in property <bool> stick-invert-y: false;
+    in property <int> stick-mouse-sens-x: 50;
+    in property <int> stick-mouse-sens-y: 50;
+    in property <bool> stick-mouse-invert-x: false;
+    in property <bool> stick-mouse-invert-y: false;
+
+    // Tab 3: Triggers
+    in property <int> trig-selected: 0;
+    in property <float> lt-norm: 0.0;
+    in property <float> rt-norm: 0.0;
+    in property <int> lt-raw: 0;
+    in property <int> rt-raw: 0;
+    in property <int> trig-dz-begin: 5;
+    in property <int> trig-dz-end: 95;
+    in property <int> trig-anti-dz-begin: 0;
+    in property <int> trig-anti-dz-end: 100;
+    in property <int> trig-hair-mode: 0;
+    in property <int> trig-hair-begin: 10;
+    in property <int> trig-hair-end: 20;
+    in property <image> trig-curve-image;
+    in property <int> trig-curve-type: 0;
+    in property <int> trig-curvature: 50;
+    in property <int> trig-p1-x: 30;
+    in property <int> trig-p1-y: 30;
+    in property <int> trig-p2-x: 50;
+    in property <int> trig-p2-y: 50;
+    in property <int> trig-p3-x: 70;
+    in property <int> trig-p3-y: 70;
+
+    // Tab 3: 4. Motion
+    in property <image> imu-image;
+    in property <int> motion-mode: 0;
+    in property <int> motion-sensor-type: 0;
+    in property <int> motion-shooting-mode: 0;
+    in property <int> motion-trigger-mode: 0;
+    in property <int> motion-sens-x: 50;
+    in property <int> motion-sens-y: 50;
+    in property <int> motion-cross-angle: 40;
+    in property <int> motion-output-range: 40;
+    in property <bool> motion-invert-x: false;
+    in property <bool> motion-invert-y: false;
+    in property <string> motion-key-label: "None (0x00)";
+    in property <int> motion-axis-ratio: 50;
+    in property <int> motion-dz-begin: 0;
+    in property <int> motion-dz-end: 100;
+    in property <int> motion-anti-dz-begin: 0;
+    in property <int> motion-anti-dz-end: 100;
+    in property <image> motion-curve-image;
+    in property <int> motion-curve-type: 0;
+    in property <int> motion-curvature: 50;
+    in property <int> motion-p1-x: 30;
+    in property <int> motion-p1-y: 30;
+    in property <int> motion-p2-x: 50;
+    in property <int> motion-p2-y: 50;
+    in property <int> motion-p3-x: 70;
+    in property <int> motion-p3-y: 70;
+
+    // Tab 4: 5. Power & RGB
+    in property <int> vib-left-grip: 75;
+    in property <int> vib-right-grip: 50;
+    in property <int> vib-left-trig-mode: 0;
+    in property <int> vib-right-trig-mode: 0;
+    in property <int> vib-left-trig-level: 75;
+    in property <int> vib-right-trig-level: 75;
+    in property <int> light-mode: 5;
+    in property <int> light-brightness: 50;
+    in property <int> light-speed: 50;
+    in property <int> rgb-zone-idx: 1;
+    in property <int> rgb-led-idx: 0;
+    in property <int> rgb-zone-led-count: 1;
+    in property <int> rgb-wire-hue: 0;
+    in property <string> rgb-wire-hue-deg-text: "0°";
+    in property <int> rgb-sat: 100;
+    in property <int> rgb-val: 50;
+    in property <color> rgb-swatch: Theme.accent;
+    in property <color> rgb-led0: #00D2FF;
+    in property <color> rgb-led1: #000000;
+    in property <color> rgb-led2: #000000;
+    in property <color> rgb-led3: #000000;
+
+    // Backup modal + diff preview
+    in-out property <bool> backup-modal-open: false;
+    in property <string> backup-dir-text: "";
+    in property <[BackupListItem]> backup-items: [];
+    in property <int> backup-selected-idx: -1;
+    in property <string> backup-preview-title: "";
+    in property <[BackupDiffRow]> backup-diff-rows: [];
+    in property <bool> backup-preview-ready: false;
+    in-out property <bool> backup-confirm-restore: false;
+
+    // Global callbacks
+    callback tab-changed(int);
+    callback set-stream-mode(int);
+    callback reconnect-clicked();
+    callback reload-clicked();
+    callback auto-save-toggled(bool);
+    callback save-to-pad-clicked();
+    callback toggle-backup-modal(bool);
+    callback save-backup-now();
+    callback backup-select-preview(int);
+    callback backup-restore-confirmed();
+
+    // Button / D-pad / Macro callbacks
+    callback btn-toggle-live(bool);
+    callback pad-builtin-ready(image, length, length);
+    callback pad-resized(length, length);
+    callback btn-select-key(int);
+    callback btn-map-mode-changed(int);
+    callback btn-map-target-step(int);
+    callback btn-map-target-reset();
+    callback btn-map-kb-mod-changed(int);
+    callback btn-map-turbo-changed(int);
+    callback btn-map-toggle-changed(bool);
+    callback btn-map-apply();
+    callback dpad-type-changed(int);
+    callback dpad-mode-changed(int);
+    callback dpad-layout-changed(int);
+    callback dpad-smart-dock-changed(bool);
+    callback dpad-fast-trigger-changed(bool);
+    callback dpad-apply();
+    callback macro-slot-changed(int);
+    callback macro-trigger-changed(int);
+    callback macro-loop-changed(bool);
+    callback macro-cycle-changed(int);
+    callback macro-new-btn-step(int);
+    callback macro-new-start-changed(int);
+    callback macro-new-dur-changed(int);
+    callback macro-add-step();
+    callback macro-remove-step(int);
+    callback macro-clear();
+    callback macro-apply();
+
+    // Motion callbacks
+    callback motion-imu-resized(length, length);
+    callback motion-mode-changed(int);
+    callback motion-sensor-type-changed(int);
+    callback motion-shooting-mode-changed(int);
+    callback motion-trigger-mode-changed(int);
+    callback motion-key-step(int);
+    callback motion-mapping-slider(int, int);
+    callback motion-invert-toggled(int, bool);
+    callback motion-dz-changed(int, int);
+    callback motion-preset-selected(int);
+    callback motion-curve-pointer(float, float, bool);
+    callback motion-curvature-changed(int);
+    callback motion-curve-resized(length, length);
+    callback motion-apply();
+
+    // Power & RGB callbacks
+    callback vib-changed(int, int);
+    callback vib-mode-changed(int, int);
+    callback vib-apply();
+    callback vib-test-pulse();
+    callback light-mode-changed(int);
+    callback light-param-changed(int, int);
+    callback light-param-apply();
+    callback rgb-zone-selected(int);
+    callback rgb-led-selected(int);
+    callback rgb-hsv-changed(int, int);
+    callback rgb-zone-apply();
+
+    // Tester callbacks
+    callback tester-clear-log();
+
+    // Stick callbacks
+    callback stick-select(int);
+    callback stick-reset-stats();
+    callback stick-shape-changed(int);
+    callback stick-dz-changed(int, int);
+    callback stick-preset-selected(int);
+    callback stick-curve-pointer(float, float, bool);
+    callback stick-curvature-changed(int);
+    callback stick-radar-resized(length);
+    callback stick-curve-resized(length, length);
+    callback stick-advanced-slider(int, int);
+    callback stick-advanced-toggle(int, bool);
+    callback stick-apply();
+
+    // Trigger callbacks
+    callback trig-select(int);
+    callback trig-dz-changed(int, int);
+    callback trig-hair-mode-changed(int);
+    callback trig-hair-changed(int, int);
+    callback trig-preset-selected(int);
+    callback trig-curve-pointer(float, float, bool);
+    callback trig-curvature-changed(int);
+    callback trig-curve-resized(length, length);
+    callback trig-apply();
+
+    VerticalLayout {
+        spacing: 0;
+
+        // 1. Persistent Top Header (56px, vertical-stretch: 0 — every item vertically centered)
+        Rectangle {
+            height: 56px;
+            vertical-stretch: 0;
+            background: Theme.bg-header;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: stretch;
+
+                // Connection dot
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: root.connected ? Theme.green : Theme.red;
+                    }
+                }
+
+                // Neutral Supernova Core star
+                VerticalLayout {
+                    alignment: center;
+                    SupernovaStarLogo { size: 26px; }
+                }
+
+                Text {
+                    text: "SUPER NOVA (T4NPro)";
+                    font-size: 14px;
+                    font-weight: 700;
+                    letter-spacing: 0.4px;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+
+                // Hardware transport and protocol pills
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: root.transport-pill;
+                        fg: root.connected ? Theme.accent : Theme.red;
+                        bg: root.connected ? Theme.accent-soft : Theme.red-soft;
+                        border-col: root.connected ? Theme.accent-mid : Theme.red.with-alpha(0.5);
+                    }
+                }
+                if root.demo-mode: VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: "DEMO";
+                        fg: Theme.purple;
+                        bg: Theme.purple-soft;
+                        border-col: Theme.purple.with-alpha(0.6);
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill { text: root.pad-fw-pill; fg: Theme.text-primary; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: root.dongle-fw-pill;
+                        fg: root.dongle-present ? Theme.accent : Theme.text-muted;
+                        bg: root.dongle-present ? Theme.accent-soft : Theme.bg-control;
+                        border-col: root.dongle-present ? Theme.accent-mid : Theme.border;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: root.battery-pill;
+                        fg: root.battery-charging ? Theme.green : Theme.text-label;
+                        bg: root.battery-charging ? Theme.green-soft : Theme.bg-control;
+                        border-col: root.battery-charging ? Theme.green.with-alpha(0.5) : Theme.border;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill { text: root.poll-hz-pill; fg: Theme.text-label; }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                // Global actions
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: "Backup / Restore";
+                        btn-height: 30px;
+                        clicked => { root.toggle-backup-modal(!root.backup-modal-open); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: "Reload";
+                        btn-height: 30px;
+                        enabled: root.connected;
+                        clicked => { root.reload-clicked(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToggleSwitch {
+                        label: "Auto-save (500 ms)";
+                        checked: root.auto-save;
+                        toggled(b) => {
+                            root.auto-save = b;
+                            root.auto-save-toggled(b);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: root.unsaved-changes ? "Save to Pad (0x08/03) *" : "Save to Pad (0x08/03)";
+                        primary: root.unsaved-changes && root.connected;
+                        active: !root.unsaved-changes && root.connected;
+                        enabled: root.connected;
+                        btn-height: 30px;
+                        clicked => { root.save-to-pad-clicked(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // 2. Navigation Tab Bar (40px, vertical-stretch: 0)
+        Rectangle {
+            height: 40px;
+            vertical-stretch: 0;
+            background: Theme.bg-header.darker(0.15);
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 4px;
+                alignment: stretch;
+
+                TabButton { label: "1. Buttons"; active: root.active-tab == 0; clicked => { root.active-tab = 0; root.tab-changed(0); } }
+                TabButton { label: "2. Sticks"; active: root.active-tab == 1; clicked => { root.active-tab = 1; root.tab-changed(1); } }
+                TabButton { label: "3. Triggers"; active: root.active-tab == 2; clicked => { root.active-tab = 2; root.tab-changed(2); } }
+                TabButton { label: "4. Motion"; active: root.active-tab == 3; clicked => { root.active-tab = 3; root.tab-changed(3); } }
+                TabButton { label: "5. Power & RGB"; active: root.active-tab == 4; clicked => { root.active-tab = 4; root.tab-changed(4); } }
+                TabButton { label: "6. Tester"; active: root.active-tab == 5; clicked => { root.active-tab = 5; root.tab-changed(5); } }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                if root.unsaved-changes: VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: "RAM unsaved";
+                        fg: Theme.amber;
+                        bg: Theme.amber-soft;
+                        border-col: Theme.amber.with-alpha(0.6);
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // 3. Main Content Area (vertical-stretch: 1)
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-app;
+
+            if !root.connected && root.disconnect-reason != "": VerticalLayout {
+                padding: 24px;
+                alignment: center;
+
+                Card {
+                    max-width: 560px;
+                    Text {
+                        text: "Controller Not Connected";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.red;
+                    }
+                    Text {
+                        text: root.disconnect-reason;
+                        font-size: Theme.fs-label;
+                        color: Theme.text-label;
+                        wrap: word-wrap;
+                    }
+                    if root.disconnect-hint != "": Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: Theme.radius-control;
+                        border-width: 1px;
+                        border-color: Theme.amber.with-alpha(0.6);
+                        background: Theme.amber-soft;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            VerticalLayout { alignment: center; StatusPill { text: "DIAGNOSTIC"; fg: Theme.amber; bg: Theme.bg-well; border-col: Theme.amber; } }
+                            Text {
+                                text: root.disconnect-hint;
+                                font-size: Theme.fs-body;
+                                color: Theme.text-primary;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Tip: launch with --demo to preview the UI without hardware, or check /dev/hidraw permissions (udev 70-gamesir-supernova.rules).";
+                        font-size: Theme.fs-body;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            text: "Reconnect";
+                            primary: true;
+                            clicked => { root.reconnect-clicked(); }
+                        }
+                    }
+                }
+            }
+
+            // Tab 0: 1. Buttons (Phase 3 — hybrid pad_base.png + overlays + remap + dpad + macros)
+            if root.connected && root.active-tab == 0: VerticalLayout {
+                padding: 12px;
+                TabButtons {
+                    vertical-stretch: 1;
+                    pad-base-image: root.pad-base-image;
+                    pad-override-note: root.pad-override-note;
+                    live-preview-on: root.btn-live-preview;
+                    selected-key-id: root.btn-selected-id;
+                    selected-key-label: root.btn-selected-label;
+                    selected-key-hex: root.btn-selected-hex;
+                    button-overlays: root.btn-overlays;
+                    quick-dock: root.btn-quick-dock;
+                    ls-x: root.pad-ls-x;
+                    ls-y: root.pad-ls-y;
+                    rs-x: root.pad-rs-x;
+                    rs-y: root.pad-rs-y;
+                    ls-pressed: root.pad-ls-pressed;
+                    rs-pressed: root.pad-rs-pressed;
+                    lt-norm: root.lt-norm;
+                    rt-norm: root.rt-norm;
+                    ls-xy-text: root.pad-ls-xy-text;
+                    rs-xy-text: root.pad-rs-xy-text;
+                    map-mode: root.btn-map-mode;
+                    map-target-code: root.btn-map-target-code;
+                    map-target-label: root.btn-map-target-label;
+                    map-kb-mod: root.btn-map-kb-mod;
+                    map-turbo-hz: root.btn-map-turbo-hz;
+                    map-toggle: root.btn-map-toggle;
+                    map-kind-text: root.btn-map-kind-text;
+                    dpad-type: root.dpad-type;
+                    dpad-mode: root.dpad-mode;
+                    dpad-layout: root.dpad-layout;
+                    dpad-smart-dock: root.dpad-smart-dock;
+                    dpad-fast-trigger: root.dpad-fast-trigger;
+                    macro-slot-key: root.macro-slot-key;
+                    macro-trigger: root.macro-trigger;
+                    macro-loop: root.macro-loop;
+                    macro-cycle-ms: root.macro-cycle-ms;
+                    macro-steps: root.macro-steps;
+                    macro-new-btn-id: root.macro-new-btn-id;
+                    macro-new-btn-label: root.macro-new-btn-label;
+                    macro-new-start-ms: root.macro-new-start-ms;
+                    macro-new-dur-ms: root.macro-new-dur-ms;
+                    toggle-live-preview(b) => { root.btn-toggle-live(b); }
+                    pad-builtin-ready(img, w, h) => { root.pad-builtin-ready(img, w, h); }
+                    pad-resized(w, h) => { root.pad-resized(w, h); }
+                    select-key(id) => { root.btn-select-key(id); }
+                    map-mode-changed(m) => { root.btn-map-mode-changed(m); }
+                    map-target-step(d) => { root.btn-map-target-step(d); }
+                    map-target-reset => { root.btn-map-target-reset(); }
+                    map-kb-mod-changed(v) => { root.btn-map-kb-mod-changed(v); }
+                    map-turbo-changed(v) => { root.btn-map-turbo-changed(v); }
+                    map-toggle-changed(b) => { root.btn-map-toggle-changed(b); }
+                    map-apply => { root.btn-map-apply(); }
+                    dpad-type-changed(t) => { root.dpad-type-changed(t); }
+                    dpad-mode-changed(m) => { root.dpad-mode-changed(m); }
+                    dpad-layout-changed(l) => { root.dpad-layout-changed(l); }
+                    dpad-smart-dock-changed(b) => { root.dpad-smart-dock-changed(b); }
+                    dpad-fast-trigger-changed(b) => { root.dpad-fast-trigger-changed(b); }
+                    dpad-apply => { root.dpad-apply(); }
+                    macro-slot-changed(k) => { root.macro-slot-changed(k); }
+                    macro-trigger-changed(t) => { root.macro-trigger-changed(t); }
+                    macro-loop-changed(b) => { root.macro-loop-changed(b); }
+                    macro-cycle-changed(v) => { root.macro-cycle-changed(v); }
+                    macro-new-btn-step(d) => { root.macro-new-btn-step(d); }
+                    macro-new-start-changed(v) => { root.macro-new-start-changed(v); }
+                    macro-new-dur-changed(v) => { root.macro-new-dur-changed(v); }
+                    macro-add-step => { root.macro-add-step(); }
+                    macro-remove-step(i) => { root.macro-remove-step(i); }
+                    macro-clear => { root.macro-clear(); }
+                    macro-apply => { root.macro-apply(); }
+                }
+            }
+
+            // Tab 1: 2. Sticks (Phase 2 — COMPLETE)
+            if root.connected && root.active-tab == 1: VerticalLayout {
+                padding: 12px;
+                TabSticks {
+                    vertical-stretch: 1;
+                    selected-stick: root.stick-selected;
+                    stream-mode: root.stream-mode;
+                    hz-text: root.live-hz-text;
+                    radar-image: root.stick-radar-image;
+                    pos-text: root.stick-pos-text;
+                    circ-text: root.stick-circ-text;
+                    circ-sub: root.stick-circ-sub;
+                    circ-color: root.stick-circ-color;
+                    dz-kpi-text: root.stick-dz-kpi-text;
+                    dz-kpi-sub: root.stick-dz-kpi-sub;
+                    stick-shape: root.stick-shape;
+                    dz-begin: root.stick-dz-begin;
+                    dz-end: root.stick-dz-end;
+                    anti-dz-begin: root.stick-anti-dz-begin;
+                    anti-dz-end: root.stick-anti-dz-end;
+                    curve-image: root.stick-curve-image;
+                    curve-type: root.stick-curve-type;
+                    curvature: root.stick-curvature;
+                    p1-x: root.stick-p1-x; p1-y: root.stick-p1-y;
+                    p2-x: root.stick-p2-x; p2-y: root.stick-p2-y;
+                    p3-x: root.stick-p3-x; p3-y: root.stick-p3-y;
+                    axis-ratio: root.stick-axis-ratio;
+                    cross-angle: root.stick-cross-angle;
+                    invert-x: root.stick-invert-x;
+                    invert-y: root.stick-invert-y;
+                    mouse-sens-x: root.stick-mouse-sens-x;
+                    mouse-sens-y: root.stick-mouse-sens-y;
+                    mouse-invert-x: root.stick-mouse-invert-x;
+                    mouse-invert-y: root.stick-mouse-invert-y;
+                    select-stick(s) => { root.stick-select(s); }
+                    set-stream-mode(m) => { root.set-stream-mode(m); }
+                    reset-stats => { root.stick-reset-stats(); }
+                    set-stick-shape(sh) => { root.stick-shape-changed(sh); }
+                    dz-changed(f, v) => { root.stick-dz-changed(f, v); }
+                    preset-selected(t) => { root.stick-preset-selected(t); }
+                    curve-pointer(nx, ny, d) => { root.stick-curve-pointer(nx, ny, d); }
+                    curvature-changed(v) => { root.stick-curvature-changed(v); }
+                    radar-resized(s) => { root.stick-radar-resized(s); }
+                    curve-resized(w, h) => { root.stick-curve-resized(w, h); }
+                    advanced-slider(f, v) => { root.stick-advanced-slider(f, v); }
+                    advanced-toggle(f, b) => { root.stick-advanced-toggle(f, b); }
+                    apply-stick => { root.stick-apply(); }
+                }
+            }
+
+            // Tab 2: 3. Triggers (Phase 1 — COMPLETE)
+            if root.connected && root.active-tab == 2: VerticalLayout {
+                padding: 12px;
+                TabTriggers {
+                    vertical-stretch: 1;
+                    selected-trigger: root.trig-selected;
+                    lt-norm: root.lt-norm;
+                    rt-norm: root.rt-norm;
+                    lt-raw: root.lt-raw;
+                    rt-raw: root.rt-raw;
+                    hz-text: root.live-hz-text;
+                    dz-begin: root.trig-dz-begin;
+                    dz-end: root.trig-dz-end;
+                    anti-dz-begin: root.trig-anti-dz-begin;
+                    anti-dz-end: root.trig-anti-dz-end;
+                    hair-mode: root.trig-hair-mode;
+                    hair-begin: root.trig-hair-begin;
+                    hair-end: root.trig-hair-end;
+                    curve-image: root.trig-curve-image;
+                    curve-type: root.trig-curve-type;
+                    curvature: root.trig-curvature;
+                    p1-x: root.trig-p1-x; p1-y: root.trig-p1-y;
+                    p2-x: root.trig-p2-x; p2-y: root.trig-p2-y;
+                    p3-x: root.trig-p3-x; p3-y: root.trig-p3-y;
+                    select-trigger(t) => { root.trig-select(t); }
+                    dz-changed(f, v) => { root.trig-dz-changed(f, v); }
+                    hair-mode-changed(m) => { root.trig-hair-mode-changed(m); }
+                    hair-changed(f, v) => { root.trig-hair-changed(f, v); }
+                    preset-selected(t) => { root.trig-preset-selected(t); }
+                    curve-pointer(nx, ny, d) => { root.trig-curve-pointer(nx, ny, d); }
+                    curvature-changed(v) => { root.trig-curvature-changed(v); }
+                    curve-resized(w, h) => { root.trig-curve-resized(w, h); }
+                    apply-trigger => { root.trig-apply(); }
+                }
+            }
+
+            // Tab 3: 4. Motion (Phase 3 — live IMU stacked waveform + full 0x04/0x01–0x04)
+            if root.connected && root.active-tab == 3: VerticalLayout {
+                padding: 12px;
+                TabMotion {
+                    vertical-stretch: 1;
+                    hz-text: root.live-hz-text;
+                    imu-image: root.imu-image;
+                    accel-text: root.accel-text;
+                    gyro-text: root.gyro-text;
+                    mode: root.motion-mode;
+                    sensor-type: root.motion-sensor-type;
+                    shooting-mode: root.motion-shooting-mode;
+                    trigger-mode: root.motion-trigger-mode;
+                    sens-x: root.motion-sens-x;
+                    sens-y: root.motion-sens-y;
+                    cross-angle: root.motion-cross-angle;
+                    output-range: root.motion-output-range;
+                    invert-x: root.motion-invert-x;
+                    invert-y: root.motion-invert-y;
+                    activation-key-label: root.motion-key-label;
+                    axis-ratio: root.motion-axis-ratio;
+                    dz-begin: root.motion-dz-begin;
+                    dz-end: root.motion-dz-end;
+                    anti-dz-begin: root.motion-anti-dz-begin;
+                    anti-dz-end: root.motion-anti-dz-end;
+                    curve-image: root.motion-curve-image;
+                    curve-type: root.motion-curve-type;
+                    curvature: root.motion-curvature;
+                    p1-x: root.motion-p1-x; p1-y: root.motion-p1-y;
+                    p2-x: root.motion-p2-x; p2-y: root.motion-p2-y;
+                    p3-x: root.motion-p3-x; p3-y: root.motion-p3-y;
+                    imu-resized(w, h) => { root.motion-imu-resized(w, h); }
+                    mode-changed(m) => { root.motion-mode-changed(m); }
+                    sensor-type-changed(t) => { root.motion-sensor-type-changed(t); }
+                    shooting-mode-changed(s) => { root.motion-shooting-mode-changed(s); }
+                    trigger-mode-changed(t) => { root.motion-trigger-mode-changed(t); }
+                    activation-key-step(d) => { root.motion-key-step(d); }
+                    mapping-slider(f, v) => { root.motion-mapping-slider(f, v); }
+                    invert-toggled(f, b) => { root.motion-invert-toggled(f, b); }
+                    dz-changed(f, v) => { root.motion-dz-changed(f, v); }
+                    preset-selected(t) => { root.motion-preset-selected(t); }
+                    curve-pointer(nx, ny, d) => { root.motion-curve-pointer(nx, ny, d); }
+                    curvature-changed(v) => { root.motion-curvature-changed(v); }
+                    curve-resized(w, h) => { root.motion-curve-resized(w, h); }
+                    apply-motion => { root.motion-apply(); }
+                }
+            }
+
+            // Tab 4: 5. Power & RGB (Phase 3 — static tab, 0% idle CPU)
+            if root.connected && root.active-tab == 4: VerticalLayout {
+                padding: 12px;
+                TabPowerRgb {
+                    vertical-stretch: 1;
+                    left-grip: root.vib-left-grip;
+                    right-grip: root.vib-right-grip;
+                    left-trig-mode: root.vib-left-trig-mode;
+                    right-trig-mode: root.vib-right-trig-mode;
+                    left-trig-level: root.vib-left-trig-level;
+                    right-trig-level: root.vib-right-trig-level;
+                    light-mode: root.light-mode;
+                    light-brightness: root.light-brightness;
+                    light-speed: root.light-speed;
+                    selected-zone-idx: root.rgb-zone-idx;
+                    selected-led-idx: root.rgb-led-idx;
+                    zone-led-count: root.rgb-zone-led-count;
+                    wire-hue: root.rgb-wire-hue;
+                    wire-hue-deg-text: root.rgb-wire-hue-deg-text;
+                    led-sat: root.rgb-sat;
+                    led-val: root.rgb-val;
+                    swatch-color: root.rgb-swatch;
+                    led0-color: root.rgb-led0;
+                    led1-color: root.rgb-led1;
+                    led2-color: root.rgb-led2;
+                    led3-color: root.rgb-led3;
+                    vib-changed(f, v) => { root.vib-changed(f, v); }
+                    vib-mode-changed(s, m) => { root.vib-mode-changed(s, m); }
+                    vib-apply => { root.vib-apply(); }
+                    vib-test-pulse => { root.vib-test-pulse(); }
+                    light-mode-changed(m) => { root.light-mode-changed(m); }
+                    light-param-changed(f, v) => { root.light-param-changed(f, v); }
+                    light-param-apply => { root.light-param-apply(); }
+                    zone-selected(z) => { root.rgb-zone-selected(z); }
+                    led-selected(l) => { root.rgb-led-selected(l); }
+                    hsv-changed(f, v) => { root.rgb-hsv-changed(f, v); }
+                    zone-color-apply => { root.rgb-zone-apply(); }
+                }
+            }
+
+            // Tab 5: 6. Tester (Phase 3 — identity + pressed buttons + raw 0x0A/0x03 log)
+            if root.connected && root.active-tab == 5: VerticalLayout {
+                padding: 12px;
+                TabTester {
+                    vertical-stretch: 1;
+                    hz-text: root.live-hz-text;
+                    stream-mode: root.stream-mode;
+                    pad-mac-text: root.pad-mac-text;
+                    pad-fw-pill: root.pad-fw-pill;
+                    dongle-mac-text: root.dongle-mac-text;
+                    dongle-fw-pill: root.dongle-fw-pill;
+                    dongle-present: root.dongle-present;
+                    stick-cal-text: root.stick-cal-text;
+                    gyro-cal-text: root.gyro-cal-text;
+                    pressed-buttons-text: root.pressed-buttons-text;
+                    sticks-summary-text: root.sticks-summary-text;
+                    triggers-summary-text: root.triggers-summary-text;
+                    accel-text: root.accel-text;
+                    gyro-text: root.gyro-text;
+                    total-samples-text: root.total-samples-text;
+                    raw-frames: root.raw-frames;
+                    set-stream-mode(m) => { root.set-stream-mode(m); }
+                    clear-log => { root.tester-clear-log(); }
+                    open-backup-diff => { root.toggle-backup-modal(true); }
+                }
+            }
+
+            // Backup / Restore modal overlay with full BlockDiff preview & confirm
+            if root.backup-modal-open: Rectangle {
+                x: 0; y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: #00000088;
+
+                TouchArea {
+                    clicked => { root.backup-modal-open = false; root.backup-confirm-restore = false; }
+                }
+
+                Card {
+                    x: max(16px, (parent.width - 780px) / 2);
+                    y: max(20px, (parent.height - 500px) / 2);
+                    width: min(780px, parent.width - 32px);
+                    height: min(500px, parent.height - 40px);
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        Text { text: "BACKUP / RESTORE DIFF"; font-size: Theme.fs-title; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                        ActionButton { text: "Close"; btn-height: 26px; clicked => { root.backup-modal-open = false; root.backup-confirm-restore = false; } }
+                    }
+
+                    Text { text: "Directory: " + root.backup-dir-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; overflow: elide; }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        ActionButton {
+                            text: "Save Backup Now";
+                            primary: true;
+                            enabled: root.connected;
+                            clicked => { root.save-backup-now(); }
+                        }
+                        Text {
+                            text: "Click any backup below to preview changed blocks before restoring.";
+                            font-size: Theme.fs-meta;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; vertical-stretch: 0; }
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 12px;
+
+                        // Left: Backup file list
+                        ScrollView {
+                            horizontal-stretch: 0.9;
+                            VerticalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                for item[idx] in root.backup-items: Rectangle {
+                                    height: 28px;
+                                    vertical-stretch: 0;
+                                    border-radius: 4px;
+                                    background: root.backup-selected-idx == idx ? Theme.accent-soft : Theme.bg-well;
+                                    border-width: 1px;
+                                    border-color: root.backup-selected-idx == idx ? Theme.accent : Theme.border-subtle;
+                                    HorizontalLayout {
+                                        padding-left: 8px; padding-right: 8px; spacing: 6px;
+                                        Text { text: item.file-name; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                        Text { text: item.size-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; vertical-alignment: center; }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.backup-confirm-restore = false;
+                                            root.backup-select-preview(idx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right: BlockDiff table + safe restore confirmation
+                        VerticalLayout {
+                            horizontal-stretch: 1.3;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                height: 22px;
+                                vertical-stretch: 0;
+                                Text {
+                                    text: root.backup-preview-title == "" ? "Select a backup to diff" : root.backup-preview-title;
+                                    font-size: Theme.fs-meta;
+                                    font-weight: 600;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.accent;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-well;
+                                ScrollView {
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 4px;
+                                        alignment: start;
+                                        if root.backup-preview-ready && root.backup-diff-rows.length == 0: Text {
+                                            text: "No differences — backup matches current controller RAM.";
+                                            font-size: Theme.fs-meta;
+                                            color: Theme.green;
+                                        }
+                                        for diff in root.backup-diff-rows: Rectangle {
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-panel;
+                                            VerticalLayout {
+                                                padding: 5px;
+                                                spacing: 2px;
+                                                Text { text: diff.block; font-size: Theme.fs-meta; font-weight: 700; font-family: Theme.font-mono; color: Theme.amber; overflow: elide; }
+                                                Text { text: "− " + diff.before; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #FCA5A5; overflow: elide; }
+                                                Text { text: "+ " + diff.after; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #86EFAC; overflow: elide; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 30px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+                                if !root.backup-confirm-restore: ActionButton {
+                                    text: "Restore Selected…";
+                                    danger: root.backup-diff-rows.length > 0;
+                                    enabled: root.connected && root.backup-preview-ready && root.backup-diff-rows.length > 0;
+                                    btn-height: 28px;
+                                    clicked => { root.backup-confirm-restore = true; }
+                                }
+                                if root.backup-confirm-restore: ActionButton {
+                                    text: "Confirm Restore + Save";
+                                    danger: true;
+                                    btn-height: 28px;
+                                    clicked => {
+                                        root.backup-confirm-restore = false;
+                                        root.backup-restore-confirmed();
+                                    }
+                                }
+                                if root.backup-confirm-restore: ActionButton {
+                                    text: "Cancel";
+                                    btn-height: 28px;
+                                    clicked => { root.backup-confirm-restore = false; }
+                                }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Persistent Bottom Status Bar (28px, vertical-stretch: 0)
+        Rectangle {
+            height: 28px;
+            vertical-stretch: 0;
+            background: Theme.bg-header;
+
+            Rectangle {
+                y: 0;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                alignment: stretch;
+
+                Text {
+                    text: root.stream-effective-text;
+                    font-size: Theme.fs-meta;
+                    font-family: Theme.font-mono;
+                    color: root.stream-effective-active ? Theme.accent : Theme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.stream-effective-active ? root.live-hz-text : "0 Hz";
+                    font-size: Theme.fs-meta;
+                    font-family: Theme.font-mono;
+                    color: root.stream-effective-active ? Theme.text-label : Theme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                Text {
+                    text: "Last op: " + root.last-op-text;
+                    font-size: Theme.fs-meta;
+                    font-family: Theme.font-mono;
+                    color: root.last-op-error ? Theme.red : (root.unsaved-changes ? Theme.amber : Theme.text-muted);
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

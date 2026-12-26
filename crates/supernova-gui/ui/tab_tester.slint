@@ -1,0 +1,141 @@
+// Tab 6: Hardware Tester & Raw 0x0A/0x03 Packet Inspector + Identity KPIs.
+import { Theme } from "theme.slint";
+import {
+    ActionButton,
+    BlueprintPanel,
+    Card,
+    KpiTile,
+    SegmentButton,
+    StatusPill,
+} from "widgets.slint";
+
+export component TabTester inherits BlueprintPanel {
+    in property <string> hz-text: "0 Hz";
+    in property <int> stream-mode: 1;
+    in property <string> pad-mac-text: "—";
+    in property <string> pad-fw-pill: "FW —";
+    in property <string> dongle-mac-text: "N/A (USB wired)";
+    in property <string> dongle-fw-pill: "Dongle: N/A";
+    in property <bool> dongle-present: false;
+    in property <string> stick-cal-text: "—";
+    in property <string> gyro-cal-text: "—";
+    in property <string> pressed-buttons-text: "None";
+    in property <string> sticks-summary-text: "LS(128,128)  RS(128,128)";
+    in property <string> triggers-summary-text: "LT: 0   RT: 0";
+    in property <string> accel-text: "0, 0, 0";
+    in property <string> gyro-text: "0, 0, 0";
+    in property <string> total-samples-text: "0";
+    in property <[string]> raw-frames: [];
+
+    callback set-stream-mode(int);
+    callback clear-log();
+    callback open-backup-diff();
+
+    HorizontalLayout {
+        height: 28px;
+        vertical-stretch: 0;
+        spacing: 8px;
+        Text { text: "6. HARDWARE TESTER & PACKET INSPECTOR"; font-size: Theme.fs-title; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+        VerticalLayout { alignment: center; StatusPill { text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+        VerticalLayout { alignment: center; StatusPill { text: "0x0A/0x03"; fg: Theme.text-label; } }
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+        VerticalLayout { alignment: center; SegmentButton { text: "Raw"; selected: root.stream-mode == 1; btn-height: 24px; clicked => { root.set-stream-mode(1); } } }
+        VerticalLayout { alignment: center; SegmentButton { text: "Mapped"; selected: root.stream-mode == 2; btn-height: 24px; clicked => { root.set-stream-mode(2); } } }
+        VerticalLayout { alignment: center; ActionButton { text: "Backup / Diff"; btn-height: 24px; clicked => { root.open-backup-diff(); } } }
+    }
+
+    // Identity KPI row
+    HorizontalLayout {
+        spacing: 10px;
+        vertical-stretch: 0;
+        KpiTile { title: "PAD MAC (0x0A/0x01)"; value: root.pad-mac-text; sub: root.pad-fw-pill; value-color: Theme.text-primary; }
+        KpiTile { title: "DONGLE MAC (0x84/0x02)"; value: root.dongle-mac-text; sub: root.dongle-fw-pill; value-color: root.dongle-present ? Theme.accent : Theme.text-muted; }
+        KpiTile { title: "CALIBRATION STATUS"; value: "ST: " + root.stick-cal-text + "  GY: " + root.gyro-cal-text; sub: "0x0A/0x06, 0x0A/0x08"; value-color: Theme.green; }
+        KpiTile { title: "PACKETS RECEIVED"; value: root.total-samples-text; sub: root.hz-text + " (EMA 1s)"; value-color: Theme.accent; }
+    }
+
+    // Live analog & button readout
+    HorizontalLayout {
+        spacing: 10px;
+        vertical-stretch: 0;
+
+        Card {
+            horizontal-stretch: 1.2;
+            Text { text: "LIVE PRESSED BUTTONS"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+            Text {
+                text: root.pressed-buttons-text;
+                font-size: 14px;
+                font-family: Theme.font-mono;
+                color: Theme.accent;
+                wrap: word-wrap;
+            }
+        }
+
+        Card {
+            horizontal-stretch: 1.0;
+            Text { text: "ANALOG & IMU SNAPSHOT"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+            Text { text: root.sticks-summary-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; }
+            Text { text: root.triggers-summary-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; }
+            Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #D8B4FE; }
+        }
+    }
+
+    // Raw 0x0A/0x03 frame inspector (last 8 frames, bytes 0..28 hex)
+    Card {
+        vertical-stretch: 1;
+
+        HorizontalLayout {
+            height: 26px;
+            vertical-stretch: 0;
+            spacing: 8px;
+            Text { text: "RAW 0x0A/0x03 FRAME LOG (BYTES 0..27)"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; StatusPill { text: root.raw-frames.length + " / 8 frames"; fg: Theme.text-muted; } }
+            VerticalLayout { alignment: center; ActionButton { text: "Clear Log"; btn-height: 24px; clicked => { root.clear-log(); } } }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius-control;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            background: Theme.bg-well;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                alignment: start;
+
+                if root.raw-frames.length == 0: Text {
+                    text: "No raw HID frames captured yet (demo mode synthesizes structs directly; connect USB-C 3537:100e or Dongle 3537:103e for live hex frames).";
+                    font-size: Theme.fs-meta;
+                    font-family: Theme.font-mono;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+
+                for line[idx] in root.raw-frames: HorizontalLayout {
+                    height: 20px;
+                    vertical-stretch: 0;
+                    spacing: 8px;
+                    Text {
+                        width: 24px;
+                        text: "#" + idx;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: line;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

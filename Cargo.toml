@@ -1,0 +1,67 @@
+[workspace]
+members = [
+    "crates/supernova-core",
+    "crates/supernova-cli",
+    "crates/supernova-gui",
+    "crates/supernova-tray",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Preserve SIMD/loop vectorization on CPU software-rendering hot paths despite size-optimized release.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.i-slint-renderer-software]
+opt-level = 3
+
+[profile.release.package.supernova-gui]
+opt-level = 2
+
+# Fast local benchmark profile (realistic CPU frame times without LTO wait).
+[profile.perf]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+strip = false
+
+# Keep debug builds snappy on CPU software rendering without enabling LTO.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
+[profile.dev.package.i-slint-renderer-software]
+opt-level = 2
+
+[profile.dev.package.i-slint-core]
+opt-level = 2
+
+[profile.dev.package.softbuffer]
+opt-level = 2
+
+[profile.dev.package.supernova-gui]
+opt-level = 2
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"

@@ -1,0 +1,1036 @@
+// Tab 1: Buttons — 3-Zone Split HUD:
+// Left Rail (5 slots) | Clean Pad Canvas (PadStageRenderer 1:1 Rgb8Pixel) | Right Rail (5 slots)
+// + Bottom Utility Strip (View, Capture, Menu) + sub-tabbed right inspector (140px | 1fr | 56px).
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    ActionButton,
+    BlueprintPanel,
+    Card,
+    LabeledSliderRow,
+    SegmentButton,
+    StatusPill,
+    ToggleSwitch,
+} from "widgets.slint";
+
+export struct ButtonOverlayState {
+    id: int,
+    label: string,
+    cx: float,
+    cy: float,
+    w: float,
+    h: float,
+    round: bool,
+    pressed: bool,
+    kind: int,       // 0=Default, 1=Remap (Amber), 2=Macro (Purple), 3=Off (Red)
+}
+
+export struct QuickDockItem {
+    id: int,
+    label: string,
+    kind: int,
+    pressed: bool,
+}
+
+export struct MacroStepItem {
+    index: int,
+    summary: string,
+    timing: string,
+}
+
+// Crisp status dot badge for Remap/Macro/Off inside perimeter rail cards.
+component KindDot inherits Rectangle {
+    in property <int> kind: 0;
+    width: root.kind == 0 ? 0px : 7px;
+    height: 7px;
+    border-radius: 4px;
+    visible: root.kind != 0;
+    background: root.kind == 2 ? Theme.purple :
+                root.kind == 1 ? Theme.amber :
+                root.kind == 3 ? Theme.red : transparent;
+}
+
+// Single perimeter HUD callout card aligned flush with y_port(i) = (i + 0.5) / 5.0.
+component RailCard inherits Rectangle {
+    in property <string> title;
+    in property <string> status: "";
+    in property <bool> selected: false;
+    in property <bool> pressed: false;
+    in property <int> kind: 0;
+    callback clicked();
+
+    border-radius: 6px;
+    border-width: root.pressed ? 2px : (root.selected ? 1.5px : 1px);
+    border-color: root.pressed ? #22E58A :
+                  root.selected ? #FFFFFF :
+                  root.kind == 2 ? Theme.purple.with-alpha(0.75) :
+                  root.kind == 1 ? Theme.amber.with-alpha(0.75) :
+                  ta.has-hover ? Theme.accent : Theme.border;
+    background: root.pressed ? #0B2A1E :
+                root.selected ? #1B2738 :
+                ta.has-hover ? #152132 : Theme.bg-panel;
+
+    VerticalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        alignment: center;
+
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: stretch;
+            VerticalLayout { alignment: center; KindDot { kind: root.kind; } }
+            Text {
+                text: root.title;
+                font-size: 11px;
+                font-weight: 700;
+                font-family: Theme.font-mono;
+                color: root.pressed ? #BBF7D0 : (root.selected ? #FFFFFF : Theme.text-primary);
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.pressed ? "ON" : (root.selected ? "SEL" : root.status);
+                font-size: 11px;
+                font-family: Theme.font-mono;
+                color: root.pressed ? #22E58A :
+                       root.selected ? #FFFFFF :
+                       root.kind == 2 ? #D8B4FE :
+                       root.kind == 1 ? #FCD34D : Theme.text-muted;
+                vertical-alignment: center;
+            }
+        }
+        @children
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MiniChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> pressed: false;
+    in property <int> kind: 0;
+    in property <length> chip-h: 22px;
+    callback clicked();
+
+    height: root.chip-h;
+    border-radius: 4px;
+    border-width: root.pressed ? 1.5px : 1px;
+    border-color: root.pressed ? #BBF7D0 :
+                  root.selected ? #FFFFFF :
+                  root.kind == 2 ? Theme.purple :
+                  root.kind == 1 ? Theme.amber :
+                  ta.has-hover ? Theme.accent : Theme.border;
+    background: root.pressed ? #22C55E :
+                root.selected ? #26364D :
+                root.kind == 2 ? Theme.purple-soft :
+                root.kind == 1 ? Theme.amber-soft :
+                ta.has-hover ? Theme.bg-control-hover : Theme.bg-control;
+
+    Text {
+        text: root.label;
+        font-size: 11px;
+        font-family: Theme.font-mono;
+        font-weight: 700;
+        color: root.pressed ? #04130A : (root.selected ? #FFFFFF : Theme.text-primary);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TabButtons inherits HorizontalLayout {
+    in property <image> pad-base-image;
+    in property <string> pad-override-note: "";
+    in property <bool> live-preview-on: false;
+    in property <int> selected-key-id: 36;
+    in property <string> selected-key-label: "L4";
+    in property <string> selected-key-hex: "0x24";
+    in property <[ButtonOverlayState]> button-overlays: [];
+    in property <[QuickDockItem]> quick-dock: [];
+
+    // Live stick cap positions (normalized -1..1) & trigger pressure (0..1)
+    in property <float> ls-x: 0.0;
+    in property <float> ls-y: 0.0;
+    in property <float> rs-x: 0.0;
+    in property <float> rs-y: 0.0;
+    in property <bool> ls-pressed: false;
+    in property <bool> rs-pressed: false;
+    in property <float> lt-norm: 0.0;
+    in property <float> rt-norm: 0.0;
+    in property <string> ls-xy-text: "0, 0";
+    in property <string> rs-xy-text: "0, 0";
+
+    // Button mapping editor (0x05/0x01–0x02)
+    in property <int> map-mode: 1;
+    in property <int> map-target-code: 36;
+    in property <string> map-target-label: "L4 (0x24)";
+    in property <int> map-kb-mod: 0;
+    in property <int> map-turbo-hz: 0;
+    in property <bool> map-toggle: false;
+    in property <string> map-kind-text: "Default";
+
+    // D-pad & Hardware layout (0x09/0x01)
+    in property <int> dpad-type: 0;
+    in property <int> dpad-mode: 0;
+    in property <int> dpad-layout: 1;
+    in property <bool> dpad-smart-dock: true;
+    in property <bool> dpad-fast-trigger: true;
+
+    // Macro editor (L4 / R4 — 0x01/0x01–0x02, 8 ms ticks)
+    in property <int> macro-slot-key: 36;
+    in property <int> macro-trigger: 1;
+    in property <bool> macro-loop: false;
+    in property <int> macro-cycle-ms: 0;
+    in property <[MacroStepItem]> macro-steps: [];
+    in property <int> macro-new-btn-id: 1;
+    in property <string> macro-new-btn-label: "A";
+    in property <int> macro-new-start-ms: 0;
+    in property <int> macro-new-dur-ms: 96;
+
+    in-out property <int> right-subtab: 0;       // 0=Mapping & Hardware, 1=Macros (L4/R4)
+
+    // Callbacks
+    callback toggle-live-preview(bool);
+    callback pad-builtin-ready(image, length, length);
+    callback pad-resized(length, length);
+    callback select-key(int);
+    callback map-mode-changed(int);
+    callback map-target-step(int);
+    callback map-target-reset();
+    callback map-kb-mod-changed(int);
+    callback map-turbo-changed(int);
+    callback map-toggle-changed(bool);
+    callback map-apply();
+    callback dpad-type-changed(int);
+    callback dpad-mode-changed(int);
+    callback dpad-layout-changed(int);
+    callback dpad-smart-dock-changed(bool);
+    callback dpad-fast-trigger-changed(bool);
+    callback dpad-apply();
+    callback macro-slot-changed(int);
+    callback macro-trigger-changed(int);
+    callback macro-loop-changed(bool);
+    callback macro-cycle-changed(int);
+    callback macro-new-btn-step(int);
+    callback macro-new-start-changed(int);
+    callback macro-new-dur-changed(int);
+    callback macro-add-step();
+    callback macro-remove-step(int);
+    callback macro-clear();
+    callback macro-apply();
+
+    spacing: 12px;
+
+    // LEFT COLUMN — 3-Zone Split HUD (Left Rail | Clean Center Pad | Right Rail + Utility Strip)
+    BlueprintPanel {
+        horizontal-stretch: 1.35;
+        vertical-stretch: 1;
+
+        // Top HUD legend bar
+        HorizontalLayout {
+            height: 28px;
+            vertical-stretch: 0;
+            spacing: 6px;
+            alignment: stretch;
+
+            Text {
+                text: "HARDWARE MAP";
+                font-size: Theme.fs-title;
+                font-weight: 600;
+                letter-spacing: 0.4px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+            VerticalLayout { alignment: center; StatusPill { text: "Green: Pressed"; fg: #86EFAC; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.7); } }
+            VerticalLayout { alignment: center; StatusPill { text: "White: Selected"; fg: #FFFFFF; bg: #FFFFFF1A; border-col: #E6EDF3AA; } }
+            VerticalLayout { alignment: center; StatusPill { text: "Purple: Macro"; fg: #D8B4FE; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
+            VerticalLayout { alignment: center; StatusPill { text: "Amber: Remap"; fg: #FCD34D; bg: Theme.amber-soft; border-col: Theme.amber.with-alpha(0.5); } }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            VerticalLayout {
+                alignment: center;
+                ToggleSwitch {
+                    label: root.live-preview-on ? "Live: ON" : "Live: OFF";
+                    checked: root.live-preview-on;
+                    toggled(b) => { root.toggle-live-preview(b); }
+                }
+            }
+        }
+
+        // Aspect-locked 3-column HUD Stage: Left Rail height == Center Pad height == Right Rail height
+        hud-outer := Rectangle {
+            vertical-stretch: 1;
+            min-height: 260px;
+            background: transparent;
+
+            property <length> rail-w: 132px;
+            property <length> avail-pad-w: max(260px, self.width - rail-w * 2);
+            property <length> fit-w: max(260px, min(880px, min(avail-pad-w, self.height * 1.5625)));
+            property <length> fit-h: fit-w * 0.64;
+
+            init => {
+                root.pad-builtin-ready(@image-url("../../../assets/pad_base.png"), self.fit-w, self.fit-h);
+            }
+            changed width => { root.pad-resized(self.fit-w, self.fit-h); }
+            changed height => { root.pad-resized(self.fit-w, self.fit-h); }
+
+            // Centered 3-zone container guarantees y_port(i) = (i+0.5)/5.0 aligns with zero drift!
+            HorizontalLayout {
+                x: (parent.width - (hud-outer.rail-w * 2 + hud-outer.fit-w)) / 2;
+                y: (parent.height - hud-outer.fit-h) / 2;
+                width: hud-outer.rail-w * 2 + hud-outer.fit-w;
+                height: hud-outer.fit-h;
+                spacing: 0;
+
+                // LEFT RAIL (5 equal vertical slots: LT, LB, L3, D-PAD, L4)
+                VerticalLayout {
+                    width: hud-outer.rail-w;
+                    height: hud-outer.fit-h;
+                    spacing: 0;
+
+                    // Slot 0: LT (quick-dock[6], id=5)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 0; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "LT";
+                            status: Math.round(root.lt-norm * 100.0) + "%";
+                            selected: root.selected-key-id == 5;
+                            pressed: root.lt-norm > 0.08 || (root.quick-dock.length > 6 && root.quick-dock[6].pressed);
+                            kind: root.quick-dock.length > 6 ? root.quick-dock[6].kind : 0;
+                            clicked => { root.select-key(5); }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.bg-well;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+                                Rectangle {
+                                    x: 0; y: 0;
+                                    height: parent.height;
+                                    width: parent.width * clamp(root.lt-norm, 0.0, 1.0);
+                                    background: #22E58A;
+                                }
+                            }
+                        }
+                    }
+
+                    // Slot 1: LB (quick-dock[4], id=4)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 0; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "LB";
+                            status: "IDLE";
+                            selected: root.selected-key-id == 4;
+                            pressed: root.quick-dock.length > 4 && root.quick-dock[4].pressed;
+                            kind: root.quick-dock.length > 4 ? root.quick-dock[4].kind : 0;
+                            clicked => { root.select-key(4); }
+                        }
+                    }
+
+                    // Slot 2: L3 (quick-dock[8], id=6)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 0; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "L3";
+                            status: root.ls-pressed ? "ON" : "STICK";
+                            selected: root.selected-key-id == 6;
+                            pressed: root.ls-pressed;
+                            kind: root.quick-dock.length > 8 ? root.quick-dock[8].kind : 0;
+                            clicked => { root.select-key(6); }
+                            Text {
+                                text: root.ls-xy-text;
+                                font-size: 11px;
+                                font-family: Theme.font-mono;
+                                color: Theme.accent;
+                            }
+                        }
+                    }
+
+                    // Slot 3: D-PAD (single card with 4 clickable arms: Up=12, Left=14, Right=15, Down=13)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        Rectangle {
+                            x: 0; y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: (root.selected-key-id == 12 || root.selected-key-id == 13 || root.selected-key-id == 14 || root.selected-key-id == 15) ? #FFFFFF : Theme.border;
+                            background: Theme.bg-panel;
+                            HorizontalLayout {
+                                padding: 4px;
+                                spacing: 3px;
+                                alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    MiniChip { width: 26px; chip-h: 22px; label: "◀"; selected: root.selected-key-id == 12; pressed: root.quick-dock.length > 14 && root.quick-dock[14].pressed; kind: root.quick-dock.length > 14 ? root.quick-dock[14].kind : 0; clicked => { root.select-key(12); } }
+                                }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    alignment: center;
+                                    MiniChip { width: 26px; chip-h: 22px; label: "▲"; selected: root.selected-key-id == 14; pressed: root.quick-dock.length > 12 && root.quick-dock[12].pressed; kind: root.quick-dock.length > 12 ? root.quick-dock[12].kind : 0; clicked => { root.select-key(14); } }
+                                    MiniChip { width: 26px; chip-h: 22px; label: "▼"; selected: root.selected-key-id == 15; pressed: root.quick-dock.length > 13 && root.quick-dock[13].pressed; kind: root.quick-dock.length > 13 ? root.quick-dock[13].kind : 0; clicked => { root.select-key(15); } }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    MiniChip { width: 26px; chip-h: 22px; label: "▶"; selected: root.selected-key-id == 13; pressed: root.quick-dock.length > 15 && root.quick-dock[15].pressed; kind: root.quick-dock.length > 15 ? root.quick-dock[15].kind : 0; clicked => { root.select-key(13); } }
+                                }
+                            }
+                        }
+                    }
+
+                    // Slot 4: L4 (quick-dock[17], id=36)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 0; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "L4 (Rear)";
+                            status: "REAR";
+                            selected: root.selected-key-id == 36;
+                            pressed: root.quick-dock.length > 17 && root.quick-dock[17].pressed;
+                            kind: root.quick-dock.length > 17 ? root.quick-dock[17].kind : 0;
+                            clicked => { root.select-key(36); }
+                        }
+                    }
+                }
+
+                // CENTER CLEAN PAD CANVAS (1:1 Rgb8Pixel from PadStageRenderer + bare ABXY dome glyphs + invisible hitboxes)
+                pad-box := Rectangle {
+                    width: hud-outer.fit-w;
+                    height: hud-outer.fit-h;
+                    background: Theme.bg-blueprint;
+                    clip: true;
+
+                    Image {
+                        x: 0; y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.pad-base-image;
+                        image-fit: fill;
+                    }
+
+                    // 4 bare, crisp single-letter dome glyphs inside ABXY (no box, dynamically flip on 0x09/0x01!)
+                    for ov in root.button-overlays: Text {
+                        visible: ov.id <= 3;
+                        width: parent.width * ov.w;
+                        height: parent.height * ov.h;
+                        x: parent.width * ov.cx - self.width / 2;
+                        y: parent.height * ov.cy - self.height / 2;
+                        text: ov.label;
+                        font-size: max(12px, parent.width * 0.021);
+                        font-weight: 700;
+                        font-family: Theme.font-mono;
+                        color: ov.pressed ? #BBF7D0 : #F1F5F9EE;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    // Invisible hardware click targets across all buttons
+                    for ov in root.button-overlays: TouchArea {
+                        width: parent.width * ov.w;
+                        height: parent.height * ov.h;
+                        x: parent.width * ov.cx - self.width / 2;
+                        y: parent.height * ov.cy - self.height / 2;
+                        mouse-cursor: pointer;
+                        clicked => { root.select-key(ov.id); }
+                    }
+                    // Invisible click targets for L3 / R3
+                    TouchArea {
+                        property <length> d: parent.width * 0.11;
+                        x: parent.width * 0.271 - d / 2;
+                        y: parent.height * 0.352 - d / 2;
+                        width: d; height: d;
+                        mouse-cursor: pointer;
+                        clicked => { root.select-key(6); }
+                    }
+                    TouchArea {
+                        property <length> d: parent.width * 0.11;
+                        x: parent.width * 0.602 - d / 2;
+                        y: parent.height * 0.528 - d / 2;
+                        width: d; height: d;
+                        mouse-cursor: pointer;
+                        clicked => { root.select-key(9); }
+                    }
+                }
+
+                // RIGHT RAIL (5 equal vertical slots: RT, RB, ABXY/BAYX, R3, R4)
+                VerticalLayout {
+                    width: hud-outer.rail-w;
+                    height: hud-outer.fit-h;
+                    spacing: 0;
+
+                    // Slot 0: RT (quick-dock[7], id=8)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 4px; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "RT";
+                            status: Math.round(root.rt-norm * 100.0) + "%";
+                            selected: root.selected-key-id == 8;
+                            pressed: root.rt-norm > 0.08 || (root.quick-dock.length > 7 && root.quick-dock[7].pressed);
+                            kind: root.quick-dock.length > 7 ? root.quick-dock[7].kind : 0;
+                            clicked => { root.select-key(8); }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.bg-well;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+                                Rectangle {
+                                    x: parent.width * (1.0 - clamp(root.rt-norm, 0.0, 1.0));
+                                    y: 0;
+                                    height: parent.height;
+                                    width: parent.width * clamp(root.rt-norm, 0.0, 1.0);
+                                    background: #22E58A;
+                                }
+                            }
+                        }
+                    }
+
+                    // Slot 1: RB (quick-dock[5], id=7)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 4px; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "RB";
+                            status: "IDLE";
+                            selected: root.selected-key-id == 7;
+                            pressed: root.quick-dock.length > 5 && root.quick-dock[5].pressed;
+                            kind: root.quick-dock.length > 5 ? root.quick-dock[5].kind : 0;
+                            clicked => { root.select-key(7); }
+                        }
+                    }
+
+                    // Slot 2: ABXY / BAYX diamond card (0=A/id1, 1=B/id0, 2=X/id3, 3=Y/id2)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        Rectangle {
+                            x: 4px; y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: (root.selected-key-id <= 3) ? #FFFFFF : Theme.border;
+                            background: Theme.bg-panel;
+                            HorizontalLayout {
+                                padding: 4px;
+                                spacing: 3px;
+                                alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    MiniChip { width: 28px; chip-h: 22px; label: root.quick-dock.length > 2 ? root.quick-dock[2].label : "X"; selected: root.selected-key-id == 3; pressed: root.quick-dock.length > 2 && root.quick-dock[2].pressed; kind: root.quick-dock.length > 2 ? root.quick-dock[2].kind : 0; clicked => { root.select-key(3); } }
+                                }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    alignment: center;
+                                    MiniChip { width: 28px; chip-h: 22px; label: root.quick-dock.length > 3 ? root.quick-dock[3].label : "Y"; selected: root.selected-key-id == 2; pressed: root.quick-dock.length > 3 && root.quick-dock[3].pressed; kind: root.quick-dock.length > 3 ? root.quick-dock[3].kind : 0; clicked => { root.select-key(2); } }
+                                    MiniChip { width: 28px; chip-h: 22px; label: root.quick-dock.length > 0 ? root.quick-dock[0].label : "A"; selected: root.selected-key-id == 1; pressed: root.quick-dock.length > 0 && root.quick-dock[0].pressed; kind: root.quick-dock.length > 0 ? root.quick-dock[0].kind : 0; clicked => { root.select-key(1); } }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    MiniChip { width: 28px; chip-h: 22px; label: root.quick-dock.length > 1 ? root.quick-dock[1].label : "B"; selected: root.selected-key-id == 0; pressed: root.quick-dock.length > 1 && root.quick-dock[1].pressed; kind: root.quick-dock.length > 1 ? root.quick-dock[1].kind : 0; clicked => { root.select-key(0); } }
+                                }
+                            }
+                        }
+                    }
+
+                    // Slot 3: R3 (quick-dock[9], id=9)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 4px; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "R3";
+                            status: root.rs-pressed ? "ON" : "STICK";
+                            selected: root.selected-key-id == 9;
+                            pressed: root.rs-pressed;
+                            kind: root.quick-dock.length > 9 ? root.quick-dock[9].kind : 0;
+                            clicked => { root.select-key(9); }
+                            Text {
+                                text: root.rs-xy-text;
+                                font-size: 11px;
+                                font-family: Theme.font-mono;
+                                color: Theme.accent;
+                            }
+                        }
+                    }
+
+                    // Slot 4: R4 (quick-dock[18], id=37)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        RailCard {
+                            x: 4px; y: 4px;
+                            width: parent.width - 4px;
+                            height: parent.height - 8px;
+                            title: "R4 (Rear)";
+                            status: "REAR";
+                            selected: root.selected-key-id == 37;
+                            pressed: root.quick-dock.length > 18 && root.quick-dock[18].pressed;
+                            kind: root.quick-dock.length > 18 ? root.quick-dock[18].kind : 0;
+                            clicked => { root.select-key(37); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.pad-override-note != "": Text {
+            text: root.pad-override-note;
+            font-size: Theme.fs-meta;
+            font-family: Theme.font-mono;
+            color: Theme.amber;
+            horizontal-alignment: center;
+        }
+
+        // Bottom Utility Strip (View, Capture, Menu)
+        HorizontalLayout {
+            height: 28px;
+            vertical-stretch: 0;
+            spacing: 10px;
+            alignment: center;
+            MiniChip {
+                width: 116px;
+                chip-h: 26px;
+                label: "− View (0x0a)";
+                selected: root.selected-key-id == 10;
+                pressed: root.quick-dock.length > 10 && root.quick-dock[10].pressed;
+                kind: root.quick-dock.length > 10 ? root.quick-dock[10].kind : 0;
+                clicked => { root.select-key(10); }
+            }
+            MiniChip {
+                width: 132px;
+                chip-h: 26px;
+                label: "CAP Capture (0x2d)";
+                selected: root.selected-key-id == 45;
+                pressed: root.quick-dock.length > 16 && root.quick-dock[16].pressed;
+                kind: root.quick-dock.length > 16 ? root.quick-dock[16].kind : 0;
+                clicked => { root.select-key(45); }
+            }
+            MiniChip {
+                width: 116px;
+                chip-h: 26px;
+                label: "+ Menu (0x0b)";
+                selected: root.selected-key-id == 11;
+                pressed: root.quick-dock.length > 11 && root.quick-dock[11].pressed;
+                kind: root.quick-dock.length > 11 ? root.quick-dock[11].kind : 0;
+                clicked => { root.select-key(11); }
+            }
+        }
+    }
+
+    // RIGHT COLUMN — Sub-tabbed configuration cards (min-width prevents clipping at all sizes!)
+    VerticalLayout {
+        horizontal-stretch: 0.95;
+        vertical-stretch: 1;
+        min-width: 540px;
+        max-width: 640px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            height: 28px;
+            vertical-stretch: 0;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                SegmentButton {
+                    text: "Mapping & Hardware";
+                    selected: root.right-subtab == 0;
+                    btn-height: 26px;
+                    clicked => { root.right-subtab = 0; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                SegmentButton {
+                    text: "Macros (L4 / R4)";
+                    selected: root.right-subtab == 1;
+                    btn-height: 26px;
+                    clicked => { root.right-subtab = 1; }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                spacing: 12px;
+                padding-right: 6px;
+                alignment: start;
+
+                // CARD 1: BUTTON MAPPING (0x05/0x01–0x02)
+                if root.right-subtab == 0: Card {
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        height: 26px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        Text {
+                            text: "BUTTON MAPPING — " + root.selected-key-label;
+                            font-size: Theme.fs-title;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout { alignment: center; StatusPill { text: root.selected-key-hex; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+                        VerticalLayout { alignment: center; StatusPill { text: "0x05/0x01–02"; fg: Theme.text-label; } }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Mode"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            VerticalLayout { alignment: center; SegmentButton { text: "Off"; selected: root.map-mode == 0; btn-height: 24px; clicked => { root.map-mode-changed(0); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "Pad"; selected: root.map-mode == 1; btn-height: 24px; clicked => { root.map-mode-changed(1); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "KB"; selected: root.map-mode == 2; btn-height: 24px; clicked => { root.map-mode-changed(2); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "Mouse"; selected: root.map-mode == 3; btn-height: 24px; clicked => { root.map-mode-changed(3); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "Media"; selected: root.map-mode == 4; btn-height: 24px; clicked => { root.map-mode-changed(4); } } }
+                        }
+                        Text { width: Theme.row-value-w; text: root.map-kind-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.amber; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Target"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            VerticalLayout { alignment: center; ActionButton { text: "◀"; btn-height: 24px; enabled: root.map-mode != 0; clicked => { root.map-target-step(-1); } } }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 24px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.bg-well;
+                                Text {
+                                    text: root.map-mode == 0 ? "Disabled / Macro" : root.map-target-label;
+                                    font-size: Theme.fs-meta;
+                                    font-family: Theme.font-mono;
+                                    color: root.map-mode == 0 ? Theme.text-muted : Theme.text-primary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout { alignment: center; ActionButton { text: "▶"; btn-height: 24px; enabled: root.map-mode != 0; clicked => { root.map-target-step(1); } } }
+                        }
+                        Text { width: Theme.row-value-w; text: root.map-target-code; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    if root.map-mode == 2: LabeledSliderRow {
+                        label: "KB Mod Mask";
+                        value: root.map-kb-mod;
+                        min-value: 0;
+                        max-value: 255;
+                        suffix: "";
+                        fill-color: Theme.amber;
+                        changed(v) => { root.map-kb-mod-changed(v); }
+                    }
+
+                    LabeledSliderRow {
+                        label: "Turbo Rate";
+                        value: root.map-turbo-hz;
+                        min-value: 0;
+                        max-value: 30;
+                        suffix: " Hz";
+                        fill-color: root.map-turbo-hz > 0 ? Theme.amber : Theme.accent;
+                        changed(v) => { root.map-turbo-changed(v); }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Behavior"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            ToggleSwitch {
+                                label: "Toggle (latch press)";
+                                checked: root.map-toggle;
+                                toggled(b) => { root.map-toggle-changed(b); }
+                            }
+                        }
+                        Text { width: Theme.row-value-w; text: root.map-toggle ? "ON" : "OFF"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: root.map-toggle ? Theme.accent : Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; vertical-stretch: 0; }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        ActionButton { text: "Reset to Self"; btn-height: 28px; clicked => { root.map-target-reset(); } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        ActionButton { text: "Apply Key"; primary: true; btn-height: 28px; clicked => { root.map-apply(); } }
+                    }
+                }
+
+                // CARD 2: D-PAD & HARDWARE LAYOUT (0x09/0x01)
+                if root.right-subtab == 0: Card {
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        height: 26px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        Text {
+                            text: "D-PAD & HARDWARE LAYOUT";
+                            font-size: Theme.fs-title;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout { alignment: center; StatusPill { text: "0x09/0x01"; fg: Theme.text-label; } }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: Theme.radius-control;
+                        border-width: 1px;
+                        border-color: Theme.amber.with-alpha(0.5);
+                        background: Theme.amber-soft;
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            VerticalLayout { alignment: center; StatusPill { text: "HW MODE"; fg: Theme.amber; bg: Theme.bg-well; border-col: Theme.amber; } }
+                            Text {
+                                text: "USB Switch/XInput/DS4 is hardware-only: hold View (-) + Menu (+) for 2–3 s.";
+                                font-size: Theme.fs-meta;
+                                color: Theme.text-primary;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "D-pad Mode"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            VerticalLayout { alignment: center; SegmentButton { text: "8-way"; selected: root.dpad-type == 0; btn-height: 24px; clicked => { root.dpad-type-changed(0); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "4-way Lock"; selected: root.dpad-type == 1; btn-height: 24px; clicked => { root.dpad-type-changed(1); } } }
+                        }
+                        Text { width: Theme.row-value-w; text: root.dpad-type == 1 ? "4-way" : "8-way"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Swap Axes"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            VerticalLayout { alignment: center; SegmentButton { text: "Off"; selected: root.dpad-mode == 0; btn-height: 24px; clicked => { root.dpad-mode-changed(0); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "D↔LS"; selected: root.dpad-mode == 1; btn-height: 24px; clicked => { root.dpad-mode-changed(1); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "D↔RS"; selected: root.dpad-mode == 2; btn-height: 24px; clicked => { root.dpad-mode-changed(2); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "LS↔RS"; selected: root.dpad-mode == 3; btn-height: 24px; clicked => { root.dpad-mode-changed(3); } } }
+                        }
+                        Text { width: Theme.row-value-w; text: root.dpad-mode == 0 ? "Off" : "Swap"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Face Layout"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            VerticalLayout { alignment: center; SegmentButton { text: "ABXY (Xbox)"; selected: root.dpad-layout == 1; btn-height: 24px; clicked => { root.dpad-layout-changed(1); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "BAYX (Switch)"; selected: root.dpad-layout == 2; btn-height: 24px; clicked => { root.dpad-layout-changed(2); } } }
+                        }
+                        Text { width: Theme.row-value-w; text: root.dpad-layout == 2 ? "BAYX" : "ABXY"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 12px;
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Dock Auto On/Off"; checked: root.dpad-smart-dock; toggled(b) => { root.dpad-smart-dock-changed(b); } } }
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Fast Trigger (HW)"; checked: root.dpad-fast-trigger; toggled(b) => { root.dpad-fast-trigger-changed(b); } } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; vertical-stretch: 0; }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        vertical-stretch: 0;
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        ActionButton { text: "Apply Layout"; primary: true; btn-height: 28px; clicked => { root.dpad-apply(); } }
+                    }
+                }
+
+                // CARD 3: MACROS (L4 / R4 — 0x01/0x01–0x02, 8 ms ticks)
+                if root.right-subtab == 1: Card {
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        height: 26px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        Text {
+                            text: "MACROS (L4 / R4)";
+                            font-size: Theme.fs-title;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout { alignment: center; SegmentButton { text: "L4 (0x24)"; selected: root.macro-slot-key == 36; btn-height: 24px; clicked => { root.macro-slot-changed(36); } } }
+                        VerticalLayout { alignment: center; SegmentButton { text: "R4 (0x25)"; selected: root.macro-slot-key == 37; btn-height: 24px; clicked => { root.macro-slot-changed(37); } } }
+                        VerticalLayout { alignment: center; StatusPill { text: "0x01/0x01–02"; fg: #D8B4FE; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Trigger Mode"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            VerticalLayout { alignment: center; SegmentButton { text: "Off"; selected: root.macro-trigger == 0; btn-height: 24px; clicked => { root.macro-trigger-changed(0); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "Once"; selected: root.macro-trigger == 1; btn-height: 24px; clicked => { root.macro-trigger-changed(1); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "Hold"; selected: root.macro-trigger == 2; btn-height: 24px; clicked => { root.macro-trigger-changed(2); } } }
+                            VerticalLayout { alignment: center; SegmentButton { text: "Loop"; selected: root.macro-trigger == 3; btn-height: 24px; clicked => { root.macro-trigger-changed(3); } } }
+                        }
+                        Text { width: Theme.row-value-w; text: root.macro-steps.length + "/32"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #D8B4FE; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text { width: Theme.row-label-w; text: "Cycle Repeat"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Repeat cycle"; checked: root.macro-loop; toggled(b) => { root.macro-loop-changed(b); } } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Text { width: Theme.row-value-w; text: root.macro-cycle-ms + "ms"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    if root.macro-loop: LabeledSliderRow {
+                        label: "Cycle Time";
+                        value: root.macro-cycle-ms;
+                        min-value: 0;
+                        max-value: 4000;
+                        suffix: " ms";
+                        fill-color: Theme.purple;
+                        changed(v) => { root.macro-cycle-changed(v); }
+                    }
+
+                    Rectangle {
+                        min-height: 44px;
+                        vertical-stretch: 0;
+                        border-radius: Theme.radius-control;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        background: Theme.bg-well;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 4px;
+                            if root.macro-steps.length == 0: Text {
+                                text: "No macro steps (empty — Clear restores Self mapping on hardware).";
+                                font-size: Theme.fs-meta;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                            }
+                            for step in root.macro-steps: HorizontalLayout {
+                                height: 24px;
+                                vertical-stretch: 0;
+                                spacing: 6px;
+                                Text { width: 28px; text: "#" + step.index; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.purple; vertical-alignment: center; }
+                                Text { text: step.summary; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Text { text: step.timing; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; vertical-alignment: center; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ActionButton { text: "✕"; btn-height: 20px; danger: true; clicked => { root.macro-remove-step(step.index); } }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        spacing: 6px;
+                        Text { width: Theme.row-label-w; text: "Add Step (8 ms)"; font-size: Theme.fs-label; color: Theme.text-label; vertical-alignment: center; }
+                        VerticalLayout { alignment: center; ActionButton { text: "◀"; btn-height: 24px; clicked => { root.macro-new-btn-step(-1); } } }
+                        Rectangle {
+                            width: 68px;
+                            height: 24px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.bg-well;
+                            Text { text: root.macro-new-btn-label; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        VerticalLayout { alignment: center; ActionButton { text: "▶"; btn-height: 24px; clicked => { root.macro-new-btn-step(1); } } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        VerticalLayout { alignment: center; ActionButton { text: "+ Add Step"; btn-height: 24px; enabled: root.macro-steps.length < 32; clicked => { root.macro-add-step(); } } }
+                    }
+
+                    LabeledSliderRow { label: "Start Delay"; value: root.macro-new-start-ms; min-value: 0; max-value: 2000; suffix: " ms"; fill-color: Theme.purple; changed(v) => { root.macro-new-start-changed(v); } }
+                    LabeledSliderRow { label: "Hold Duration"; value: root.macro-new-dur-ms; min-value: 8; max-value: 1000; suffix: " ms"; fill-color: Theme.purple; changed(v) => { root.macro-new-dur-changed(v); } }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; vertical-stretch: 0; }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        ActionButton { text: "Clear Macro (0xFF)"; danger: true; btn-height: 28px; clicked => { root.macro-clear(); } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        ActionButton { text: "Apply Macro"; primary: true; btn-height: 28px; clicked => { root.macro-apply(); } }
+                    }
+                }
+            }
+        }
+    }
+}

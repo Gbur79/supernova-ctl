@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2536"/>
+      <stop offset="52%" stop-color="#121620"/>
+      <stop offset="100%" stop-color="#0C1018"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="padGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2D364A"/>
+      <stop offset="100%" stop-color="#181D28"/>
+    </linearGradient>
+    <linearGradient id="novaGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#C4B5FD"/>
+    </linearGradient>
+    <radialGradient id="novaGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.0"/>
+    </radialGradient>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded squircle badge -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="7"/>
+
+  <!-- Subtle nova halo behind controller center -->
+  <circle cx="128" cy="126" r="88" fill="url(#novaGlow)"/>
+
+  <!-- RGB accent strip across top of controller -->
+  <path d="M84 82 C108 75, 148 75, 172 82" fill="none" stroke="url(#rimGrad)" stroke-width="6" stroke-linecap="round" opacity="0.95"/>
+
+  <!-- Modern ergonomic gamepad silhouette -->
+  <path d="
+    M 82 88
+    C 104 82, 152 82, 174 88
+    C 194 94, 210 112, 214 138
+    L 221 174
+    C 224 190, 212 204, 196 202
+    C 184 200, 175 190, 166 174
+    C 159 162, 152 158, 128 158
+    C 104 158, 97 162, 90 174
+    C 81 190, 72 200, 60 202
+    C 44 204, 32 190, 35 174
+    L 42 138
+    C 46 112, 62 94, 82 88 Z
+  " fill="url(#padGrad)" stroke="#475569" stroke-width="3.5" stroke-linejoin="round"/>
+
+  <!-- Glowing RGB wing accent lines -->
+  <path d="M 55 128 Q 50 156 46 175" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
+  <path d="M 201 128 Q 206 156 210 175" fill="none" stroke="#A78BFA" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
+
+  <!-- Left thumbstick -->
+  <circle cx="75" cy="116" r="15.5" fill="#0F131B" stroke="#38BDF8" stroke-width="3.2"/>
+  <circle cx="75" cy="116" r="8.5" fill="#1E293B"/>
+
+  <!-- D-pad (clear of left thumbstick) -->
+  <path d="M 96 130 H 106 V 138 H 114 V 148 H 106 V 156 H 96 V 148 H 88 V 138 H 96 Z"
+        fill="#0F131B" stroke="#64748B" stroke-width="1.8" stroke-linejoin="round"/>
+
+  <!-- Right thumbstick (lower) -->
+  <circle cx="155" cy="143" r="14.5" fill="#0F131B" stroke="#A78BFA" stroke-width="3"/>
+  <circle cx="155" cy="143" r="8" fill="#1E293B"/>
+
+  <!-- ABXY dots -->
+  <circle cx="180" cy="103" r="5.5" fill="#FACC15"/>
+  <circle cx="193" cy="116" r="5.5" fill="#F43F5E"/>
+  <circle cx="180" cy="129" r="5.5" fill="#22C55E"/>
+  <circle cx="167" cy="116" r="5.5" fill="#38BDF8"/>
+
+  <!-- Center 4-point Super Nova star emblem -->
+  <path d="
+    M 128 89
+    Q 131 108 148 110
+    Q 131 112 128 131
+    Q 125 112 108 110
+    Q 125 108 128 89 Z
+  " fill="url(#novaGrad)" filter="url(#softGlow)"/>
+  <circle cx="128" cy="110" r="3.2" fill="#FFFFFF"/>
+</svg>

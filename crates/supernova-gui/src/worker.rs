@@ -1,0 +1,1319 @@
+//! Single-owner background device worker thread with centralized `LiveStreamMode` lease.
+//!
+//! Safety invariants:
+//! - Exclusively owns `HidrawTransport` (zero concurrent fd access / `drain_stale()` races).
+//! - Centralized `StreamLease` state machine guarantees `0x0A/0x02 = Off` when leaving live tabs,
+//!   before every config read/write/save/backup/restore transaction, on `SIGINT`/`SIGTERM`,
+//!   and on window close (`on_close_requested`).
+//! - ZERO `invoke_from_event_loop` from the 125 Hz HID loop: samples only update
+//!   `Arc<Mutex<SharedLiveState>>` and bump monotonic `seq: u64`, pulled by the UI's 60 Hz timer.
+//! - Discrete low-frequency `WorkerEvent`s invoke `wake_ui` so static tabs keep idle CPU at ~0%.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use supernova_core::POLLING_HZ;
+use supernova_core::ipc::{GUI_LOCK_TIMEOUT, StatusSnapshot, now_epoch_ms};
+use supernova_core::model::{ConnectionKind, DeviceInfo, LiveState, StateReportMode};
+use supernova_core::ops::{
+    WriteOptions, clear_macro, default_backup_dir, ensure_super_nova, replace_macro,
+    restore_backup, save_config_page, test_vibrate, update_dpad_param, update_key_mapping,
+    update_light_color, update_light_param, update_motion_curve, update_motion_mapping,
+    update_stick_curve, update_stick_mapping, update_trigger_param, update_vibrate,
+};
+use supernova_core::protocol::parse_live_state;
+use supernova_core::safety::AllowedOpcode;
+use supernova_core::snapshot::{
+    FullStatus, diff_snapshots, load_backup_json, read_snapshot, read_status, save_backup_json,
+};
+use supernova_core::transport::{HidrawTransport, Link};
+
+use crate::state::{
+    EditableConfig, SharedLiveState, WorkerCmd, WorkerEvent, diagnose_disconnect_hint_at,
+};
+
+const STREAM_POLL_TIMEOUT: Duration = Duration::from_millis(16);
+const DEMO_TICK: Duration = Duration::from_millis(1000 / POLLING_HZ as u64); // 8 ms = 125 Hz
+const TEST_PULSE_DURATION: Duration = Duration::from_millis(300);
+
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Explicit stream mode mirroring wire `0x0A/0x02` (`StateReportMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveStreamMode {
+    #[default]
+    Off,
+    Raw,
+    Mapped,
+}
+
+impl From<StateReportMode> for LiveStreamMode {
+    fn from(mode: StateReportMode) -> Self {
+        match mode {
+            StateReportMode::Off => Self::Off,
+            StateReportMode::Raw => Self::Raw,
+            StateReportMode::Mapped => Self::Mapped,
+        }
+    }
+}
+
+impl From<LiveStreamMode> for StateReportMode {
+    fn from(mode: LiveStreamMode) -> Self {
+        match mode {
+            LiveStreamMode::Off => Self::Off,
+            LiveStreamMode::Raw => Self::Raw,
+            LiveStreamMode::Mapped => Self::Mapped,
+        }
+    }
+}
+
+/// Centralized lease state machine guaranteeing `0x0A/0x02 = Off` on every safety boundary.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamLease {
+    desired: LiveStreamMode,
+    paused_for_tx: bool,
+    closing: bool,
+    hw_mode: LiveStreamMode,
+}
+
+impl StreamLease {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            desired: LiveStreamMode::Off,
+            paused_for_tx: false,
+            closing: false,
+            hw_mode: LiveStreamMode::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.hw_mode, LiveStreamMode::Off)
+    }
+
+    #[must_use]
+    pub const fn effective_target(&self) -> LiveStreamMode {
+        if self.closing || self.paused_for_tx {
+            LiveStreamMode::Off
+        } else {
+            self.desired
+        }
+    }
+
+    /// Requests a new desired stream mode; returns `Some(target)` when hardware must change.
+    pub fn set_desired(&mut self, mode: LiveStreamMode) -> Option<LiveStreamMode> {
+        self.desired = if self.closing {
+            LiveStreamMode::Off
+        } else {
+            mode
+        };
+        let eff = self.effective_target();
+        if eff != self.hw_mode { Some(eff) } else { None }
+    }
+
+    /// Pauses live streaming before any config read/write/save/backup/restore transaction.
+    pub fn begin_tx(&mut self) -> Option<LiveStreamMode> {
+        self.paused_for_tx = true;
+        if self.hw_mode != LiveStreamMode::Off {
+            Some(LiveStreamMode::Off)
+        } else {
+            None
+        }
+    }
+
+    /// Ends a config transaction and returns the mode to restore (if still desired and not closing).
+    pub fn end_tx(&mut self) -> Option<LiveStreamMode> {
+        self.paused_for_tx = false;
+        let eff = self.effective_target();
+        if eff != self.hw_mode { Some(eff) } else { None }
+    }
+
+    /// Transitions irrevocably to shutdown (`0x0A/0x02 = Off`).
+    pub fn begin_shutdown(&mut self) -> Option<LiveStreamMode> {
+        self.closing = true;
+        self.desired = LiveStreamMode::Off;
+        if self.hw_mode != LiveStreamMode::Off {
+            Some(LiveStreamMode::Off)
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_hw_applied(&mut self, mode: LiveStreamMode) {
+        self.hw_mode = mode;
+    }
+}
+
+/// Returns `true` when the GUI worker should keep holding `/dev/hidrawN` and `HidLock`.
+/// When idle (no live stream and no active vibration pulse), the transport is released
+/// immediately so `supernova-cli` and `supernova-tray` can acquire the device without contention.
+#[must_use]
+pub const fn should_hold_transport(
+    lease_active: bool,
+    pulse_active: bool,
+    tx_active: bool,
+) -> bool {
+    lease_active || pulse_active || tx_active
+}
+
+/// Handle owned by the UI controller; guarantees orderly `Shutdown` + `join()` on exit/drop.
+pub struct WorkerHandle {
+    tx: SyncSender<WorkerCmd>,
+    rx: Receiver<WorkerEvent>,
+    live: Arc<Mutex<SharedLiveState>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    pub fn spawn(
+        demo: bool,
+        interrupt: &'static AtomicBool,
+        status_snapshot: Arc<Mutex<StatusSnapshot>>,
+        wake_ui: WakeFn,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd>(32);
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let live = Arc::new(Mutex::new(SharedLiveState::default()));
+        let live_clone = Arc::clone(&live);
+
+        let join = thread::Builder::new()
+            .name("supernova-io".to_owned())
+            .spawn(move || {
+                let mut runner = WorkerRunner {
+                    cmd_rx,
+                    evt_tx,
+                    live: live_clone,
+                    status_snapshot,
+                    interrupt,
+                    wake_ui,
+                    demo,
+                    session_connected: false,
+                    transport: None,
+                    lease: StreamLease::new(),
+                    session_backup_done: false,
+                    pulse_deadline: None,
+                    demo_start: Instant::now(),
+                    last_demo_tick: Instant::now(),
+                };
+                runner.run();
+            })
+            .ok();
+
+        Self {
+            tx: cmd_tx,
+            rx: evt_rx,
+            live,
+            join,
+        }
+    }
+
+    pub fn send(&self, cmd: WorkerCmd) {
+        let _ = self.tx.try_send(cmd);
+    }
+
+    pub fn poll_events(&self) -> Vec<WorkerEvent> {
+        let mut out = Vec::new();
+        while let Ok(evt) = self.rx.try_recv() {
+            out.push(evt);
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn live_arc(&self) -> &Arc<Mutex<SharedLiveState>> {
+        &self.live
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct WorkerRunner {
+    cmd_rx: Receiver<WorkerCmd>,
+    evt_tx: mpsc::Sender<WorkerEvent>,
+    live: Arc<Mutex<SharedLiveState>>,
+    status_snapshot: Arc<Mutex<StatusSnapshot>>,
+    interrupt: &'static AtomicBool,
+    wake_ui: WakeFn,
+    demo: bool,
+    session_connected: bool,
+    transport: Option<HidrawTransport>,
+    lease: StreamLease,
+    session_backup_done: bool,
+    pulse_deadline: Option<Instant>,
+    demo_start: Instant,
+    last_demo_tick: Instant,
+}
+
+impl WorkerRunner {
+    fn run(&mut self) {
+        self.handle_connect();
+
+        loop {
+            if self.interrupt.load(Ordering::Relaxed) {
+                self.stop_pulse_and_stream();
+                (self.wake_ui)();
+                break;
+            }
+
+            if let Some(deadline) = self.pulse_deadline
+                && Instant::now() >= deadline
+            {
+                self.stop_pulse();
+            }
+
+            let mut should_exit = false;
+            loop {
+                match self.cmd_rx.try_recv() {
+                    Ok(WorkerCmd::Shutdown) => {
+                        should_exit = true;
+                        break;
+                    }
+                    Ok(cmd) => self.handle_cmd(cmd),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        should_exit = true;
+                        break;
+                    }
+                }
+            }
+            if should_exit {
+                self.stop_pulse_and_stream();
+                break;
+            }
+
+            if self.demo {
+                if self.lease.is_active() {
+                    let now = Instant::now();
+                    if now.duration_since(self.last_demo_tick) >= DEMO_TICK {
+                        self.last_demo_tick = now;
+                        self.push_demo_sample(now);
+                    }
+                    thread::sleep(Duration::from_millis(4));
+                } else {
+                    self.wait_for_cmd(Duration::from_millis(50));
+                }
+            } else if self.lease.is_active() {
+                self.poll_hid_stream();
+            } else {
+                let wait = self.pulse_deadline.map_or(Duration::from_millis(50), |d| {
+                    d.saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50))
+                });
+                self.wait_for_cmd(wait);
+            }
+        }
+    }
+
+    fn wait_for_cmd(&mut self, timeout: Duration) {
+        match self.cmd_rx.recv_timeout(timeout) {
+            Ok(WorkerCmd::Shutdown) => {
+                self.stop_pulse_and_stream();
+                self.interrupt.store(true, Ordering::Relaxed);
+            }
+            Ok(cmd) => self.handle_cmd(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.stop_pulse_and_stream();
+                self.interrupt.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Emits a rare discrete lifecycle/command event and wakes the Slint event loop.
+    /// NEVER called from the 125 Hz live-stream path.
+    fn emit(&self, evt: WorkerEvent) {
+        let _ = self.evt_tx.send(evt);
+        (self.wake_ui)();
+    }
+
+    fn update_status_snapshot<F: FnOnce(&mut StatusSnapshot)>(&self, f: F) {
+        let mut snap = self
+            .status_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&mut snap);
+        snap.updated_at_epoch_ms = now_epoch_ms();
+    }
+
+    fn ensure_transport(&mut self) -> Result<(), supernova_core::error::CoreError> {
+        if self.transport.is_some() {
+            return Ok(());
+        }
+        match HidrawTransport::open_first_wait(GUI_LOCK_TIMEOUT) {
+            Ok(link) => {
+                self.transport = Some(link);
+                self.update_status_snapshot(|s| s.busy = true);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn release_transport(&mut self) {
+        if self.transport.take().is_some() {
+            self.lease.mark_hw_applied(LiveStreamMode::Off);
+            self.update_status_snapshot(|s| s.busy = false);
+        }
+    }
+
+    fn release_transport_if_idle(&mut self) {
+        if !should_hold_transport(self.lease.is_active(), self.pulse_deadline.is_some(), false) {
+            self.release_transport();
+        }
+    }
+
+    fn emit_disconnected(&mut self, reason: String) {
+        self.session_connected = false;
+        self.release_transport();
+        self.update_status_snapshot(|s| {
+            s.connected = false;
+            s.busy = false;
+            s.dirty_ram = false;
+        });
+        let hint = diagnose_disconnect_hint_at(Path::new("/sys/bus/usb/devices"), &reason);
+        self.emit(WorkerEvent::Disconnected { reason, hint });
+    }
+
+    fn emit_err(&self, msg: impl Into<String>) {
+        self.emit(WorkerEvent::Error {
+            message: msg.into(),
+        });
+    }
+
+    fn apply_hw_stream(&mut self, mode: LiveStreamMode) {
+        self.apply_hw_stream_with_tx(mode, false);
+    }
+
+    fn apply_hw_stream_with_tx(&mut self, mode: LiveStreamMode, tx_active: bool) {
+        let enable = !matches!(mode, LiveStreamMode::Off);
+        if self.demo {
+            self.lease.mark_hw_applied(mode);
+            self.update_status_snapshot(|s| s.busy = enable);
+            if let Ok(mut live) = self.live.lock() {
+                if enable {
+                    live.stream_active = true;
+                    live.seq = live.seq.wrapping_add(1);
+                } else {
+                    live.mark_stream_off();
+                }
+            }
+            return;
+        }
+
+        if enable
+            && self.session_connected
+            && let Err(err) = self.ensure_transport()
+        {
+            self.lease.mark_hw_applied(LiveStreamMode::Off);
+            if let Ok(mut live) = self.live.lock() {
+                live.mark_stream_off();
+            }
+            if matches!(err, supernova_core::error::CoreError::DeviceNotFound) {
+                self.emit_disconnected(format!("Device disconnected: {err}"));
+            } else {
+                self.emit_err(format!("Cannot start live stream: {err}"));
+            }
+            return;
+        }
+
+        if let Some(link) = self.transport.as_mut() {
+            let wire_mode = StateReportMode::from(mode) as u8;
+            if let Err(err) = link.request(AllowedOpcode::SetGamepadStateReport, &[wire_mode]) {
+                if enable {
+                    self.emit_err(format!("Failed to toggle 0x0A/0x02 stream: {err}"));
+                }
+                self.lease.mark_hw_applied(LiveStreamMode::Off);
+            } else {
+                self.lease.mark_hw_applied(mode);
+            }
+        } else {
+            self.lease.mark_hw_applied(LiveStreamMode::Off);
+        }
+
+        if !enable
+            && !should_hold_transport(
+                self.lease.is_active(),
+                self.pulse_deadline.is_some(),
+                tx_active,
+            )
+        {
+            self.release_transport();
+        }
+
+        if let Ok(mut live) = self.live.lock() {
+            if self.lease.is_active() {
+                live.stream_active = true;
+                live.seq = live.seq.wrapping_add(1);
+            } else {
+                live.mark_stream_off();
+            }
+        }
+    }
+
+    fn stop_pulse(&mut self) {
+        self.pulse_deadline = None;
+        if !self.demo
+            && let Some(link) = self.transport.as_mut()
+        {
+            let _ = test_vibrate(link, 0, 0, 0, 0);
+        }
+        self.release_transport_if_idle();
+    }
+
+    fn stop_pulse_and_stream(&mut self) {
+        self.pulse_deadline = None;
+        if !self.demo
+            && let Some(link) = self.transport.as_mut()
+        {
+            let _ = test_vibrate(link, 0, 0, 0, 0);
+        }
+        if let Some(target) = self.lease.begin_shutdown() {
+            self.apply_hw_stream(target);
+        } else if let Ok(mut live) = self.live.lock() {
+            live.mark_stream_off();
+        }
+        self.release_transport();
+    }
+
+    /// Runs a config transaction with `0x0A/0x02 = Off` enforced by `StreamLease`,
+    /// acquires `HidLock` on demand if idle, restores streaming if still desired,
+    /// and releases `Transport` / `HidLock` again when returning to idle.
+    fn with_paused_stream<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, String>,
+    {
+        if !self.session_connected {
+            self.emit_err("No device connected");
+            return;
+        }
+        if let Err(err) = self.ensure_transport() {
+            if matches!(err, supernova_core::error::CoreError::DeviceNotFound) {
+                self.emit_disconnected(format!("Device disconnected: {err}"));
+            } else {
+                self.emit_err(err.to_string());
+            }
+            return;
+        }
+        if let Some(off) = self.lease.begin_tx() {
+            self.apply_hw_stream_with_tx(off, true);
+        }
+        let result = if let Some(link) = self.transport.as_mut() {
+            f(link, &mut self.session_backup_done)
+        } else {
+            Err("Device disconnected".to_owned())
+        };
+        match result {
+            Ok(Some(evt)) => self.emit(evt),
+            Ok(None) => {}
+            Err(msg) => self.emit_err(msg),
+        }
+        if let Some(restore) = self.lease.end_tx()
+            && self.transport.is_some()
+        {
+            self.apply_hw_stream(restore);
+        }
+        self.release_transport_if_idle();
+    }
+
+    fn sync_status_from_config(&self, cfg: &EditableConfig, dirty_ram: Option<bool>) {
+        self.update_status_snapshot(|s| {
+            s.layout = Some(cfg.dpad.layout);
+            s.brightness = Some(cfg.light_param.brightness.get());
+            if let Some(dirty) = dirty_ram {
+                s.dirty_ram = dirty;
+            }
+        });
+    }
+
+    fn handle_connect(&mut self) {
+        if self.demo {
+            let status = FullStatus {
+                connection: ConnectionKind::WiredUsbC,
+                device_info: DeviceInfo {
+                    device_type: 3,
+                    fw_major: 1,
+                    fw_minor: 2,
+                    fw_patch: 4,
+                    mac: [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01],
+                    battery_percent: None,
+                    charging: true,
+                    theme_id: 0,
+                },
+                dongle_version: None,
+                dongle_mac: None,
+                stick_trigger_cal_status: 1,
+                gyro_cal_status: 1,
+            };
+            let cfg = EditableConfig::demo_default();
+            self.session_connected = true;
+            self.update_status_snapshot(|s| {
+                s.connected = true;
+                s.demo = true;
+                s.busy = false;
+                s.connection = Some(status.connection);
+                s.battery_percent = status.device_info.battery_percent;
+                s.charging = status.device_info.charging;
+                s.pad_fw = Some(status.device_info.firmware_string());
+                s.dongle_fw = None;
+                s.layout = Some(cfg.dpad.layout);
+                s.brightness = Some(cfg.light_param.brightness.get());
+                s.dirty_ram = false;
+            });
+            self.demo_start = Instant::now();
+            self.emit(WorkerEvent::Connected {
+                status,
+                config: Box::new(cfg),
+                demo: true,
+            });
+            if let Some(mode) = self.lease.set_desired(self.lease.desired) {
+                self.apply_hw_stream(mode);
+            } else {
+                // Ensure demo starts streaming if desired was already set before connect.
+                let eff = self.lease.effective_target();
+                if eff != LiveStreamMode::Off {
+                    self.apply_hw_stream(eff);
+                }
+            }
+            return;
+        }
+
+        if let Some(off) = self.lease.begin_tx() {
+            self.apply_hw_stream(off);
+        }
+        self.session_connected = false;
+        self.release_transport();
+        self.session_backup_done = false;
+
+        match HidrawTransport::open_first_wait(GUI_LOCK_TIMEOUT) {
+            Ok(mut link) => {
+                if let Err(err) = ensure_super_nova(&mut link) {
+                    self.emit_disconnected(format!("Device guard rejected hardware: {err}"));
+                    let _ = self.lease.end_tx();
+                    return;
+                }
+                let _ = link.request(
+                    AllowedOpcode::SetGamepadStateReport,
+                    &[StateReportMode::Off as u8],
+                );
+                let status = match read_status(&mut link) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.emit_disconnected(format!("Failed to read device status: {err}"));
+                        let _ = self.lease.end_tx();
+                        return;
+                    }
+                };
+                let snap = match read_snapshot(&mut link, true) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.emit_disconnected(format!("Failed to read config snapshot: {err}"));
+                        let _ = self.lease.end_tx();
+                        return;
+                    }
+                };
+                let cfg = match EditableConfig::from_backup(&snap) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.emit_disconnected(format!("Failed to parse config snapshot: {err}"));
+                        let _ = self.lease.end_tx();
+                        return;
+                    }
+                };
+                self.transport = Some(link);
+                self.session_connected = true;
+                self.update_status_snapshot(|s| {
+                    s.connected = true;
+                    s.demo = false;
+                    s.busy = true;
+                    s.connection = Some(status.connection);
+                    s.battery_percent = status.device_info.battery_percent;
+                    s.charging = status.device_info.charging;
+                    s.pad_fw = Some(status.device_info.firmware_string());
+                    s.dongle_fw = status.dongle_version.map(|v| v.firmware_hex());
+                    s.layout = Some(cfg.dpad.layout);
+                    s.brightness = Some(cfg.light_param.brightness.get());
+                    s.dirty_ram = false;
+                });
+                self.emit(WorkerEvent::Connected {
+                    status,
+                    config: Box::new(cfg),
+                    demo: false,
+                });
+                if let Some(restore) = self.lease.end_tx() {
+                    self.apply_hw_stream(restore);
+                }
+                // Immediately release `HidrawTransport`/`HidLock` if no stream is active.
+                self.release_transport_if_idle();
+            }
+            Err(err) => {
+                let _ = self.lease.end_tx();
+                self.emit_disconnected(format!("{err}"));
+            }
+        }
+    }
+
+    fn maybe_session_backup(
+        link: &mut HidrawTransport,
+        session_backup_done: &mut bool,
+    ) -> Result<(), String> {
+        if *session_backup_done {
+            return Ok(());
+        }
+        let snap = read_snapshot(link, true).map_err(|e| format!("auto-backup read: {e}"))?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let path = default_backup_dir().join(format!("gui-session-{ts}.json"));
+        save_backup_json(&path, &snap).map_err(|e| format!("auto-backup write: {e}"))?;
+        *session_backup_done = true;
+        Ok(())
+    }
+
+    fn write_opts() -> WriteOptions {
+        WriteOptions {
+            save: false,
+            auto_backup: false,
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: WorkerCmd) {
+        match cmd {
+            WorkerCmd::Connect => self.handle_connect(),
+            WorkerCmd::SetStreamMode(mode) => {
+                let target = LiveStreamMode::from(mode);
+                if let Some(next) = self.lease.set_desired(target) {
+                    self.apply_hw_stream(next);
+                }
+            }
+            WorkerCmd::Reload => {
+                if self.demo {
+                    self.emit(WorkerEvent::ConfigReloaded(Box::new(
+                        EditableConfig::demo_default(),
+                    )));
+                    self.emit(WorkerEvent::OpOk {
+                        message: "Reloaded demo defaults".to_owned(),
+                        dirty: false,
+                    });
+                    return;
+                }
+                let mut new_cfg = None;
+                self.with_paused_stream(|link, _| {
+                    let snap =
+                        read_snapshot(link, true).map_err(|e| format!("Reload failed: {e}"))?;
+                    let cfg = EditableConfig::from_backup(&snap)?;
+                    new_cfg = Some(cfg.clone());
+                    Ok(Some(WorkerEvent::ConfigReloaded(Box::new(cfg))))
+                });
+                if let Some(cfg) = new_cfg.as_ref() {
+                    self.sync_status_from_config(cfg, Some(false));
+                }
+            }
+            WorkerCmd::ApplyKeyMapping(km) => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!("[demo] Updated key 0x{:02x} in RAM", km.source_key),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let res = update_key_mapping(link, km.source_key, Self::write_opts(), |dst| {
+                        dst.toggle = km.toggle;
+                        dst.turbo_mode = km.turbo_mode;
+                        dst.turbo_times = km.turbo_times;
+                        dst.mapping_type = km.mapping_type;
+                        dst.count = km.count;
+                        dst.codes = km.codes;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Key mapping write failed: {e}"))?;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: if res.changed {
+                            format!("Applied key 0x{:02x} (RMW + read-back OK)", km.source_key)
+                        } else {
+                            format!("Key 0x{:02x} unchanged", km.source_key)
+                        },
+                        dirty: res.changed,
+                    }))
+                });
+            }
+            WorkerCmd::ApplyDpad(dp) => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: "[demo] Updated D-pad & Layout in RAM".to_owned(),
+                        dirty: true,
+                    });
+                    return;
+                }
+                let mut applied_layout = None;
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let res = update_dpad_param(link, Self::write_opts(), |dst| {
+                        dst.dpad_type = dp.dpad_type;
+                        dst.mode = dp.mode;
+                        dst.layout = dp.layout;
+                        dst.smart_start_stop = dp.smart_start_stop;
+                        dst.fast_trigger = dp.fast_trigger;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("D-pad write failed: {e}"))?;
+                    applied_layout = Some((res.after.layout, res.changed));
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: "Applied D-pad & Layout (RMW + read-back OK)".to_owned(),
+                        dirty: res.changed,
+                    }))
+                });
+                if let Some((layout, changed)) = applied_layout {
+                    self.update_status_snapshot(|s| {
+                        s.layout = Some(layout);
+                        if changed {
+                            s.dirty_ram = true;
+                        }
+                    });
+                }
+            }
+            WorkerCmd::ApplyMacro { key, steps } => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!(
+                            "[demo] Saved {} macro step(s) on 0x{key:02x}",
+                            steps.len()
+                        ),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    replace_macro(link, key, &steps, Self::write_opts())
+                        .map_err(|e| format!("Macro replace failed: {e}"))?;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: format!("Applied {} macro step(s) on 0x{key:02x} OK", steps.len()),
+                        dirty: true,
+                    }))
+                });
+            }
+            WorkerCmd::ClearMacro { key } => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!("[demo] Cleared macro 0x{key:02x} (restored Self)"),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let rep = clear_macro(link, key, false, Self::write_opts())
+                        .map_err(|e| format!("Clear macro failed: {e}"))?;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: if rep.keymap_restored_to_self {
+                            format!("Cleared macro 0x{key:02x} and restored Self mapping")
+                        } else {
+                            format!("Cleared macro 0x{key:02x}")
+                        },
+                        dirty: true,
+                    }))
+                });
+            }
+            WorkerCmd::ApplyStick { mapping, curve } => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!("[demo] Updated stick {} in RAM", mapping.stick),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let c_res = update_stick_curve(link, curve.stick, Self::write_opts(), |dst| {
+                        dst.shape = curve.shape;
+                        dst.axis_ratio = curve.axis_ratio;
+                        dst.points = curve.points;
+                        dst.curve_type = curve.curve_type;
+                        dst.curvature = curve.curvature;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Stick curve write failed: {e}"))?;
+                    let m_res =
+                        update_stick_mapping(link, mapping.stick, Self::write_opts(), |dst| {
+                            dst.angle = mapping.angle;
+                            dst.inner_trigger_range = mapping.inner_trigger_range;
+                            dst.outer_trigger_range = mapping.outer_trigger_range;
+                            dst.invert_x = mapping.invert_x;
+                            dst.invert_y = mapping.invert_y;
+                            dst.mode = mapping.mode;
+                            dst.state = mapping.state;
+                            dst.mouse_sens_x = mapping.mouse_sens_x;
+                            dst.mouse_sens_y = mapping.mouse_sens_y;
+                            dst.mouse_invert_x = mapping.mouse_invert_x;
+                            dst.mouse_invert_y = mapping.mouse_invert_y;
+                            Ok(())
+                        })
+                        .map_err(|e| format!("Stick mapping write failed: {e}"))?;
+                    let label = if mapping.stick == 0 { "Left" } else { "Right" };
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: format!("Applied {label} Stick (RMW + read-back OK)"),
+                        dirty: c_res.changed || m_res.changed,
+                    }))
+                });
+            }
+            WorkerCmd::ApplyTrigger(tp) => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!(
+                            "[demo] Updated trigger {} in RAM",
+                            if tp.trigger == 0 { "LT" } else { "RT" }
+                        ),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let res = update_trigger_param(link, tp.trigger, Self::write_opts(), |dst| {
+                        dst.hair_mode = tp.hair_mode;
+                        dst.hair_begin = tp.hair_begin;
+                        dst.hair_end = tp.hair_end;
+                        dst.points = tp.points;
+                        dst.curve_type = tp.curve_type;
+                        dst.curvature = tp.curvature;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Trigger write failed: {e}"))?;
+                    let label = if tp.trigger == 0 { "LT" } else { "RT" };
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: format!("Applied {label} (RMW + read-back OK)"),
+                        dirty: res.changed,
+                    }))
+                });
+            }
+            WorkerCmd::ApplyMotion { mapping, curve } => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: "[demo] Updated Motion/Gyro in RAM".to_owned(),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let c_res = update_motion_curve(link, Self::write_opts(), |dst| {
+                        dst.axis_ratio = curve.axis_ratio;
+                        dst.points = curve.points;
+                        dst.curve_type = curve.curve_type;
+                        dst.curvature = curve.curvature;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Motion curve write failed: {e}"))?;
+                    let m_res = update_motion_mapping(link, Self::write_opts(), |dst| {
+                        dst.angle = mapping.angle;
+                        dst.output_trigger_range = mapping.output_trigger_range;
+                        dst.mode = mapping.mode;
+                        dst.sensor_type = mapping.sensor_type;
+                        dst.shooting_mode = mapping.shooting_mode;
+                        dst.key = mapping.key;
+                        dst.trigger = mapping.trigger;
+                        dst.stick_sens_x = mapping.stick_sens_x;
+                        dst.stick_sens_y = mapping.stick_sens_y;
+                        dst.invert_x = mapping.invert_x;
+                        dst.invert_y = mapping.invert_y;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Motion mapping write failed: {e}"))?;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: "Applied Motion/Gyro (RMW + read-back OK)".to_owned(),
+                        dirty: c_res.changed || m_res.changed,
+                    }))
+                });
+            }
+            WorkerCmd::ApplyVibrate(vib) => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: "[demo] Updated vibration in RAM".to_owned(),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let res = update_vibrate(link, Self::write_opts(), |dst| {
+                        *dst = vib;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Vibration write failed: {e}"))?;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: "Applied vibration (RMW + read-back OK)".to_owned(),
+                        dirty: res.changed,
+                    }))
+                });
+            }
+            WorkerCmd::TestPulse { left, right } => {
+                if self.demo {
+                    self.pulse_deadline = Some(Instant::now() + TEST_PULSE_DURATION);
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!("[demo] Test pulse L={left}% R={right}% (300 ms)"),
+                        dirty: false,
+                    });
+                    return;
+                }
+                // Arm deadline before `with_paused_stream` so the transport lock stays held
+                // until `stop_pulse()` sends 0/0/0/0 (zero unlock/relock bounce).
+                self.pulse_deadline = Some(Instant::now() + TEST_PULSE_DURATION);
+                let mut armed = false;
+                self.with_paused_stream(|link, _| {
+                    test_vibrate(link, left, right, 0, 0)
+                        .map_err(|e| format!("Test pulse failed: {e}"))?;
+                    armed = true;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: format!("Test pulse L={left}% R={right}% (auto-stop 300 ms)"),
+                        dirty: false,
+                    }))
+                });
+                if !armed {
+                    self.pulse_deadline = None;
+                    self.release_transport_if_idle();
+                }
+            }
+            WorkerCmd::ApplyLightParam(lp) => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: "[demo] Updated light animation in RAM".to_owned(),
+                        dirty: true,
+                    });
+                    return;
+                }
+                let mut applied_lp = None;
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let res = update_light_param(link, Self::write_opts(), |dst| {
+                        *dst = lp;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Light param write failed: {e}"))?;
+                    applied_lp = Some((res.after.brightness.get(), res.changed));
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: "Applied RGB animation (RMW + read-back OK)".to_owned(),
+                        dirty: res.changed,
+                    }))
+                });
+                if let Some((brightness, changed)) = applied_lp {
+                    self.update_status_snapshot(|s| {
+                        s.brightness = Some(brightness);
+                        if changed {
+                            s.dirty_ram = true;
+                        }
+                    });
+                }
+            }
+            WorkerCmd::ApplyLightColor(lc) => {
+                if self.demo {
+                    self.emit(WorkerEvent::OpOk {
+                        message: format!("[demo] Updated LED zone {} in RAM", lc.zone),
+                        dirty: true,
+                    });
+                    return;
+                }
+                self.with_paused_stream(|link, backed_up| {
+                    Self::maybe_session_backup(link, backed_up)?;
+                    let res = update_light_color(link, lc.zone, Self::write_opts(), |dst| {
+                        dst.leds = lc.leds;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Light zone {} write failed: {e}", lc.zone))?;
+                    Ok(Some(WorkerEvent::OpOk {
+                        message: format!(
+                            "Applied LED zone {} (WireHue exact, read-back OK)",
+                            lc.zone
+                        ),
+                        dirty: res.changed,
+                    }))
+                });
+            }
+            WorkerCmd::SaveToPad => {
+                if self.demo {
+                    self.emit(WorkerEvent::SavedToPad);
+                    return;
+                }
+                let mut saved_ok = false;
+                self.with_paused_stream(|link, _| {
+                    save_config_page(link).map_err(|e| format!("SaveConfigPage failed: {e}"))?;
+                    saved_ok = true;
+                    Ok(Some(WorkerEvent::SavedToPad))
+                });
+                if saved_ok {
+                    self.update_status_snapshot(|s| s.dirty_ram = false);
+                }
+            }
+            WorkerCmd::SaveBackup(path) => {
+                if self.demo {
+                    let snap = EditableConfig::demo_default().snapshot;
+                    match save_backup_json(&path, &snap) {
+                        Ok(()) => self.emit(WorkerEvent::BackupSaved(path)),
+                        Err(e) => self.emit_err(format!("Backup save failed: {e}")),
+                    }
+                    return;
+                }
+                self.with_paused_stream(|link, _| {
+                    let snap = read_snapshot(link, true)
+                        .map_err(|e| format!("Backup read failed: {e}"))?;
+                    save_backup_json(&path, &snap)
+                        .map_err(|e| format!("Backup save failed: {e}"))?;
+                    Ok(Some(WorkerEvent::BackupSaved(path)))
+                });
+            }
+            WorkerCmd::PreviewRestore(path) => {
+                self.preview_restore(&path);
+            }
+            WorkerCmd::RestoreBackup(path) => {
+                if self.demo {
+                    self.emit(WorkerEvent::Restored {
+                        message: format!("[demo] Would restore {}", path.display()),
+                        config: Box::new(EditableConfig::demo_default()),
+                    });
+                    return;
+                }
+                let mut restored_cfg = None;
+                self.with_paused_stream(|link, _| {
+                    let target =
+                        load_backup_json(&path).map_err(|e| format!("Load backup failed: {e}"))?;
+                    let opts = WriteOptions {
+                        save: true,
+                        auto_backup: true,
+                    };
+                    let report = restore_backup(link, &target, opts, false)
+                        .map_err(|e| format!("Restore failed: {e}"))?;
+                    let fresh = read_snapshot(link, true)
+                        .map_err(|e| format!("Reload after restore: {e}"))?;
+                    let cfg = EditableConfig::from_backup(&fresh)?;
+                    restored_cfg = Some(cfg.clone());
+                    Ok(Some(WorkerEvent::Restored {
+                        message: format!(
+                            "Restored {} changed block(s) ({} unchanged), saved={}",
+                            report.changed_blocks.len(),
+                            report.unchanged_blocks,
+                            report.saved
+                        ),
+                        config: Box::new(cfg),
+                    }))
+                });
+                if let Some(cfg) = restored_cfg.as_ref() {
+                    self.sync_status_from_config(cfg, Some(false));
+                }
+            }
+            WorkerCmd::Shutdown => {}
+        }
+    }
+
+    fn preview_restore(&mut self, path: &Path) {
+        let target = match load_backup_json(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.emit_err(format!("Failed to load backup '{}': {e}", path.display()));
+                return;
+            }
+        };
+        if self.demo {
+            let cur = EditableConfig::demo_default().snapshot;
+            let diffs = diff_snapshots(&cur, &target);
+            self.emit(WorkerEvent::RestorePreview {
+                path: path.to_path_buf(),
+                diffs,
+            });
+            return;
+        }
+        let path_buf = path.to_path_buf();
+        self.with_paused_stream(|link, _| {
+            let current =
+                read_snapshot(link, true).map_err(|e| format!("Read current failed: {e}"))?;
+            let diffs = diff_snapshots(&current, &target);
+            Ok(Some(WorkerEvent::RestorePreview {
+                path: path_buf,
+                diffs,
+            }))
+        });
+    }
+
+    /// Reads 125 Hz `0x0A/0x03` report and writes directly to `SharedLiveState`.
+    /// ZERO `invoke_from_event_loop` calls on this hot path!
+    fn poll_hid_stream(&mut self) {
+        let report = match self.transport.as_mut() {
+            Some(link) => link.read_raw_report(STREAM_POLL_TIMEOUT),
+            None => return,
+        };
+        match report {
+            Ok(Some(raw)) => {
+                if let Some(state) = parse_live_state(&raw) {
+                    let now = Instant::now();
+                    if let Ok(mut live) = self.live.lock() {
+                        live.push_sample(state, Some(&raw), now);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.lease.mark_hw_applied(LiveStreamMode::Off);
+                if let Ok(mut live) = self.live.lock() {
+                    live.mark_stream_off();
+                }
+                self.emit_disconnected(format!("Stream read error (device unplugged?): {err}"));
+            }
+        }
+    }
+
+    /// Generates synthetic 125 Hz telemetry for `--demo`. ZERO `invoke_from_event_loop`!
+    fn push_demo_sample(&mut self, now: Instant) {
+        let t = now.duration_since(self.demo_start).as_secs_f32();
+        let ls_x = (127.5 + (t * 2.1).cos() * 116.0).clamp(0.0, 255.0) as u8;
+        let ls_y = (127.5 + (t * 2.1).sin() * 116.0).clamp(0.0, 255.0) as u8;
+        let rs_x = (127.5 + (t * 1.3 + 0.8).cos() * 96.0).clamp(0.0, 255.0) as u8;
+        let rs_y = (127.5 + (t * 1.9).sin() * 96.0).clamp(0.0, 255.0) as u8;
+        let lt = (((t * 1.6).sin() * 0.5 + 0.5) * 255.0) as u8;
+        let rt = (((t * 1.2 + 1.4).sin() * 0.5 + 0.5) * 255.0) as u8;
+        let beat = (t * 1.5) as u32 % 4;
+        let btn_b10 = match beat {
+            0 => 1 << 1,              // A
+            1 => 1 << 2,              // Y
+            2 => (1 << 1) | (1 << 5), // A + LT
+            _ => 0,
+        };
+        let btn_b13 = if beat == 2 { 1 << 0 } else { 0 }; // L4
+        let sample = LiveState {
+            ls_x,
+            ls_y,
+            rs_x,
+            rs_y,
+            lt,
+            rt,
+            btn_b10,
+            btn_b11: if beat == 1 { 1 << 5 } else { 0 }, // Right
+            btn_b12: 0,
+            btn_b13,
+            btn_b14: 0,
+            accel: [
+                ((t * 3.1).sin() * 2400.0) as i16,
+                ((t * 2.3).cos() * 1800.0) as i16,
+                (16384.0 + (t * 4.0).sin() * 900.0) as i16,
+            ],
+            gyro: [
+                ((t * 4.4).sin() * 3200.0) as i16,
+                ((t * 2.9).cos() * 2600.0) as i16,
+                ((t * 5.2).sin() * 1400.0) as i16,
+            ],
+        };
+        if let Ok(mut live) = self.live.lock() {
+            live.push_sample(sample, None, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_hold_transport_releases_only_when_idle() {
+        assert!(!should_hold_transport(false, false, false));
+        assert!(should_hold_transport(true, false, false));
+        assert!(should_hold_transport(false, true, false));
+        assert!(should_hold_transport(false, false, true));
+        assert!(should_hold_transport(true, true, false));
+        assert!(should_hold_transport(true, false, true));
+        assert!(should_hold_transport(false, true, true));
+        assert!(should_hold_transport(true, true, true));
+    }
+
+    #[test]
+    fn stream_lease_pause_keeps_transport_held_during_tx() {
+        let mut lease = StreamLease::new();
+        assert_eq!(
+            lease.set_desired(LiveStreamMode::Raw),
+            Some(LiveStreamMode::Raw)
+        );
+        lease.mark_hw_applied(LiveStreamMode::Raw);
+        assert!(should_hold_transport(lease.is_active(), false, false));
+
+        // Delta-1 regression guard: pausing stream for an active config tx drops `lease.is_active()`
+        // to false while `tx_active == true` MUST keep the transport/HidLock alive until `end_tx()`.
+        assert_eq!(lease.begin_tx(), Some(LiveStreamMode::Off));
+        lease.mark_hw_applied(LiveStreamMode::Off);
+        assert!(!lease.is_active());
+        assert!(should_hold_transport(lease.is_active(), false, true));
+        assert!(!should_hold_transport(lease.is_active(), false, false));
+
+        assert_eq!(lease.end_tx(), Some(LiveStreamMode::Raw));
+        lease.mark_hw_applied(LiveStreamMode::Raw);
+        assert!(should_hold_transport(lease.is_active(), false, false));
+
+        assert_eq!(
+            lease.set_desired(LiveStreamMode::Off),
+            Some(LiveStreamMode::Off)
+        );
+        lease.mark_hw_applied(LiveStreamMode::Off);
+        assert!(!should_hold_transport(lease.is_active(), false, false));
+    }
+
+    #[test]
+    fn stream_lease_enforces_off_on_tx_and_shutdown() {
+        let mut lease = StreamLease::new();
+        assert_eq!(lease.effective_target(), LiveStreamMode::Off);
+
+        // Enter live tab (Raw).
+        assert_eq!(
+            lease.set_desired(LiveStreamMode::Raw),
+            Some(LiveStreamMode::Raw)
+        );
+        lease.mark_hw_applied(LiveStreamMode::Raw);
+        assert!(lease.is_active());
+
+        // Switching Raw -> Mapped while active.
+        assert_eq!(
+            lease.set_desired(LiveStreamMode::Mapped),
+            Some(LiveStreamMode::Mapped)
+        );
+        lease.mark_hw_applied(LiveStreamMode::Mapped);
+
+        // Config transaction forces Off and restores Mapped afterwards.
+        assert_eq!(lease.begin_tx(), Some(LiveStreamMode::Off));
+        lease.mark_hw_applied(LiveStreamMode::Off);
+        assert!(!lease.is_active());
+        assert_eq!(lease.end_tx(), Some(LiveStreamMode::Mapped));
+        lease.mark_hw_applied(LiveStreamMode::Mapped);
+
+        // Leaving live tab sends Off.
+        assert_eq!(
+            lease.set_desired(LiveStreamMode::Off),
+            Some(LiveStreamMode::Off)
+        );
+        lease.mark_hw_applied(LiveStreamMode::Off);
+        assert!(!lease.is_active());
+
+        // Re-enter then shutdown irreversibly forces Off.
+        assert_eq!(
+            lease.set_desired(LiveStreamMode::Raw),
+            Some(LiveStreamMode::Raw)
+        );
+        lease.mark_hw_applied(LiveStreamMode::Raw);
+        assert_eq!(lease.begin_shutdown(), Some(LiveStreamMode::Off));
+        lease.mark_hw_applied(LiveStreamMode::Off);
+        assert_eq!(lease.set_desired(LiveStreamMode::Raw), None);
+        assert_eq!(lease.effective_target(), LiveStreamMode::Off);
+    }
+}

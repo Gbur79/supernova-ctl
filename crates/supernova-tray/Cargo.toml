@@ -1,0 +1,19 @@
+[package]
+name = "supernova-tray"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "supernova-tray"
+path = "src/main.rs"
+
+[dependencies]
+ksni = { version = "=0.3.8", default-features = false, features = ["async-io", "blocking"] }
+supernova-core = { path = "../supernova-core" }
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

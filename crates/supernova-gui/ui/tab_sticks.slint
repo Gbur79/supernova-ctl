@@ -1,0 +1,315 @@
+// Tab 2: Analog Sticks — Blueprint HUD two-layer radar, 3 KPI tiles, deadzones, curve editor.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    ActionButton,
+    BlueprintPanel,
+    Card,
+    KpiTile,
+    LabeledSliderRow,
+    ResponseCurvePanel,
+    SegmentButton,
+    StatusPill,
+    ToggleSwitch,
+} from "widgets.slint";
+
+export component TabSticks inherits VerticalLayout {
+    in property <int> selected-stick: 0;      // 0 = Left, 1 = Right
+    in property <int> stream-mode: 1;         // 0=Off, 1=Raw, 2=Mapped
+    in property <string> hz-text: "0 Hz";
+    in property <image> radar-image;
+    in property <string> pos-text: "X: 128  Y: 128";
+    in property <string> circ-text: "—";
+    in property <string> circ-sub: "Rotate outer rim";
+    in property <color> circ-color: Theme.text-muted;
+    in property <string> dz-kpi-text: "In: 5% / Out: 100%";
+    in property <string> dz-kpi-sub: "128 pt trail";
+
+    // Stick curve & deadzones
+    in property <int> stick-shape: 1;         // 0 = Raw Square, 1 = Circular
+    in property <int> dz-begin: 5;
+    in property <int> dz-end: 100;
+    in property <int> anti-dz-begin: 0;
+    in property <int> anti-dz-end: 100;
+    in property <image> curve-image;
+    in property <int> curve-type: 0;
+    in property <int> curvature: 50;
+    in property <int> p1-x: 30;
+    in property <int> p1-y: 30;
+    in property <int> p2-x: 50;
+    in property <int> p2-y: 50;
+    in property <int> p3-x: 70;
+    in property <int> p3-y: 70;
+
+    // Advanced fields
+    in property <int> axis-ratio: 50;
+    in property <int> cross-angle: 100;
+    in property <bool> invert-x: false;
+    in property <bool> invert-y: false;
+    in property <int> mouse-sens-x: 50;
+    in property <int> mouse-sens-y: 50;
+    in property <bool> mouse-invert-x: false;
+    in property <bool> mouse-invert-y: false;
+    in-out property <bool> advanced-open: false;
+
+    callback select-stick(int);
+    callback set-stream-mode(int);
+    callback reset-stats();
+    callback set-stick-shape(int);
+    callback dz-changed(int, int); // (field_idx 0..3, value)
+    callback preset-selected(int);
+    callback curve-pointer(float, float, bool);
+    callback curvature-changed(int);
+    callback radar-resized(length);
+    callback curve-resized(length, length);
+    callback advanced-slider(int, int); // (field_idx 0..3, value)
+    callback advanced-toggle(int, bool); // (field_idx 0..3, value)
+    callback apply-stick();
+
+    spacing: 10px;
+
+    // Sub-toolbar
+    HorizontalLayout {
+        height: 30px;
+        vertical-stretch: 0;
+        spacing: 8px;
+        alignment: stretch;
+
+        VerticalLayout { alignment: center; SegmentButton { text: "Left Stick (L)"; selected: root.selected-stick == 0; clicked => { root.select-stick(0); } } }
+        VerticalLayout { alignment: center; SegmentButton { text: "Right Stick (R)"; selected: root.selected-stick == 1; clicked => { root.select-stick(1); } } }
+
+        Text {
+            text: "Wayland note: stick input may reach active windows / Steam Input";
+            font-size: Theme.fs-meta;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ActionButton {
+                text: "Reset Trail & Stats";
+                btn-height: 28px;
+                clicked => { root.reset-stats(); }
+            }
+        }
+    }
+
+    // Main 2-column grid (1.15 : 1.0)
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: 12px;
+
+        // Left column: Blueprint Live Stick Radar + 3 KPI tiles
+        BlueprintPanel {
+            horizontal-stretch: 11;
+            vertical-stretch: 1;
+
+            // Header
+            HorizontalLayout {
+                height: 28px;
+                vertical-stretch: 0;
+                spacing: 8px;
+                alignment: stretch;
+
+                Text {
+                    text: "LIVE PREVIEW";
+                    font-size: Theme.fs-title;
+                    font-weight: 600;
+                    letter-spacing: 0.4px;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: root.hz-text;
+                        fg: Theme.accent;
+                        bg: Theme.accent-soft;
+                        border-col: Theme.accent-mid;
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                VerticalLayout { alignment: center; SegmentButton { text: "Raw"; selected: root.stream-mode == 1; btn-height: 24px; clicked => { root.set-stream-mode(1); } } }
+                VerticalLayout { alignment: center; SegmentButton { text: "Mapped"; selected: root.stream-mode == 2; btn-height: 24px; clicked => { root.set-stream-mode(2); } } }
+
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: root.stick-shape == 1 ? "Circular" : "Raw Square";
+                        fg: Theme.green;
+                        bg: Theme.green-soft;
+                        border-col: Theme.green.with-alpha(0.5);
+                    }
+                }
+            }
+
+            // Exact 1:1 physical-pixel square radar (zero nearest-neighbor scaling in software renderer!)
+            radar-area := Rectangle {
+                vertical-stretch: 1;
+                min-height: 220px;
+                background: transparent;
+
+                property <length> sq: max(120px, min(640px, min(self.width, self.height)));
+
+                init => { root.radar-resized(self.sq); }
+                changed width => { root.radar-resized(self.sq); }
+                changed height => { root.radar-resized(self.sq); }
+
+                Image {
+                    x: (parent.width - parent.sq) / 2;
+                    y: (parent.height - parent.sq) / 2;
+                    width: parent.sq;
+                    height: parent.sq;
+                    source: root.radar-image;
+                    image-fit: fill;
+                }
+            }
+
+            // 3 equal KPI tiles (POSITION, CIRCULARITY ERR, DEADZONE)
+            HorizontalLayout {
+                height: 64px;
+                vertical-stretch: 0;
+                spacing: 8px;
+
+                KpiTile {
+                    title: "POSITION";
+                    value: root.pos-text;
+                    sub: root.selected-stick == 0 ? "Left Stick (0..255)" : "Right Stick (0..255)";
+                    value-color: Theme.text-primary;
+                }
+
+                KpiTile {
+                    title: "CIRCULARITY ERR";
+                    value: root.circ-text;
+                    sub: root.circ-sub;
+                    value-color: root.circ-color;
+                }
+
+                KpiTile {
+                    title: "DEADZONE";
+                    value: root.dz-kpi-text;
+                    sub: root.dz-kpi-sub;
+                    value-color: Theme.amber;
+                }
+            }
+
+            Text {
+                text: "Amber ring = deadzone  •  Outer amber trail = overshoot > 102% / Raw square diagonal";
+                font-size: Theme.fs-meta;
+                color: Theme.amber;
+                vertical-stretch: 0;
+            }
+        }
+
+        // Right column: Range & Deadzones + Response Curve + Collapsible Advanced
+        ScrollView {
+            horizontal-stretch: 10;
+            vertical-stretch: 1;
+            min-width: 520px;
+
+            VerticalLayout {
+                padding-right: 6px;
+                spacing: 10px;
+                alignment: start;
+
+            Card {
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    height: 28px;
+                    vertical-stretch: 0;
+                    spacing: 6px;
+                    alignment: stretch;
+
+                    Text {
+                        text: "RANGE & DEADZONES";
+                        font-size: Theme.fs-title;
+                        font-weight: 600;
+                        letter-spacing: 0.4px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: "0x02/0x01, 0x02";
+                            fg: Theme.text-label;
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    VerticalLayout { alignment: center; SegmentButton { text: "Circular"; selected: root.stick-shape == 1; btn-height: 24px; clicked => { root.set-stick-shape(1); } } }
+                    VerticalLayout { alignment: center; SegmentButton { text: "Raw"; selected: root.stick-shape == 0; btn-height: 24px; clicked => { root.set-stick-shape(0); } } }
+                }
+
+                LabeledSliderRow { label: "Deadzone Begin"; value: root.dz-begin; fill-color: Theme.amber; changed(v) => { root.dz-changed(0, v); } }
+                LabeledSliderRow { label: "Deadzone End"; value: root.dz-end; fill-color: Theme.amber; changed(v) => { root.dz-changed(1, v); } }
+                LabeledSliderRow { label: "Anti-Deadzone Begin"; value: root.anti-dz-begin; changed(v) => { root.dz-changed(2, v); } }
+                LabeledSliderRow { label: "Anti-Deadzone End"; value: root.anti-dz-end; changed(v) => { root.dz-changed(3, v); } }
+            }
+
+            Card {
+                vertical-stretch: 1;
+
+                ResponseCurvePanel {
+                    vertical-stretch: 1;
+                    curve-image: root.curve-image;
+                    curve-type: root.curve-type;
+                    curvature: root.curvature;
+                    p1-x: root.p1-x; p1-y: root.p1-y;
+                    p2-x: root.p2-x; p2-y: root.p2-y;
+                    p3-x: root.p3-x; p3-y: root.p3-y;
+                    apply-label: "Apply Stick to RAM";
+                    preset-selected(t) => { root.preset-selected(t); }
+                    curve-pointer(nx, ny, down) => { root.curve-pointer(nx, ny, down); }
+                    curvature-changed(v) => { root.curvature-changed(v); }
+                    plot-resized(w, h) => { root.curve-resized(w, h); }
+                    apply-clicked => { root.apply-stick(); }
+                }
+            }
+
+            // Collapsible Advanced card
+            Card {
+                vertical-stretch: 0;
+                inner-padding: 8px;
+
+                HorizontalLayout {
+                    height: 24px;
+                    vertical-stretch: 0;
+                    alignment: stretch;
+
+                    ActionButton {
+                        text: root.advanced-open ? "▼ Advanced Settings (axis ratio, angle, invert, mouse)" : "▶ Advanced Settings (axis ratio, angle, invert, mouse)";
+                        btn-height: 24px;
+                        clicked => { root.advanced-open = !root.advanced-open; }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+
+                if root.advanced-open: VerticalLayout {
+                    spacing: 6px;
+                    LabeledSliderRow { label: "Axis Ratio"; value: root.axis-ratio; suffix: ""; changed(v) => { root.advanced-slider(0, v); } }
+                    LabeledSliderRow { label: "Cross Angle"; value: root.cross-angle; suffix: ""; changed(v) => { root.advanced-slider(1, v); } }
+                    LabeledSliderRow { label: "Mouse Sens X"; value: root.mouse-sens-x; suffix: ""; changed(v) => { root.advanced-slider(2, v); } }
+                    LabeledSliderRow { label: "Mouse Sens Y"; value: root.mouse-sens-y; suffix: ""; changed(v) => { root.advanced-slider(3, v); } }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Invert X"; checked: root.invert-x; toggled(b) => { root.advanced-toggle(0, b); } } }
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Invert Y"; checked: root.invert-y; toggled(b) => { root.advanced-toggle(1, b); } } }
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Mouse Inv X"; checked: root.mouse-invert-x; toggled(b) => { root.advanced-toggle(2, b); } } }
+                        VerticalLayout { alignment: center; ToggleSwitch { label: "Mouse Inv Y"; checked: root.mouse-invert-y; toggled(b) => { root.advanced-toggle(3, b); } } }
+                    }
+                }
+            }
+            }
+        }
+    }
+}

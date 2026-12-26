@@ -1,0 +1,56 @@
+// Blueprint HUD Design Tokens — Super Nova (T4NPro)
+// Zero-blur KPI contract tuned for software rendering on Wayland/X11.
+
+export global Theme {
+    // Backgrounds
+    out property <color> bg-app: #080D14;
+    out property <color> bg-header: #0B111A;
+    out property <color> bg-panel: #0F1724;
+    out property <color> bg-blueprint: #0B131E;
+    out property <color> bg-control: #1B2636;
+    out property <color> bg-control-hover: #243347;
+    out property <color> bg-well: #0B1017;
+
+    // Borders
+    out property <color> border: #243447;
+    out property <color> border-subtle: #1A2738;
+    out property <color> border-blueprint: #1C3554;
+    out property <color> border-strong: #324A68;
+
+    // Accents
+    out property <color> accent: #00D2FF;
+    out property <color> accent-soft: #00D2FF22;
+    out property <color> accent-mid: #00D2FF55;
+    out property <color> amber: #F59E0B;
+    out property <color> amber-soft: #F59E0B22;
+    out property <color> purple: #A855F7;
+    out property <color> purple-soft: #A855F726;
+    out property <color> green: #22C55E;
+    out property <color> green-soft: #22C55E22;
+    out property <color> red: #EF4444;
+    out property <color> red-soft: #EF444424;
+
+    // Text
+    out property <color> text-primary: #E6EDF3;
+    out property <color> text-label: #94A3B8;
+    out property <color> text-muted: #8B949E;
+    out property <color> text-dark: #080D14;
+
+    // Typography (strict >= 11px floor, monospace for tabular-nums data)
+    out property <string> font-mono: "monospace";
+    out property <length> fs-meta: 11px;
+    out property <length> fs-body: 12px;
+    out property <length> fs-label: 13px;
+    out property <length> fs-title: 14px;
+    out property <length> fs-kpi: 15px;
+
+    // Strict layout metrics (140px | 1fr | 56px form row contract)
+    out property <length> row-label-w: 140px;
+    out property <length> row-value-w: 56px;
+    out property <length> radius-card: 8px;
+    out property <length> radius-control: 6px;
+    out property <length> radius-pill: 5px;
+    out property <length> pad-card: 12px;
+    out property <length> gap-std: 10px;
+    out property <length> gap-tight: 6px;
+}

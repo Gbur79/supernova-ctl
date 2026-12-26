@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SuperNova GUI
+GenericName=Gamepad Configurator
+Comment=Configure GameSir Super Nova (T4NPro) controller on Linux
+Exec=supernova-gui
+Icon=supernova-gui
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=supernova-gui
+Keywords=gamesir;supernova;gamepad;controller;hidraw;

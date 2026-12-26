@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SuperNova Tray
+GenericName=Gamepad Status Tray
+Comment=ZERO-GL battery status and quick-control tray for GameSir Super Nova (T4NPro)
+Exec=supernova-tray
+Icon=supernova-gui
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+Keywords=gamesir;supernova;gamepad;controller;battery;tray;

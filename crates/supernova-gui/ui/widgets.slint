@@ -1,0 +1,793 @@
+// Reusable Blueprint HUD widgets (ZERO drop-shadow-blur for software renderer).
+import { Theme } from "theme.slint";
+
+// Neutral 4-point star emblem ("Supernova Core") — no GameSir logo.
+export component SupernovaStarLogo inherits Rectangle {
+    in property <length> size: 26px;
+    width: root.size;
+    height: root.size;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    border-radius: root.size / 2;
+    border-width: 1.5px;
+    border-color: Theme.accent;
+    background: Theme.accent-soft;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: Theme.accent;
+        commands: "M 12 3 L 14.2 9.8 L 21 12 L 14.2 14.2 L 12 21 L 9.8 14.2 L 3 12 L 9.8 9.8 Z";
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <length> inner-padding: Theme.pad-card;
+    background: Theme.bg-panel;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-card;
+    clip: true;
+
+    VerticalLayout {
+        padding: root.inner-padding;
+        spacing: Theme.gap-std;
+        @children
+    }
+}
+
+// Blueprint HUD container with 4 L-shaped corner reticles (#00D2FF).
+export component BlueprintPanel inherits Rectangle {
+    background: Theme.bg-blueprint;
+    border-width: 1px;
+    border-color: Theme.border-blueprint;
+    border-radius: Theme.radius-card;
+    clip: true;
+
+    // Top-left corner reticle
+    Rectangle { x: 6px; y: 6px; width: 12px; height: 2px; background: Theme.accent.with-alpha(0.45); }
+    Rectangle { x: 6px; y: 6px; width: 2px; height: 12px; background: Theme.accent.with-alpha(0.45); }
+    // Top-right corner reticle
+    Rectangle { x: parent.width - 18px; y: 6px; width: 12px; height: 2px; background: Theme.accent.with-alpha(0.45); }
+    Rectangle { x: parent.width - 8px; y: 6px; width: 2px; height: 12px; background: Theme.accent.with-alpha(0.45); }
+    // Bottom-left corner reticle
+    Rectangle { x: 6px; y: parent.height - 8px; width: 12px; height: 2px; background: Theme.accent.with-alpha(0.45); }
+    Rectangle { x: 6px; y: parent.height - 18px; width: 2px; height: 12px; background: Theme.accent.with-alpha(0.45); }
+    // Bottom-right corner reticle
+    Rectangle { x: parent.width - 18px; y: parent.height - 8px; width: 12px; height: 2px; background: Theme.accent.with-alpha(0.45); }
+    Rectangle { x: parent.width - 8px; y: parent.height - 18px; width: 2px; height: 12px; background: Theme.accent.with-alpha(0.45); }
+
+    VerticalLayout {
+        padding: Theme.pad-card;
+        spacing: Theme.gap-std;
+        @children
+    }
+}
+
+export component StatusPill inherits Rectangle {
+    in property <string> text;
+    in property <color> fg: Theme.text-label;
+    in property <color> bg: Theme.bg-control;
+    in property <color> border-col: Theme.border;
+    in property <bool> mono: true;
+
+    height: 24px;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-pill;
+    border-width: 1px;
+    border-color: root.border-col;
+    background: root.bg;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: Theme.fs-meta;
+            font-family: root.mono ? Theme.font-mono : "";
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 30px;
+    callback clicked();
+
+    height: root.btn-height;
+    vertical-stretch: 0;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: !root.enabled
+        ? Theme.border-subtle
+        : (root.primary || root.active)
+            ? Theme.accent
+            : root.danger
+                ? Theme.red
+                : (ta.has-hover ? Theme.border-strong : Theme.border);
+    background: !root.enabled
+        ? Theme.bg-well
+        : root.primary
+            ? (ta.pressed ? #00B8E0 : (ta.has-hover ? #1CE0FF : Theme.accent))
+            : root.active
+                ? Theme.accent-soft
+                : root.danger
+                    ? Theme.red-soft
+                    : (ta.pressed ? Theme.bg-well : (ta.has-hover ? Theme.bg-control-hover : Theme.bg-control));
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: Theme.fs-body;
+            font-weight: (root.primary || root.active) ? 700 : 500;
+            color: !root.enabled
+                ? Theme.text-muted
+                : root.primary
+                    ? Theme.text-dark
+                    : root.active
+                        ? Theme.accent
+                        : root.danger
+                            ? Theme.red
+                            : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SegmentButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 28px;
+    callback clicked();
+
+    height: root.btn-height;
+    vertical-stretch: 0;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : (ta.has-hover && root.enabled ? Theme.border-strong : Theme.border);
+    background: root.selected
+        ? Theme.accent-soft
+        : (ta.has-hover && root.enabled ? Theme.bg-control-hover : Theme.bg-control);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: Theme.fs-body;
+            font-weight: root.selected ? 700 : 500;
+            color: !root.enabled
+                ? Theme.text-muted
+                : (root.selected ? Theme.accent : Theme.text-label);
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: 28px;
+    vertical-stretch: 0;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 36px;
+            height: 20px;
+            y: 4px;
+            vertical-stretch: 0;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border-strong;
+            background: root.checked ? Theme.accent-soft : Theme.bg-well;
+
+            Rectangle {
+                x: root.checked ? 18px : 3px;
+                y: 3px;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: root.checked ? Theme.accent : Theme.text-muted;
+            }
+        }
+
+        if root.label != "": Text {
+            text: root.label;
+            font-size: Theme.fs-body;
+            color: root.enabled ? Theme.text-primary : Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+// Strict 140px | 1fr | 56px slider row with tabular-nums monospace readout.
+export component LabeledSliderRow inherits Rectangle {
+    in property <string> label;
+    in property <int> value: 0;
+    in property <int> min-value: 0;
+    in property <int> max-value: 100;
+    in property <string> suffix: "%";
+    in property <color> fill-color: Theme.accent;
+    in property <bool> enabled: true;
+    callback changed(int);
+
+    height: 28px;
+    vertical-stretch: 0;
+    background: transparent;
+
+    property <float> span: max(1.0, root.max-value - root.min-value);
+    property <float> frac: clamp((root.value - root.min-value) / root.span, 0.0, 1.0);
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: stretch;
+
+        Text {
+            text: root.label;
+            width: Theme.row-label-w;
+            horizontal-stretch: 0;
+            font-size: Theme.fs-label;
+            color: root.enabled ? Theme.text-label : Theme.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // Custom crisp track (zero blur, instant direct binding).
+        track := Rectangle {
+            horizontal-stretch: 1;
+            height: 28px;
+            background: transparent;
+
+            // Rail
+            Rectangle {
+                x: 0;
+                y: 11px;
+                width: parent.width;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.bg-well;
+                border-width: 1px;
+                border-color: Theme.border;
+            }
+
+            // Fill
+            Rectangle {
+                x: 0;
+                y: 11px;
+                width: parent.width * root.frac;
+                height: 6px;
+                border-radius: 3px;
+                background: root.enabled ? root.fill-color : Theme.border-strong;
+            }
+
+            // Handle
+            Rectangle {
+                x: clamp(parent.width * root.frac - 7px, 0px, max(0px, parent.width - 14px));
+                y: 7px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: root.enabled ? Theme.text-primary : Theme.text-muted;
+                border-width: 2px;
+                border-color: root.enabled ? root.fill-color : Theme.border;
+            }
+
+            slider-ta := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? pointer : default;
+
+                function emit-at(mx: length) {
+                    if (self.width > 0px) {
+                        let t = clamp(mx / self.width, 0.0, 1.0);
+                        let raw = root.min-value + Math.round(t * root.span);
+                        if (raw != root.value) {
+                            root.changed(raw);
+                        }
+                    }
+                }
+
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        self.emit-at(self.mouse-x);
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        self.emit-at(self.mouse-x);
+                    }
+                }
+            }
+        }
+
+        // Fixed 56px right-aligned monospace value badge.
+        Rectangle {
+            width: Theme.row-value-w;
+            height: 24px;
+            y: 2px;
+            horizontal-stretch: 0;
+            vertical-stretch: 0;
+            border-radius: Theme.radius-pill;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.bg-well;
+
+            Text {
+                text: root.value + root.suffix;
+                width: parent.width - 10px;
+                x: 5px;
+                height: parent.height;
+                font-size: Theme.fs-body;
+                font-family: Theme.font-mono;
+                font-weight: 600;
+                color: root.enabled ? Theme.text-primary : Theme.text-muted;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component KpiTile inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> sub: "";
+    in property <color> value-color: Theme.text-primary;
+
+    background: Theme.bg-well;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-control;
+    min-height: 62px;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 2px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            font-size: Theme.fs-meta;
+            font-weight: 600;
+            letter-spacing: 0.4px;
+            color: Theme.text-muted;
+        }
+
+        Text {
+            text: root.value;
+            font-size: Theme.fs-kpi;
+            font-family: Theme.font-mono;
+            font-weight: 700;
+            color: root.value-color;
+        }
+
+        if root.sub != "": Text {
+            text: root.sub;
+            font-size: Theme.fs-meta;
+            font-family: Theme.font-mono;
+            color: Theme.text-label;
+        }
+    }
+}
+
+// Pure .slint analog trigger gauge (NO `animate width` — direct 60 Hz binding).
+export component TriggerBar inherits Rectangle {
+    in property <string> label: "LT";
+    in property <float> value: 0.0;          // 0.0 .. 1.0
+    in property <int> raw-value: 0;          // 0 .. 255
+    in property <float> deadzone-min: 0.0;   // 0.0 .. 1.0
+    in property <float> deadzone-max: 1.0;   // 0.0 .. 1.0
+    in property <bool> hair-enabled: false;
+    in property <float> hair-min: 0.0;       // 0.0 .. 1.0
+    in property <float> hair-max: 1.0;       // 0.0 .. 1.0
+
+    property <bool> engaged: root.value > root.deadzone-min && root.value > 0.01;
+    property <int> pct: Math.round(clamp(root.value, 0.0, 1.0) * 100.0);
+
+    height: 54px;
+    vertical-stretch: 0;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: stretch;
+
+        // Left label + live %
+        VerticalLayout {
+            width: 58px;
+            horizontal-stretch: 0;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                font-size: 18px;
+                font-family: Theme.font-mono;
+                font-weight: 700;
+                color: root.engaged ? Theme.accent : Theme.text-primary;
+            }
+            Text {
+                text: root.pct + "%";
+                font-size: Theme.fs-meta;
+                font-family: Theme.font-mono;
+                color: root.engaged ? Theme.green : Theme.text-muted;
+            }
+        }
+
+        // Bar well
+        well := Rectangle {
+            horizontal-stretch: 1;
+            height: 44px;
+            y: 5px;
+            background: Theme.bg-well;
+            border-width: 1px;
+            border-color: root.engaged ? Theme.accent : Theme.border-strong;
+            border-radius: Theme.radius-control;
+            clip: true;
+
+            // Deadzone begin amber band
+            if root.deadzone-min > 0.001: Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width * clamp(root.deadzone-min, 0.0, 1.0);
+                height: parent.height;
+                background: Theme.amber.with-alpha(0.14);
+            }
+
+            // Deadzone end amber band
+            if root.deadzone-max < 0.999: Rectangle {
+                x: parent.width * clamp(root.deadzone-max, 0.0, 1.0);
+                y: 0;
+                width: parent.width * (1.0 - clamp(root.deadzone-max, 0.0, 1.0));
+                height: parent.height;
+                background: Theme.amber.with-alpha(0.14);
+            }
+
+            // Hair trigger purple band
+            if root.hair-enabled && root.hair-max > root.hair-min: Rectangle {
+                x: parent.width * clamp(root.hair-min, 0.0, 1.0);
+                y: 0;
+                width: parent.width * (clamp(root.hair-max, 0.0, 1.0) - clamp(root.hair-min, 0.0, 1.0));
+                height: parent.height;
+                background: Theme.purple.with-alpha(0.18);
+            }
+
+            // Ruler grid ticks (25%, 50%, 75%)
+            Rectangle { x: parent.width * 0.25; y: 0; width: 1px; height: parent.height; background: Theme.border.with-alpha(0.6); }
+            Rectangle { x: parent.width * 0.50; y: 0; width: 1px; height: parent.height; background: Theme.border.with-alpha(0.8); }
+            Rectangle { x: parent.width * 0.75; y: 0; width: 1px; height: parent.height; background: Theme.border.with-alpha(0.6); }
+
+            // Direct 60 Hz fill bar (NO animate width!)
+            Rectangle {
+                x: 0;
+                y: 0;
+                height: parent.height;
+                width: parent.width * clamp(root.value, 0.0, 1.0);
+                background: (root.value < root.deadzone-min && root.deadzone-min > 0.0)
+                    ? Theme.amber.with-alpha(0.85)
+                    : (root.hair-enabled ? Theme.purple.with-alpha(0.75) : Theme.accent.with-alpha(0.80));
+            }
+
+            // Leading edge crisp bar
+            if root.value > 0.005: Rectangle {
+                x: max(0px, parent.width * clamp(root.value, 0.0, 1.0) - 2px);
+                y: 0;
+                width: 2px;
+                height: parent.height;
+                background: #E0F7FF;
+            }
+
+            // Deadzone markers
+            Rectangle {
+                x: clamp(parent.width * clamp(root.deadzone-min, 0.0, 1.0), 0px, max(0px, parent.width - 2px));
+                y: 0;
+                width: 2px;
+                height: parent.height;
+                background: Theme.amber;
+            }
+            Rectangle {
+                x: clamp(parent.width * clamp(root.deadzone-max, 0.0, 1.0) - 2px, 0px, max(0px, parent.width - 2px));
+                y: 0;
+                width: 2px;
+                height: parent.height;
+                background: Theme.amber;
+            }
+
+            // Hair trigger markers
+            if root.hair-enabled: Rectangle {
+                x: clamp(parent.width * clamp(root.hair-min, 0.0, 1.0), 0px, max(0px, parent.width - 2px));
+                y: 0;
+                width: 2px;
+                height: parent.height;
+                background: Theme.purple;
+            }
+            if root.hair-enabled: Rectangle {
+                x: clamp(parent.width * clamp(root.hair-max, 0.0, 1.0) - 2px, 0px, max(0px, parent.width - 2px));
+                y: 0;
+                width: 2px;
+                height: parent.height;
+                background: Theme.purple;
+            }
+
+            // Ruler percentages (11px minimum)
+            Text { x: parent.width * 0.25 - 14px; y: parent.height - 16px; width: 28px; text: "25%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-label; horizontal-alignment: center; }
+            Text { x: parent.width * 0.50 - 14px; y: parent.height - 16px; width: 28px; text: "50%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-label; horizontal-alignment: center; }
+            Text { x: parent.width * 0.75 - 14px; y: parent.height - 16px; width: 28px; text: "75%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-label; horizontal-alignment: center; }
+        }
+
+        // Right raw readout + state badge
+        VerticalLayout {
+            width: 88px;
+            horizontal-stretch: 0;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.raw-value + " / 255";
+                font-size: Theme.fs-body;
+                font-family: Theme.font-mono;
+                font-weight: 700;
+                color: root.engaged ? Theme.accent : Theme.text-label;
+                horizontal-alignment: right;
+            }
+            Text {
+                text: root.engaged ? "ACTIVE" : "IDLE";
+                font-size: Theme.fs-meta;
+                font-family: Theme.font-mono;
+                font-weight: 700;
+                color: root.engaged ? Theme.green : Theme.text-muted;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+// Shared Response Curve editor (tiny-skia canvas + crisp .slint coordinate pills + TouchArea).
+export component ResponseCurvePanel inherits VerticalLayout {
+    in property <image> curve-image;
+    in property <int> curve-type: 0;      // 0=Linear, 1=Smooth, 2=Fast, 3=Custom
+    in property <int> curvature: 50;
+    in property <int> p1-x: 30;
+    in property <int> p1-y: 30;
+    in property <int> p2-x: 50;
+    in property <int> p2-y: 50;
+    in property <int> p3-x: 70;
+    in property <int> p3-y: 70;
+    in property <string> apply-label: "";
+    callback preset-selected(int);
+    callback curve-pointer(float, float, bool); // (norm_x 0..1, norm_y 0..1, is_down)
+    callback curvature-changed(int);
+    callback plot-resized(length, length);
+    callback apply-clicked();
+
+    spacing: Theme.gap-std;
+
+    // Header + presets (explicit vertical centering inside 28px bar)
+    HorizontalLayout {
+        height: 28px;
+        vertical-stretch: 0;
+        spacing: 6px;
+        alignment: stretch;
+
+        Text {
+            text: "RESPONSE CURVE";
+            font-size: Theme.fs-title;
+            font-weight: 600;
+            letter-spacing: 0.4px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout { alignment: center; SegmentButton { text: "Linear"; selected: root.curve-type == 0; btn-height: 26px; clicked => { root.preset-selected(0); } } }
+        VerticalLayout { alignment: center; SegmentButton { text: "Smooth"; selected: root.curve-type == 1; btn-height: 26px; clicked => { root.preset-selected(1); } } }
+        VerticalLayout { alignment: center; SegmentButton { text: "Fast"; selected: root.curve-type == 2; btn-height: 26px; clicked => { root.preset-selected(2); } } }
+        VerticalLayout { alignment: center; SegmentButton { text: "Custom"; selected: root.curve-type == 3; btn-height: 26px; clicked => { root.preset-selected(3); } } }
+    }
+
+    // Plot area with dedicated axis gutters (no overlap with curve or deadzone bands!)
+    Rectangle {
+        vertical-stretch: 1;
+        min-height: 200px;
+        background: transparent;
+
+        property <length> pad-l: 42px;
+        property <length> pad-r: 10px;
+        property <length> pad-t: 8px;
+        property <length> pad-b: 22px;
+
+        // Y-axis gutter labels
+        Text { x: 0; y: parent.pad-t - 6px; width: parent.pad-l - 6px; text: "100%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; }
+        Text { x: 0; y: parent.pad-t + (plot.height * 0.5) - 7px; width: parent.pad-l - 6px; text: "50%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; }
+        Text { x: 0; y: parent.pad-t + plot.height - 10px; width: parent.pad-l - 6px; text: "0%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; }
+
+        // X-axis gutter labels
+        Text { x: parent.pad-l; y: parent.pad-t + plot.height + 5px; width: 28px; text: "0%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: left; }
+        Text { x: parent.pad-l + (plot.width * 0.5) - 14px; y: parent.pad-t + plot.height + 5px; width: 28px; text: "50%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: center; }
+        Text { x: parent.pad-l + plot.width - 36px; y: parent.pad-t + plot.height + 5px; width: 36px; text: "100%"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-muted; horizontal-alignment: right; }
+
+        plot := Rectangle {
+            x: parent.pad-l;
+            y: parent.pad-t;
+            width: max(60px, parent.width - parent.pad-l - parent.pad-r);
+            height: max(60px, parent.height - parent.pad-t - parent.pad-b);
+            background: Theme.bg-well;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-control;
+            clip: true;
+
+            init => { root.plot-resized(self.width, self.height); }
+            changed width => { root.plot-resized(self.width, self.height); }
+            changed height => { root.plot-resized(self.width, self.height); }
+
+            Image {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                source: root.curve-image;
+                image-fit: fill;
+            }
+
+            // Crisp native circular control point handles (never distort into ovals!)
+            Rectangle {
+                x: parent.width * (root.p1-x / 100.0) - 7px;
+                y: parent.height * (1.0 - root.p1-y / 100.0) - 7px;
+                width: 14px; height: 14px; border-radius: 7px;
+                background: Theme.purple;
+                border-width: 2px; border-color: #FFFFFF;
+            }
+            Rectangle {
+                x: parent.width * (root.p2-x / 100.0) - 7px;
+                y: parent.height * (1.0 - root.p2-y / 100.0) - 7px;
+                width: 14px; height: 14px; border-radius: 7px;
+                background: Theme.purple;
+                border-width: 2px; border-color: #FFFFFF;
+            }
+            Rectangle {
+                x: parent.width * (root.p3-x / 100.0) - 7px;
+                y: parent.height * (1.0 - root.p3-y / 100.0) - 7px;
+                width: 14px; height: 14px; border-radius: 7px;
+                background: Theme.purple;
+                border-width: 2px; border-color: #FFFFFF;
+            }
+
+            // Dark pill coordinate badges (flip below handle near top border so they never clip)
+            Rectangle {
+                x: clamp(parent.width * (root.p1-x / 100.0) - 29px, 4px, max(4px, parent.width - 62px));
+                y: root.p1-y > 86
+                    ? parent.height * (1.0 - root.p1-y / 100.0) + 12px
+                    : max(4px, parent.height * (1.0 - root.p1-y / 100.0) - 32px);
+                width: 58px; height: 20px; border-radius: 4px;
+                border-width: 1px; border-color: Theme.purple.with-alpha(0.75);
+                background: Theme.bg-app.with-alpha(0.92);
+                Text { text: "(" + root.p1-x + "," + root.p1-y + ")"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                x: clamp(parent.width * (root.p2-x / 100.0) - 29px, 4px, max(4px, parent.width - 62px));
+                y: root.p2-y > 86
+                    ? parent.height * (1.0 - root.p2-y / 100.0) + 12px
+                    : max(4px, parent.height * (1.0 - root.p2-y / 100.0) - 32px);
+                width: 58px; height: 20px; border-radius: 4px;
+                border-width: 1px; border-color: Theme.purple.with-alpha(0.75);
+                background: Theme.bg-app.with-alpha(0.92);
+                Text { text: "(" + root.p2-x + "," + root.p2-y + ")"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                x: clamp(parent.width * (root.p3-x / 100.0) - 29px, 4px, max(4px, parent.width - 62px));
+                y: root.p3-y > 86
+                    ? parent.height * (1.0 - root.p3-y / 100.0) + 12px
+                    : max(4px, parent.height * (1.0 - root.p3-y / 100.0) - 32px);
+                width: 58px; height: 20px; border-radius: 4px;
+                border-width: 1px; border-color: Theme.purple.with-alpha(0.75);
+                background: Theme.bg-app.with-alpha(0.92);
+                Text { text: "(" + root.p3-x + "," + root.p3-y + ")"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; horizontal-alignment: center; vertical-alignment: center; }
+            }
+
+            ta := TouchArea {
+                mouse-cursor: crosshair;
+
+                function send-ptr(is-down: bool) {
+                    if (self.width > 0px && self.height > 0px) {
+                        let nx = clamp(self.mouse-x / self.width, 0.0, 1.0);
+                        let ny = clamp(1.0 - self.mouse-y / self.height, 0.0, 1.0);
+                        root.curve-pointer(nx, ny, is-down);
+                    }
+                }
+
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        self.send-ptr(true);
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        self.send-ptr(false);
+                    }
+                }
+            }
+        }
+    }
+
+    // Curvature row
+    LabeledSliderRow {
+        label: "Curvature";
+        value: root.curvature;
+        min-value: 0;
+        max-value: 100;
+        suffix: "";
+        changed(v) => { root.curvature-changed(v); }
+    }
+
+    // Footer hint + optional Apply button
+    HorizontalLayout {
+        height: 30px;
+        vertical-stretch: 0;
+        spacing: 8px;
+        alignment: stretch;
+
+        Text {
+            text: "Drag purple dots to reshape (0 < p1 < p2 < p3 < 100)";
+            font-size: Theme.fs-meta;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if root.apply-label != "": VerticalLayout {
+            alignment: center;
+            ActionButton {
+                text: root.apply-label;
+                active: true;
+                btn-height: 30px;
+                clicked => { root.apply-clicked(); }
+            }
+        }
+    }
+}

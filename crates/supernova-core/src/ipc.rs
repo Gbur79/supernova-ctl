@@ -1,0 +1,1195 @@
+//! Headless IPC contract, runtime-dir validation, RAII `flock` coordination,
+//! passive device access diagnostics, and sibling binary resolution.
+//!
+//! Strictly free of GUI/Slint and D-Bus dependencies so `supernova-gui`,
+//! `supernova-cli`, and future `supernova-tray` share one single source of truth.
+
+use crate::error::CoreError;
+use crate::model::{ConnectionKind, DpadLayout};
+use crate::ops::open_owner_lock_file;
+use crate::safety::{
+    PID_DONGLE, PID_WIRED, VENDOR_ID, descriptor_matches_config_channel, is_allowed_usb_interface,
+};
+use crate::transport::{parse_hid_id, read_usb_interface_num};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const GUI_SOCKET_NAME: &str = "supernova-gui.sock";
+pub const GUI_LOCK_NAME: &str = "supernova-gui.sock.lock";
+pub const TRAY_LOCK_NAME: &str = "supernova-tray.lock";
+pub const HIDRAW_LOCK_NAME: &str = "supernova-hidraw.lock";
+
+pub const CMD_SHOW: &[u8] = b"SHOW\n";
+pub const CMD_STATUS: &[u8] = b"STATUS\n";
+pub const REPLY_OK: &[u8] = b"OK\n";
+pub const REPLY_ERR: &[u8] = b"ERR\n";
+
+pub const MAX_IPC_CMD_BYTES: usize = 64;
+pub const MAX_STATUS_BYTES: usize = 4096;
+
+pub const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
+pub const CLI_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+pub const GUI_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+pub const CONNECT_RETRY_WINDOW: Duration = Duration::from_millis(600);
+
+const LOCK_POLL_STEP: Duration = Duration::from_millis(20);
+const CONNECT_RETRY_STEP: Duration = Duration::from_millis(25);
+
+pub const FALLBACK_GUI_BINARY: &str = "/usr/bin/supernova-gui";
+
+const SYS_HIDRAW: &str = "/sys/class/hidraw";
+const SYS_USB_DEVICES: &str = "/sys/bus/usb/devices";
+const DEV_ROOT: &str = "/dev";
+
+const DS4_VID: u16 = 0x054c;
+const DS4_PID: u16 = 0x09cc;
+const SWITCH_PRO_VID: u16 = 0x057e;
+const SWITCH_PRO_PID: u16 = 0x2009;
+
+/// Returns the current process effective UID.
+#[must_use]
+pub fn current_euid() -> u32 {
+    // SAFETY: `geteuid()` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Converts a raw POSIX return code (`-1` on error) into `io::Result`.
+pub fn check_posix_rc(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
+/// Returns current Unix timestamp in milliseconds.
+#[must_use]
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Resolves and validates `$XDG_RUNTIME_DIR` (`uid == euid`, `0700`, `O_NOFOLLOW`).
+pub fn runtime_dir() -> Result<PathBuf, CoreError> {
+    let raw = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| CoreError::Io {
+        context: "XDG_RUNTIME_DIR is not set (refusing unsafe runtime path)".to_owned(),
+        source: io::Error::new(ErrorKind::NotFound, "XDG_RUNTIME_DIR unset"),
+    })?;
+    validate_runtime_dir(Path::new(&raw))
+}
+
+/// Validates that `dir` is an absolute, non-symlink directory owned by `euid`
+/// with no group/other permissions (`mode & 0o077 == 0`), opened via `O_NOFOLLOW`.
+pub fn validate_runtime_dir(dir: &Path) -> Result<PathBuf, CoreError> {
+    if !dir.is_absolute() {
+        return Err(CoreError::Io {
+            context: format!("XDG_RUNTIME_DIR must be absolute, got '{}'", dir.display()),
+            source: io::Error::new(ErrorKind::InvalidInput, "relative runtime dir"),
+        });
+    }
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|source| CoreError::Io {
+            context: format!("failed to open XDG_RUNTIME_DIR '{}'", dir.display()),
+            source,
+        })?;
+    let meta = dir_file.metadata().map_err(|source| CoreError::Io {
+        context: format!("failed to stat XDG_RUNTIME_DIR '{}'", dir.display()),
+        source,
+    })?;
+    let euid = current_euid();
+    if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+        return Err(CoreError::Io {
+            context: format!(
+                "XDG_RUNTIME_DIR '{}' must be a 0700 directory owned by uid {euid} (got uid {} mode {:o})",
+                dir.display(),
+                meta.uid(),
+                meta.mode() & 0o777
+            ),
+            source: io::Error::new(ErrorKind::PermissionDenied, "insecure runtime dir"),
+        });
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Returns `$XDG_RUNTIME_DIR/supernova-gui.sock` after validating `$XDG_RUNTIME_DIR`.
+pub fn gui_socket_path() -> Result<PathBuf, CoreError> {
+    Ok(runtime_dir()?.join(GUI_SOCKET_NAME))
+}
+
+/// Returns `$XDG_RUNTIME_DIR/supernova-gui.sock.lock` after validating `$XDG_RUNTIME_DIR`.
+pub fn gui_lock_path() -> Result<PathBuf, CoreError> {
+    Ok(runtime_dir()?.join(GUI_LOCK_NAME))
+}
+
+/// Returns `$XDG_RUNTIME_DIR/supernova-tray.lock` after validating `$XDG_RUNTIME_DIR`.
+pub fn tray_lock_path() -> Result<PathBuf, CoreError> {
+    Ok(runtime_dir()?.join(TRAY_LOCK_NAME))
+}
+
+/// Returns `$XDG_RUNTIME_DIR/supernova-hidraw.lock` after validating `$XDG_RUNTIME_DIR`.
+pub fn hidraw_lock_path() -> Result<PathBuf, CoreError> {
+    Ok(runtime_dir()?.join(HIDRAW_LOCK_NAME))
+}
+
+/// Returns `<dir>/supernova-gui.sock` after validating `dir`.
+pub fn gui_socket_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
+    Ok(validate_runtime_dir(dir)?.join(GUI_SOCKET_NAME))
+}
+
+/// Returns `<dir>/supernova-tray.lock` after validating `dir`.
+pub fn tray_lock_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
+    Ok(validate_runtime_dir(dir)?.join(TRAY_LOCK_NAME))
+}
+
+/// Returns `<dir>/supernova-hidraw.lock` after validating `dir`.
+pub fn hidraw_lock_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
+    Ok(validate_runtime_dir(dir)?.join(HIDRAW_LOCK_NAME))
+}
+
+/// Derives `<sock_path>.lock` for a given Unix socket path.
+#[must_use]
+pub fn lock_path_for(sock_path: &Path) -> PathBuf {
+    let mut os = sock_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Exclusive RAII `flock(LOCK_EX)` guard coordinating access to `/dev/hidraw*`
+/// across `supernova-gui`, `supernova-cli`, and `supernova-tray`.
+pub struct HidLock {
+    file: File,
+}
+
+impl HidLock {
+    /// Non-blocking exclusive lock acquisition on `$XDG_RUNTIME_DIR/supernova-hidraw.lock`.
+    pub fn try_acquire() -> Result<Self, CoreError> {
+        let path = hidraw_lock_path()?;
+        Self::try_acquire_at(&path)
+    }
+
+    /// Non-blocking exclusive lock acquisition on an explicit owner-only lock path.
+    pub fn try_acquire_at(path: &Path) -> Result<Self, CoreError> {
+        let file = open_owner_lock_file(path)?;
+        if try_flock_exclusive(&file, path)? {
+            Ok(Self { file })
+        } else {
+            Err(CoreError::DeviceBusy { waited_ms: 0 })
+        }
+    }
+
+    /// Bounded-timeout exclusive lock acquisition on `$XDG_RUNTIME_DIR/supernova-hidraw.lock`.
+    pub fn acquire_timeout(timeout: Duration) -> Result<Self, CoreError> {
+        let path = hidraw_lock_path()?;
+        Self::acquire_timeout_at(&path, timeout)
+    }
+
+    /// Bounded-timeout exclusive lock acquisition on an explicit owner-only lock path.
+    pub fn acquire_timeout_at(path: &Path, timeout: Duration) -> Result<Self, CoreError> {
+        let file = open_owner_lock_file(path)?;
+        let start = Instant::now();
+        let deadline = start + timeout;
+        loop {
+            if try_flock_exclusive(&file, path)? {
+                return Ok(Self { file });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let waited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Err(CoreError::DeviceBusy { waited_ms });
+            }
+            thread::sleep(remaining.min(LOCK_POLL_STEP));
+        }
+    }
+}
+
+impl Drop for HidLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` holds a valid, live file descriptor owned exclusively by `self`.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn try_flock_exclusive(file: &File, path: &Path) -> Result<bool, CoreError> {
+    // SAFETY: `file` holds a valid, live file descriptor owned by the caller.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    match check_posix_rc(rc) {
+        Ok(_) => Ok(true),
+        Err(err)
+            if err.kind() == ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN) =>
+        {
+            Ok(false)
+        }
+        Err(source) => Err(CoreError::Io {
+            context: format!("flock failed on '{}'", path.display()),
+            source,
+        }),
+    }
+}
+
+/// Supported read-only / window-raise IPC commands (no write-proxy in v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcCommand {
+    Show,
+    Status,
+}
+
+/// Parses an inbound IPC command frame, rejecting oversized or unknown payloads.
+#[must_use]
+pub fn parse_ipc_command(raw: &[u8]) -> Option<IpcCommand> {
+    if raw.is_empty() || raw.len() > MAX_IPC_CMD_BYTES {
+        return None;
+    }
+    match raw.trim_ascii() {
+        b"SHOW" => Some(IpcCommand::Show),
+        b"STATUS" => Some(IpcCommand::Status),
+        _ => None,
+    }
+}
+
+/// Read-only cached status payload returned by `STATUS\n` on `supernova-gui.sock`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub connected: bool,
+    pub demo: bool,
+    pub busy: bool,
+    pub connection: Option<ConnectionKind>,
+    pub battery_percent: Option<u8>,
+    pub charging: bool,
+    pub pad_fw: Option<String>,
+    pub dongle_fw: Option<String>,
+    pub layout: Option<DpadLayout>,
+    pub brightness: Option<u8>,
+    pub dirty_ram: bool,
+    pub updated_at_epoch_ms: u64,
+}
+
+/// Reads a single newline-delimited (or EOF-terminated) frame up to `max_bytes`
+/// without waiting for peer EOF after `\n`. Fails closed if length exceeds `max_bytes`.
+pub fn read_bounded_frame(reader: &mut impl Read, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+    let cap = max_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(cap.min(MAX_STATUS_BYTES + 1));
+    let mut limited = BufReader::new(reader.take(u64::try_from(cap).unwrap_or(u64::MAX)));
+    limited
+        .read_until(b'\n', &mut buf)
+        .map_err(|source| CoreError::Io {
+            context: "IPC read".to_owned(),
+            source,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(CoreError::InvalidFrame {
+            reason: "IPC frame exceeds maximum allowed size",
+        });
+    }
+    Ok(buf)
+}
+
+/// Serializes a `StatusSnapshot` reply (`JSON\n`), enforcing `<= 4 KiB`.
+pub fn encode_status_reply(snapshot: &StatusSnapshot) -> Result<Vec<u8>, CoreError> {
+    let mut out = serde_json::to_vec(snapshot)?;
+    out.push(b'\n');
+    if out.len() > MAX_STATUS_BYTES {
+        return Err(CoreError::InvalidFrame {
+            reason: "STATUS reply exceeds 4 KiB limit",
+        });
+    }
+    Ok(out)
+}
+
+/// Parses and validates a `STATUS\n` reply, enforcing `<= 4 KiB`.
+pub fn decode_status_reply(raw: &[u8]) -> Result<StatusSnapshot, CoreError> {
+    if raw.len() > MAX_STATUS_BYTES {
+        return Err(CoreError::InvalidFrame {
+            reason: "STATUS reply exceeds 4 KiB limit",
+        });
+    }
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidFrame {
+            reason: "empty STATUS reply",
+        });
+    }
+    if trimmed == REPLY_ERR.trim_ascii() {
+        return Err(CoreError::InvalidFrame {
+            reason: "server rejected STATUS request",
+        });
+    }
+    Ok(serde_json::from_slice(trimmed)?)
+}
+
+fn validate_socket_target(sock_path: &Path) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(sock_path).map_err(|source| CoreError::Io {
+        context: format!("stat socket '{}'", sock_path.display()),
+        source,
+    })?;
+    let euid = current_euid();
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != euid {
+        return Err(CoreError::Io {
+            context: format!(
+                "refusing untrusted socket '{}' (must be a Unix socket owned by uid {euid})",
+                sock_path.display()
+            ),
+            source: io::Error::new(ErrorKind::PermissionDenied, "invalid socket target"),
+        });
+    }
+    Ok(())
+}
+
+/// Sends a bounded command over `sock_path` with `IPC_IO_TIMEOUT` (`500 ms`).
+pub fn send_raw_command(
+    sock_path: &Path,
+    payload: &[u8],
+    max_reply_bytes: usize,
+) -> Result<Vec<u8>, CoreError> {
+    if payload.len() > MAX_IPC_CMD_BYTES {
+        return Err(CoreError::PayloadTooLong {
+            found: payload.len(),
+            max: MAX_IPC_CMD_BYTES,
+        });
+    }
+    validate_socket_target(sock_path)?;
+    let mut stream = UnixStream::connect(sock_path).map_err(|source| CoreError::Io {
+        context: format!("connect socket '{}'", sock_path.display()),
+        source,
+    })?;
+    stream
+        .set_read_timeout(Some(IPC_IO_TIMEOUT))
+        .map_err(|source| CoreError::Io {
+            context: "set IPC read timeout".to_owned(),
+            source,
+        })?;
+    stream
+        .set_write_timeout(Some(IPC_IO_TIMEOUT))
+        .map_err(|source| CoreError::Io {
+            context: "set IPC write timeout".to_owned(),
+            source,
+        })?;
+    stream.write_all(payload).map_err(|source| CoreError::Io {
+        context: "IPC write".to_owned(),
+        source,
+    })?;
+    stream.flush().map_err(|source| CoreError::Io {
+        context: "IPC flush".to_owned(),
+        source,
+    })?;
+    read_bounded_frame(&mut stream, max_reply_bytes)
+}
+
+/// Sends `SHOW\n` and requires `OK\n`.
+pub fn send_show(sock_path: &Path) -> Result<(), CoreError> {
+    let reply = send_raw_command(sock_path, CMD_SHOW, MAX_IPC_CMD_BYTES)?;
+    if reply.trim_ascii() == REPLY_OK.trim_ascii() {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidFrame {
+            reason: "existing instance rejected SHOW request",
+        })
+    }
+}
+
+/// Sends `SHOW\n` with short backoff while the primary instance finishes binding.
+/// Never retries security failures (`PermissionDenied`) or malformed replies.
+pub fn send_show_with_retry(sock_path: &Path, retry_window: Duration) -> Result<(), CoreError> {
+    let deadline = Instant::now() + retry_window;
+    loop {
+        match send_show(sock_path) {
+            Ok(()) => return Ok(()),
+            Err(CoreError::Io { ref source, .. })
+                if matches!(
+                    source.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::WouldBlock
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(CONNECT_RETRY_STEP);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Queries the read-only `STATUS\n` snapshot from `supernova-gui.sock` (`<= 4 KiB`, `500 ms`).
+pub fn query_status(sock_path: &Path) -> Result<StatusSnapshot, CoreError> {
+    let reply = send_raw_command(sock_path, CMD_STATUS, MAX_STATUS_BYTES)?;
+    decode_status_reply(&reply)
+}
+
+/// Passive read-only diagnosis state for `/sys` + `/dev/hidraw*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceAccessState {
+    Ready {
+        hidraw_paths: Vec<PathBuf>,
+    },
+    PermissionDenied {
+        hidraw_paths: Vec<PathBuf>,
+        message: String,
+    },
+    WrongModeHint {
+        mode_hint: String,
+        message: String,
+    },
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAccessDiagnosis {
+    pub state: DeviceAccessState,
+    pub hint: String,
+}
+
+/// Outcome of probing read/write access on a `/dev/hidraw*` node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidrawAccess {
+    Ready,
+    PermissionDenied,
+    /// Node disappeared mid-hotplug (`ENOENT`, `ENODEV`, `ENXIO`); must not be misreported as udev denial.
+    Missing,
+}
+
+fn classify_hidraw_open_error(err: &io::Error) -> HidrawAccess {
+    if err.kind() == ErrorKind::NotFound
+        || matches!(err.raw_os_error(), Some(libc::ENODEV) | Some(libc::ENXIO))
+    {
+        HidrawAccess::Missing
+    } else {
+        HidrawAccess::PermissionDenied
+    }
+}
+
+fn probe_hidraw_access_nofollow(path: &Path) -> HidrawAccess {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(_) => HidrawAccess::Ready,
+        Err(err) => classify_hidraw_open_error(&err),
+    }
+}
+
+/// Diagnoses GameSir Super Nova device presence and permissions using live `/sys` + `/dev`.
+#[must_use]
+pub fn diagnose_device_access() -> DeviceAccessDiagnosis {
+    diagnose_device_access_at(
+        Path::new(SYS_HIDRAW),
+        Path::new(SYS_USB_DEVICES),
+        Path::new(DEV_ROOT),
+    )
+}
+
+/// Diagnoses device presence and permissions against explicit sysfs/dev roots.
+#[must_use]
+pub fn diagnose_device_access_at(
+    hidraw_sysfs: &Path,
+    usb_sysfs: &Path,
+    dev_root: &Path,
+) -> DeviceAccessDiagnosis {
+    diagnose_device_access_probe(
+        hidraw_sysfs,
+        usb_sysfs,
+        dev_root,
+        probe_hidraw_access_nofollow,
+    )
+}
+
+/// Diagnoses device access using a boolean RW check (treats `false` as `PermissionDenied`).
+#[must_use]
+pub fn diagnose_device_access_with(
+    hidraw_sysfs: &Path,
+    usb_sysfs: &Path,
+    dev_root: &Path,
+    can_rw: impl Fn(&Path) -> bool,
+) -> DeviceAccessDiagnosis {
+    diagnose_device_access_probe(hidraw_sysfs, usb_sysfs, dev_root, |p| {
+        if can_rw(p) {
+            HidrawAccess::Ready
+        } else {
+            HidrawAccess::PermissionDenied
+        }
+    })
+}
+
+/// Diagnoses device access using an injectable tri-state probe (`Ready` / `PermissionDenied` / `Missing`).
+#[must_use]
+pub fn diagnose_device_access_probe(
+    hidraw_sysfs: &Path,
+    usb_sysfs: &Path,
+    dev_root: &Path,
+    probe: impl Fn(&Path) -> HidrawAccess,
+) -> DeviceAccessDiagnosis {
+    let mut ready_paths = Vec::new();
+    let mut denied_paths = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(hidraw_sysfs) {
+        for entry in entries.flatten() {
+            let sys_path = entry.path();
+            let Some(name) = sys_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(device_link) = fs::canonicalize(sys_path.join("device")) else {
+                continue;
+            };
+            let Ok(uevent) = fs::read_to_string(device_link.join("uevent")) else {
+                continue;
+            };
+            let Some((vid, pid)) = parse_hid_id(&uevent) else {
+                continue;
+            };
+            let Some(iface_num) = read_usb_interface_num(&device_link) else {
+                continue;
+            };
+            if !is_allowed_usb_interface(vid, pid, iface_num) {
+                continue;
+            }
+            if let Ok(desc) = fs::read(device_link.join("report_descriptor"))
+                && !descriptor_matches_config_channel(&desc)
+            {
+                continue;
+            }
+            let dev_path = dev_root.join(name);
+            match probe(&dev_path) {
+                HidrawAccess::Ready => ready_paths.push(dev_path),
+                HidrawAccess::PermissionDenied => denied_paths.push(dev_path),
+                HidrawAccess::Missing => {}
+            }
+        }
+    }
+
+    ready_paths.sort();
+    denied_paths.sort();
+
+    let mut has_supernova_usb = false;
+    let mut has_ds4 = false;
+    let mut has_switch = false;
+
+    if let Ok(entries) = fs::read_dir(usb_sysfs) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(vid_raw) = fs::read_to_string(p.join("idVendor")) else {
+                continue;
+            };
+            let Ok(pid_raw) = fs::read_to_string(p.join("idProduct")) else {
+                continue;
+            };
+            let Ok(vid) = u16::from_str_radix(vid_raw.trim(), 16) else {
+                continue;
+            };
+            let Ok(pid) = u16::from_str_radix(pid_raw.trim(), 16) else {
+                continue;
+            };
+            if vid == VENDOR_ID && (pid == PID_WIRED || pid == PID_DONGLE) {
+                has_supernova_usb = true;
+            } else if vid == DS4_VID && pid == DS4_PID {
+                has_ds4 = true;
+            } else if vid == SWITCH_PRO_VID && pid == SWITCH_PRO_PID {
+                has_switch = true;
+            }
+        }
+    }
+
+    if !ready_paths.is_empty() {
+        return DeviceAccessDiagnosis {
+            state: DeviceAccessState::Ready {
+                hidraw_paths: ready_paths,
+            },
+            hint: String::new(),
+        };
+    }
+
+    if !denied_paths.is_empty() {
+        let message = format!(
+            "udev rule needed: no read/write access to {} for GameSir Super Nova ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x})",
+            denied_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return DeviceAccessDiagnosis {
+            state: DeviceAccessState::PermissionDenied {
+                hidraw_paths: denied_paths,
+                message: message.clone(),
+            },
+            hint: format!("{message}. Install udev/70-gamesir-supernova.rules and reload udevadm."),
+        };
+    }
+
+    if !has_supernova_usb && (has_ds4 || has_switch) {
+        let mode_hint = if has_ds4 && has_switch {
+            "DS4 (054c:09cc) / Switch Pro (057e:2009)"
+        } else if has_ds4 {
+            "DS4 (054c:09cc)"
+        } else {
+            "Switch Pro (057e:2009)"
+        };
+        let message = format!(
+            "Detected {mode_hint} without Super Nova XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x}). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode."
+        );
+        return DeviceAccessDiagnosis {
+            state: DeviceAccessState::WrongModeHint {
+                mode_hint: mode_hint.to_owned(),
+                message: message.clone(),
+            },
+            hint: message,
+        };
+    }
+
+    if has_supernova_usb {
+        return DeviceAccessDiagnosis {
+            state: DeviceAccessState::NotFound,
+            hint: "Super Nova USB device detected, but no matching 0xFFA0 if=1 hidraw node is accessible (udev rule needed or driver still binding).".to_owned(),
+        };
+    }
+
+    DeviceAccessDiagnosis {
+        state: DeviceAccessState::NotFound,
+        hint: String::new(),
+    }
+}
+
+fn is_safe_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn is_safe_executable(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let uid = meta.uid();
+    let euid = current_euid();
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && (meta.mode() & 0o002) == 0
+        && (meta.mode() & 0o111) != 0
+        && (uid == 0 || uid == euid)
+}
+
+/// Resolves a sibling binary next to `current_exe()` without shell or `$PATH` lookup.
+/// Falls back strictly to `/usr/bin/<name>` when valid (regular, non-symlink,
+/// non-world-writable, executable, owned by root or current euid).
+#[must_use]
+pub fn resolve_sibling_binary(name: &str) -> Option<PathBuf> {
+    if !is_safe_basename(name) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let fallback = if name == "supernova-gui" {
+        PathBuf::from(FALLBACK_GUI_BINARY)
+    } else {
+        PathBuf::from("/usr/bin").join(name)
+    };
+    resolve_sibling_binary_at(&exe, name, &fallback)
+}
+
+/// Testable helper resolving `name` relative to `current_exe` or `fallback`.
+#[must_use]
+pub fn resolve_sibling_binary_at(
+    current_exe: &Path,
+    name: &str,
+    fallback: &Path,
+) -> Option<PathBuf> {
+    if !is_safe_basename(name) {
+        return None;
+    }
+    if let Some(dir) = current_exe.parent() {
+        let candidate = dir.join(name);
+        if is_safe_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if is_safe_executable(fallback) {
+        return Some(fallback.to_path_buf());
+    }
+    None
+}
+
+fn build_detached_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("LD_PRELOAD")
+        .process_group(0);
+    cmd
+}
+
+/// Safely spawns a sibling executable next to `current_exe()` (falling back to `/usr/bin/<name>`)
+/// in its own process group with null stdio, stripped `LD_PRELOAD`, and a detached child reaper
+/// thread (`Delta-4`). Never invokes a shell or searches `$PATH`.
+pub fn spawn_sibling_detached(name: &str) -> Result<(), CoreError> {
+    let bin = resolve_sibling_binary(name).ok_or_else(|| CoreError::Io {
+        context: format!("could not locate a safe '{name}' executable"),
+        source: io::Error::new(ErrorKind::NotFound, "sibling binary not found"),
+    })?;
+    spawn_executable_detached(&bin)
+}
+
+fn spawn_executable_detached(bin: &Path) -> Result<(), CoreError> {
+    let mut child = build_detached_command(bin)
+        .spawn()
+        .map_err(|source| CoreError::Io {
+            context: format!("failed to launch '{}'", bin.display()),
+            source,
+        })?;
+
+    // Detached reaper guarantees the spawned sibling never lingers as a zombie (`Delta-4`).
+    let _ = thread::Builder::new()
+        .name("sibling-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "supernova-core-ipc-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("chmod 0700");
+        dir
+    }
+
+    #[test]
+    fn check_posix_rc_maps_negative_zero_positive() {
+        assert!(check_posix_rc(-1).is_err());
+        assert_eq!(check_posix_rc(0).expect("0 ok"), 0);
+        assert_eq!(check_posix_rc(3).expect("3 ok"), 3);
+    }
+
+    #[test]
+    fn validate_runtime_dir_enforces_abs_0700_non_symlink() {
+        let dir = temp_dir("rtdir");
+        assert_eq!(validate_runtime_dir(&dir).expect("valid dir"), dir);
+        assert!(validate_runtime_dir(Path::new("relative/dir")).is_err());
+
+        let file = dir.join("not-a-dir");
+        fs::write(&file, b"x").expect("write");
+        assert!(validate_runtime_dir(&file).is_err());
+
+        let link = dir.join("symlink");
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        assert!(validate_runtime_dir(&link).is_err());
+
+        let loose = dir.join("loose");
+        fs::create_dir(&loose).expect("mkdir");
+        fs::set_permissions(&loose, Permissions::from_mode(0o750)).expect("chmod 0750");
+        assert!(validate_runtime_dir(&loose).is_err());
+
+        assert_eq!(
+            gui_socket_path_in_dir(&dir).expect("sock"),
+            dir.join(GUI_SOCKET_NAME)
+        );
+        assert_eq!(
+            tray_lock_path_in_dir(&dir).expect("tray lock"),
+            dir.join(TRAY_LOCK_NAME)
+        );
+        assert_eq!(
+            hidraw_lock_path_in_dir(&dir).expect("hidraw lock"),
+            dir.join(HIDRAW_LOCK_NAME)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hid_lock_contention_timeout_and_release() {
+        let dir = temp_dir("flock");
+        let lock_path = dir.join(HIDRAW_LOCK_NAME);
+
+        let first = HidLock::try_acquire_at(&lock_path).expect("first lock");
+        let err_nb = HidLock::try_acquire_at(&lock_path)
+            .err()
+            .expect("second NB must fail");
+        assert!(matches!(err_nb, CoreError::DeviceBusy { waited_ms: 0 }));
+
+        let t0 = Instant::now();
+        let err_to = HidLock::acquire_timeout_at(&lock_path, Duration::from_millis(80))
+            .err()
+            .expect("timeout must fail");
+        assert!(matches!(err_to, CoreError::DeviceBusy { .. }));
+        assert!(t0.elapsed() >= Duration::from_millis(60));
+
+        // Release in background thread so bounded wait succeeds.
+        let lock_path_bg = lock_path.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(first);
+        });
+        let acquired = HidLock::acquire_timeout_at(&lock_path_bg, Duration::from_millis(500))
+            .expect("acquire after drop");
+        handle.join().expect("join");
+        drop(acquired);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_command_and_status_codec_reject_oversized_and_malformed() {
+        assert_eq!(parse_ipc_command(CMD_SHOW), Some(IpcCommand::Show));
+        assert_eq!(parse_ipc_command(CMD_STATUS), Some(IpcCommand::Status));
+        assert_eq!(parse_ipc_command(b"  STATUS\r\n"), Some(IpcCommand::Status));
+        assert_eq!(parse_ipc_command(b""), None);
+        assert_eq!(parse_ipc_command(b"SAVE\n"), None);
+        assert_eq!(parse_ipc_command(b"SET_RGB 50\n"), None);
+        let mut exact_cmd = vec![b' '; MAX_IPC_CMD_BYTES];
+        exact_cmd[..4].copy_from_slice(b"SHOW");
+        assert_eq!(parse_ipc_command(&exact_cmd), Some(IpcCommand::Show));
+        let mut over_cmd = vec![b' '; MAX_IPC_CMD_BYTES + 1];
+        over_cmd[..4].copy_from_slice(b"SHOW");
+        assert_eq!(parse_ipc_command(&over_cmd), None);
+        let mut over_cmd_2 = vec![b' '; MAX_IPC_CMD_BYTES + 2];
+        over_cmd_2[..4].copy_from_slice(b"SHOW");
+        assert_eq!(parse_ipc_command(&over_cmd_2), None);
+        assert_eq!(parse_ipc_command(&[b'A'; MAX_IPC_CMD_BYTES]), None);
+        assert_eq!(parse_ipc_command(&[b'A'; MAX_IPC_CMD_BYTES + 1]), None);
+
+        let snap = StatusSnapshot {
+            connected: true,
+            demo: false,
+            busy: false,
+            connection: Some(ConnectionKind::Dongle24Ghz),
+            battery_percent: Some(72),
+            charging: false,
+            pad_fw: Some("V1.2.4".to_owned()),
+            dongle_fw: Some("0250917A".to_owned()),
+            layout: Some(DpadLayout::AbxyXbox),
+            brightness: Some(80),
+            dirty_ram: true,
+            updated_at_epoch_ms: 12345,
+        };
+        let encoded = encode_status_reply(&snap).expect("encode");
+        assert!(encoded.ends_with(b"\n"));
+        assert!(encoded.len() <= MAX_STATUS_BYTES);
+        assert_eq!(decode_status_reply(&encoded).expect("decode"), snap);
+
+        let mut padded_ok = encoded.clone();
+        padded_ok.resize(MAX_STATUS_BYTES, b' ');
+        assert_eq!(
+            decode_status_reply(&padded_ok).expect("exact 4KiB ok"),
+            snap
+        );
+        let mut padded_over = encoded.clone();
+        padded_over.resize(MAX_STATUS_BYTES + 2, b' ');
+        assert!(decode_status_reply(&padded_over).is_err());
+
+        let mut exact_snap = snap.clone();
+        let base_len = encode_status_reply(&exact_snap).expect("base").len();
+        exact_snap.pad_fw = Some("x".repeat(
+            exact_snap.pad_fw.as_deref().unwrap_or("").len() + (MAX_STATUS_BYTES - base_len),
+        ));
+        assert_eq!(
+            encode_status_reply(&exact_snap).expect("exact 4KiB").len(),
+            MAX_STATUS_BYTES
+        );
+        let mut plus_one = exact_snap;
+        if let Some(s) = plus_one.pad_fw.as_mut() {
+            s.push('x');
+        }
+        assert!(encode_status_reply(&plus_one).is_err());
+
+        let mut big = snap;
+        big.pad_fw = Some("x".repeat(MAX_STATUS_BYTES));
+        assert!(encode_status_reply(&big).is_err());
+
+        assert!(decode_status_reply(b"").is_err());
+        assert!(decode_status_reply(REPLY_ERR).is_err());
+        assert!(decode_status_reply(b"{broken").is_err());
+        assert!(decode_status_reply(&[b' '; MAX_STATUS_BYTES + 1]).is_err());
+
+        let mut cur = io::Cursor::new(vec![b'z'; 10]);
+        assert!(read_bounded_frame(&mut cur, 9).is_err());
+        let mut cur_ok = io::Cursor::new(vec![b'z'; 9]);
+        assert_eq!(read_bounded_frame(&mut cur_ok, 9).expect("ok").len(), 9);
+    }
+
+    #[test]
+    fn socket_show_status_and_oversized_reply_rejection() {
+        let dir = temp_dir("sock");
+        let sock = dir.join(GUI_SOCKET_NAME);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        fs::set_permissions(&sock, Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let expected = StatusSnapshot {
+            connected: true,
+            battery_percent: Some(55),
+            layout: Some(DpadLayout::BayxSwitch),
+            ..StatusSnapshot::default()
+        };
+        let expected_bg = expected.clone();
+
+        let srv = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let frame = read_bounded_frame(&mut stream, MAX_IPC_CMD_BYTES).expect("read");
+                match (idx, parse_ipc_command(&frame)) {
+                    (0, Some(IpcCommand::Show)) => stream.write_all(REPLY_OK).expect("write ok"),
+                    (1, Some(IpcCommand::Status)) => {
+                        let out = encode_status_reply(&expected_bg).expect("enc");
+                        stream.write_all(&out).expect("write status");
+                    }
+                    (2, Some(IpcCommand::Status)) => {
+                        let oversized = vec![b'{'; MAX_STATUS_BYTES + 16];
+                        stream.write_all(&oversized).expect("write oversized");
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        send_show_with_retry(&sock, Duration::from_millis(200)).expect("show");
+        assert_eq!(query_status(&sock).expect("status"), expected);
+        assert!(query_status(&sock).is_err(), "oversized reply must fail");
+        srv.join().expect("srv join");
+
+        // Regular file pretending to be socket must fail closed.
+        let fake = dir.join("fake.sock");
+        fs::write(&fake, b"").expect("write fake");
+        assert!(send_show(&fake).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_hidraw_fixture(hidraw_sysfs: &Path, name: &str, vid: u16, pid: u16, iface: u8) {
+        let usb_dev = hidraw_sysfs
+            .parent()
+            .expect("parent")
+            .join(format!("usb-{name}/1-1:1.{iface}"));
+        let hid_dev = usb_dev.join("0003:hid");
+        fs::create_dir_all(&hid_dev).expect("mkdir hid_dev");
+        fs::write(usb_dev.join("bInterfaceNumber"), format!("{iface:02x}\n")).expect("iface");
+        fs::write(
+            hid_dev.join("uevent"),
+            format!("DRIVER=hid-generic\nHID_ID=0003:{vid:08X}:{pid:08X}\n"),
+        )
+        .expect("uevent");
+        let entry = hidraw_sysfs.join(name);
+        fs::create_dir_all(&entry).expect("mkdir entry");
+        std::os::unix::fs::symlink(&hid_dev, entry.join("device")).expect("symlink device");
+    }
+
+    #[test]
+    fn diagnose_device_access_handles_ready_udev_denied_and_wrong_mode() {
+        let dir = temp_dir("diag");
+        let hid_sys = dir.join("hidraw");
+        let usb_sys = dir.join("usb");
+        let dev_root = dir.join("dev");
+        fs::create_dir_all(&hid_sys).expect("mkdir hid");
+        fs::create_dir_all(&usb_sys).expect("mkdir usb");
+        fs::create_dir_all(&dev_root).expect("mkdir dev");
+
+        // Empty sysfs -> NotFound.
+        let d_none = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| false);
+        assert_eq!(d_none.state, DeviceAccessState::NotFound);
+        assert!(d_none.hint.is_empty());
+
+        // DS4 present without Super Nova -> WrongModeHint.
+        let ds4 = usb_sys.join("1-2");
+        fs::create_dir_all(&ds4).expect("mkdir ds4");
+        fs::write(ds4.join("idVendor"), "054c\n").expect("vid");
+        fs::write(ds4.join("idProduct"), "09cc\n").expect("pid");
+        let d_ds4 = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| false);
+        assert!(matches!(
+            d_ds4.state,
+            DeviceAccessState::WrongModeHint { .. }
+        ));
+        assert!(d_ds4.hint.contains("View (-) + Menu (+)"));
+        assert!(d_ds4.hint.contains("2–3 s"));
+
+        // Switch Pro present without Super Nova -> WrongModeHint.
+        fs::write(ds4.join("idVendor"), "057e\n").expect("vid");
+        fs::write(ds4.join("idProduct"), "2009\n").expect("pid");
+        let d_sw = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| false);
+        assert!(matches!(
+            d_sw.state,
+            DeviceAccessState::WrongModeHint { .. }
+        ));
+        assert!(d_sw.hint.contains("Switch Pro"));
+
+        // Super Nova hidraw present, RW denied -> PermissionDenied ("udev rule needed").
+        write_hidraw_fixture(&hid_sys, "hidraw7", VENDOR_ID, PID_DONGLE, 1);
+        let d_denied = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| false);
+        assert!(matches!(
+            d_denied.state,
+            DeviceAccessState::PermissionDenied { .. }
+        ));
+        assert!(d_denied.hint.contains("udev rule needed"));
+
+        // Same fixture, RW granted -> Ready (overrides Switch Pro wrong-mode hint!).
+        let d_ready = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| true);
+        assert_eq!(
+            d_ready.state,
+            DeviceAccessState::Ready {
+                hidraw_paths: vec![dev_root.join("hidraw7")],
+            }
+        );
+        assert!(d_ready.hint.is_empty());
+
+        // Hotplug vanish (ENOENT / ENODEV / ENXIO) must NOT be misreported as udev denial.
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::new(ErrorKind::NotFound, "gone")),
+            HidrawAccess::Missing
+        );
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::from_raw_os_error(libc::ENODEV)),
+            HidrawAccess::Missing
+        );
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::from_raw_os_error(libc::ENXIO)),
+            HidrawAccess::Missing
+        );
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::new(ErrorKind::PermissionDenied, "denied")),
+            HidrawAccess::PermissionDenied
+        );
+        let d_vanished =
+            diagnose_device_access_probe(&hid_sys, &usb_sys, &dev_root, |_| HidrawAccess::Missing);
+        assert!(
+            matches!(d_vanished.state, DeviceAccessState::WrongModeHint { .. }),
+            "vanished node must not emit PermissionDenied, got {:?}",
+            d_vanished.state
+        );
+        assert!(!d_vanished.hint.contains("udev rule needed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_sibling_binary_validates_regular_non_world_writable_and_fallback() {
+        let dir = temp_dir("bin");
+        let fake_exe = dir.join("supernova-tray");
+        let sibling = dir.join("supernova-gui");
+        let fallback = dir.join("fallback-gui");
+        fs::write(&fallback, b"#!/bin/sh\n").expect("write fallback");
+        fs::set_permissions(&fallback, Permissions::from_mode(0o755)).expect("chmod fb");
+
+        assert!(is_safe_basename("supernova-gui"));
+        assert!(is_safe_basename("my_app.1"));
+        assert!(!is_safe_basename(""));
+        assert!(!is_safe_basename("."));
+        assert!(!is_safe_basename(".."));
+        assert!(!is_safe_basename("a/b"));
+        assert!(!is_safe_basename("a\\b"));
+        assert!(!is_safe_basename("foo$bar"));
+        assert!(!is_safe_executable(Path::new("relative-bin")));
+        assert!(!is_safe_executable(&dir));
+
+        // Non-executable regular sibling rejected -> falls back.
+        let non_exec = dir.join("non-exec-gui");
+        fs::write(&non_exec, b"data").expect("write non-exec");
+        fs::set_permissions(&non_exec, Permissions::from_mode(0o644)).expect("chmod 644");
+        assert_eq!(
+            resolve_sibling_binary_at(&fake_exe, "non-exec-gui", &fallback),
+            Some(fallback.clone())
+        );
+
+        // No sibling -> fixed fallback.
+        assert_eq!(
+            resolve_sibling_binary_at(&fake_exe, "supernova-gui", &fallback),
+            Some(fallback.clone())
+        );
+
+        // Path traversal / slash rejected even if fallback exists.
+        assert_eq!(
+            resolve_sibling_binary_at(&fake_exe, "../supernova-gui", &fallback),
+            None
+        );
+        assert_eq!(resolve_sibling_binary_at(&fake_exe, "", &fallback), None);
+
+        // Valid sibling wins over fallback.
+        fs::write(&sibling, b"bin").expect("write sibling");
+        fs::set_permissions(&sibling, Permissions::from_mode(0o755)).expect("chmod sib");
+        assert_eq!(
+            resolve_sibling_binary_at(&fake_exe, "supernova-gui", &fallback),
+            Some(sibling.clone())
+        );
+
+        // World-writable sibling rejected -> falls back.
+        fs::set_permissions(&sibling, Permissions::from_mode(0o777)).expect("chmod 777");
+        assert_eq!(
+            resolve_sibling_binary_at(&fake_exe, "supernova-gui", &fallback),
+            Some(fallback.clone())
+        );
+
+        // Symlink sibling rejected -> falls back.
+        fs::remove_file(&sibling).expect("rm sibling");
+        std::os::unix::fs::symlink(&fallback, &sibling).expect("symlink sibling");
+        assert_eq!(
+            resolve_sibling_binary_at(&fake_exe, "supernova-gui", &fallback),
+            Some(fallback)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_command_strips_ld_preload_and_sets_program() {
+        let bin = Path::new("/usr/bin/true");
+        let cmd = build_detached_command(bin);
+        assert_eq!(cmd.get_program(), bin.as_os_str());
+        assert!(
+            cmd.get_envs()
+                .any(|(key, val)| key == "LD_PRELOAD" && val.is_none()),
+            "LD_PRELOAD must be explicitly removed from detached sibling environment"
+        );
+    }
+
+    #[test]
+    fn spawn_sibling_detached_rejects_unsafe_and_missing_names() {
+        assert!(spawn_sibling_detached("../supernova-tray").is_err());
+        assert!(spawn_sibling_detached("").is_err());
+        let err = spawn_sibling_detached("supernova-nonexistent-sibling-test")
+            .expect_err("missing sibling must fail");
+        match err {
+            CoreError::Io { source, .. } => assert_eq!(source.kind(), ErrorKind::NotFound),
+            other => panic!("expected CoreError::Io(NotFound), got {other:?}"),
+        }
+        let missing = Path::new("/nonexistent-supernova-sibling-exe-test");
+        let spawn_err = spawn_executable_detached(missing)
+            .expect_err("nonexistent executable must fail to spawn");
+        match spawn_err {
+            CoreError::Io { source, .. } => assert_eq!(source.kind(), ErrorKind::NotFound),
+            other => panic!("expected CoreError::Io(NotFound), got {other:?}"),
+        }
+    }
+}
