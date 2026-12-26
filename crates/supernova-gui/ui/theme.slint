@@ -17,10 +17,13 @@ export global Theme {
     out property <color> border-blueprint: #1C3554;
     out property <color> border-strong: #324A68;
 
-    // Accents
-    out property <color> accent: #00D2FF;
-    out property <color> accent-soft: #00D2FF22;
-    out property <color> accent-mid: #00D2FF55;
+    // Accents (accent* are in-out so GUI adopts active pad's tray/tab color dynamically)
+    in-out property <color> accent: #38BDF8;
+    in-out property <color> accent-soft: #38BDF824;
+    in-out property <color> accent-mid: #38BDF855;
+    out property <color> slot1-cyan: #38BDF8;
+    out property <color> slot2-magenta: #F472B6;
+    out property <color> slot3-lime: #A3E635;
     out property <color> amber: #F59E0B;
     out property <color> amber-soft: #F59E0B22;
     out property <color> purple: #A855F7;

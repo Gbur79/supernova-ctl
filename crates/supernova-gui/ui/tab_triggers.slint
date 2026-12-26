@@ -1,4 +1,5 @@
 // Tab 3: Analog Triggers — pure .slint TriggerBar (no animate width), deadzones, hair trigger, curve.
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     ActionButton,
@@ -124,10 +125,16 @@ export component TabTriggers inherits VerticalLayout {
         vertical-stretch: 1;
         spacing: 12px;
 
-        VerticalLayout {
+        triggers-scroll := ScrollView {
             horizontal-stretch: 1;
             vertical-stretch: 1;
-            spacing: 10px;
+            min-width: 520px;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                height: max(self.preferred-height, triggers-scroll.visible-height);
+                padding-right: 6px;
+                spacing: 10px;
 
             Card {
                 vertical-stretch: 0;
@@ -218,9 +225,9 @@ export component TabTriggers inherits VerticalLayout {
                 }
             }
 
-            // Compact spec guidance card (avoids tall empty void inside Deadzone card)
+            // Compact spec guidance card (stretches flush with curve column, no dead bottom void)
             Card {
-                vertical-stretch: 0;
+                vertical-stretch: 1;
                 Text {
                     text: "MODE NOTES (T4NPro)";
                     font-size: Theme.fs-meta;
@@ -235,8 +242,7 @@ export component TabTriggers inherits VerticalLayout {
                     wrap: word-wrap;
                 }
             }
-
-            Rectangle { vertical-stretch: 1; background: transparent; }
+            }
         }
 
         Card {

@@ -12,7 +12,7 @@ use crate::error::CoreError;
 use crate::model::{
     DpadParam, HsvLed, KEY_ID_RANGE, KeyMapping, LightColor, LightParam, LightZone,
     MACRO_CLEAR_INDEX, MACRO_KEYS, MAX_MACRO_STEPS, MacroStep, MotionCurve, MotionMapping,
-    StateReportMode, StickCurve, StickMapping, TriggerParam, VibrateParam, WireHue,
+    StateReportMode, StickCurve, StickMapping, TriggerParam, VibrateParam, WireHue, mac_hex,
 };
 use crate::protocol::{
     check_set_status, encode_dpad_param, encode_key_mapping, encode_light_color,
@@ -189,6 +189,18 @@ pub fn default_backup_dir() -> PathBuf {
     PathBuf::from(".").join("supernova-backups")
 }
 
+/// Returns the per-device backup directory `<base>/<mac_hex>/` for isolating backups per pad.
+#[must_use]
+pub fn backup_dir_for_mac_at(base: &Path, mac: [u8; 6]) -> PathBuf {
+    base.join(mac_hex(&mac))
+}
+
+/// Returns `$XDG_STATE_HOME/supernova-ctl/backups/<mac_hex>` for isolating backups per pad.
+#[must_use]
+pub fn default_backup_dir_for_mac(mac: [u8; 6]) -> PathBuf {
+    backup_dir_for_mac_at(&default_backup_dir(), mac)
+}
+
 fn auto_backup_in_dir<L: Link>(
     link: &mut L,
     dir: &Path,
@@ -196,6 +208,11 @@ fn auto_backup_in_dir<L: Link>(
     include_macros: bool,
 ) -> Result<PathBuf, CoreError> {
     let snap = read_snapshot(link, include_macros)?;
+    let target_dir = snap
+        .pad_mac
+        .as_deref()
+        .and_then(|s| crate::fleet::parse_mac_str(s).ok())
+        .map_or_else(|| dir.to_path_buf(), |mac| backup_dir_for_mac_at(dir, mac));
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -210,7 +227,7 @@ fn auto_backup_in_dir<L: Link>(
             }
         })
         .collect();
-    let path = dir.join(format!("auto-{ts}-{}-{safe_tag}.json", std::process::id()));
+    let path = target_dir.join(format!("auto-{ts}-{}-{safe_tag}.json", std::process::id()));
     save_backup_json(&path, &snap)?;
     Ok(path)
 }
@@ -687,6 +704,23 @@ pub fn update_light_color<L: Link>(
             Ok(())
         },
     )
+}
+
+/// Applies an identity color strictly to the `Panel` zone (zone `4`) in **RAM only**.
+/// Deliberately skips `SaveConfigPage` (`0x08/03`) and auto-backup to avoid flash wear.
+pub fn apply_identity_panel_color<L: Link>(
+    link: &mut L,
+    rgb: [u8; 3],
+) -> Result<WriteResult<LightColor>, CoreError> {
+    let led = crate::fleet::rgb_to_hsv_led(rgb);
+    let ram_only = WriteOptions {
+        save: false,
+        auto_backup: false,
+    };
+    update_light_color(link, LightZone::Panel as u8, ram_only, |lc| {
+        lc.leds[0] = led;
+        Ok(())
+    })
 }
 
 pub fn update_dpad_param<L: Link>(
@@ -2005,5 +2039,37 @@ mod tests {
         std::os::unix::fs::symlink(&target, &sym).unwrap();
         assert!(open_owner_lock_file(&sym).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_dir_for_mac_isolates_per_controller_hex() {
+        let base = Path::new("/tmp/backups");
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        assert_eq!(
+            backup_dir_for_mac_at(base, mac),
+            PathBuf::from("/tmp/backups/021122334402")
+        );
+    }
+
+    #[test]
+    fn apply_identity_panel_color_is_ram_only_and_skips_save() {
+        let mut link = MockLink::new_default();
+        let res = apply_identity_panel_color(&mut link, [0xff, 0x00, 0x00]).unwrap();
+        assert!(res.changed);
+        assert_eq!(res.after.zone, LightZone::Panel as u8);
+        assert_eq!(res.after.leds[0].s, 100);
+        assert_eq!(res.after.leds[0].v, 100);
+        assert!(
+            !link
+                .writes
+                .iter()
+                .any(|(op, _)| *op == AllowedOpcode::SaveConfigPage),
+            "apply_identity_panel_color MUST NOT emit SaveConfigPage"
+        );
+        assert!(
+            link.writes
+                .iter()
+                .any(|(op, _)| *op == AllowedOpcode::SetLightColor)
+        );
     }
 }

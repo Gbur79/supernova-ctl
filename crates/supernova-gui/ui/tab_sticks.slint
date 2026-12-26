@@ -207,16 +207,17 @@ export component TabSticks inherits VerticalLayout {
             }
         }
 
-        // Right column: Range & Deadzones + Response Curve + Collapsible Advanced
-        ScrollView {
+        // Right column: Range & Deadzones + expanded Response Curve + flush Advanced bar
+        sticks-scroll := ScrollView {
             horizontal-stretch: 10;
             vertical-stretch: 1;
             min-width: 520px;
+            content-width: self.visible-width;
 
-            VerticalLayout {
+            sticks-right := VerticalLayout {
+                height: max(self.preferred-height, sticks-scroll.visible-height);
                 padding-right: 6px;
                 spacing: 10px;
-                alignment: start;
 
             Card {
                 vertical-stretch: 0;

@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SYS_HIDRAW: &str = "/sys/class/hidraw";
+const DS4_VID: u16 = 0x054c;
+const DS4_PID: u16 = 0x09cc;
+const SWITCH_PRO_VID: u16 = 0x057e;
+const SWITCH_PRO_PID: u16 = 0x2009;
+const PLACEHOLDER_HID_UNIQ: &str = "000000000001";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Abstract request/reply link so snapshot & profile logic are testable without hardware.
@@ -34,17 +39,92 @@ pub trait Link {
     ) -> Result<Option<[u8; IN_REPORT_LEN]>, CoreError>;
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DiscoveredDevice {
     pub hidraw_path: PathBuf,
     pub pid: u16,
     pub kind: ConnectionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_phys: Option<String>,
+}
+
+impl DiscoveredDevice {
+    /// Returns the sanitized per-device lock key derived from `hidrawN`.
+    #[must_use]
+    pub fn lock_key(&self) -> String {
+        self.hidraw_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("default")
+            .to_owned()
+    }
+}
+
+/// Alternate non-XInput HID modes observed for GameSir Super Nova pads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AltModeKind {
+    Ds4,
+    SwitchPro,
+}
+
+impl AltModeKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ds4 => "ds4",
+            Self::SwitchPro => "switch_pro",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ds4 => "DS4",
+            Self::SwitchPro => "Switch Pro",
+        }
+    }
+}
+
+/// Read-only descriptor of a DS4 (`054c:09cc`) or Switch Pro (`057e:2009`) hidraw node.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AltModeDevice {
+    pub hidraw_path: PathBuf,
+    pub vid: u16,
+    pub pid: u16,
+    pub kind: AltModeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hid_uniq: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_serial: Option<String>,
+}
+
+/// Normalizes a `HID_UNIQ` / USB `serial` string, returning `None` for empty values,
+/// placeholder `000000000001`, or all-zero MACs (`00:00:00:00:00:00`).
+#[must_use]
+pub fn normalize_device_id_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == PLACEHOLDER_HID_UNIQ
+        || trimmed.eq_ignore_ascii_case("00:00:00:00:00:00")
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 /// Scans `/sys/class/hidraw` for the GameSir Super Nova `0xFFA0` config interface (`if=1`).
 pub fn discover_devices() -> Result<Vec<DiscoveredDevice>, CoreError> {
-    let entries = fs::read_dir(SYS_HIDRAW).map_err(|source| CoreError::Io {
-        context: SYS_HIDRAW.to_owned(),
+    discover_devices_at(Path::new(SYS_HIDRAW))
+}
+
+/// Scans an explicit sysfs hidraw directory for GameSir Super Nova `0xFFA0` config interfaces.
+pub fn discover_devices_at(hidraw_sysfs: &Path) -> Result<Vec<DiscoveredDevice>, CoreError> {
+    let entries = fs::read_dir(hidraw_sysfs).map_err(|source| CoreError::Io {
+        context: hidraw_sysfs.display().to_string(),
         source,
     })?;
     let mut found = Vec::new();
@@ -54,8 +134,59 @@ pub fn discover_devices() -> Result<Vec<DiscoveredDevice>, CoreError> {
             found.push(dev);
         }
     }
-    found.sort_by_key(|d| d.pid != PID_DONGLE);
+    found.sort_by(|a, b| {
+        (a.pid != PID_DONGLE, &a.hidraw_path).cmp(&(b.pid != PID_DONGLE, &b.hidraw_path))
+    });
     Ok(found)
+}
+
+/// Read-only scan for DS4 (`054c:09cc`) and Switch Pro (`057e:2009`) hidraw nodes.
+/// Filters out placeholder `000000000001` from `hid_uniq` and `usb_serial`.
+#[must_use]
+pub fn discover_alt_mode_devices() -> Vec<AltModeDevice> {
+    discover_alt_mode_devices_at(Path::new(SYS_HIDRAW))
+}
+
+/// Read-only alt-mode scan against an explicit sysfs hidraw directory.
+#[must_use]
+pub fn discover_alt_mode_devices_at(hidraw_sysfs: &Path) -> Vec<AltModeDevice> {
+    let Ok(entries) = fs::read_dir(hidraw_sysfs) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let sys_path = entry.path();
+        if let Some(dev) = probe_alt_mode_sysfs(&sys_path) {
+            found.push(dev);
+        }
+    }
+    found.sort_by(|a, b| a.hidraw_path.cmp(&b.hidraw_path));
+    found
+}
+
+fn probe_alt_mode_sysfs(sys_path: &Path) -> Option<AltModeDevice> {
+    let name = sys_path.file_name()?.to_str()?;
+    let device_link = fs::canonicalize(sys_path.join("device")).ok()?;
+    let uevent = fs::read_to_string(device_link.join("uevent")).ok()?;
+    let (vid, pid) = parse_hid_id(&uevent)?;
+    let kind = if vid == DS4_VID && pid == DS4_PID {
+        AltModeKind::Ds4
+    } else if vid == SWITCH_PRO_VID && pid == SWITCH_PRO_PID {
+        AltModeKind::SwitchPro
+    } else {
+        return None;
+    };
+    let hid_uniq =
+        parse_uevent_field(&uevent, "HID_UNIQ").and_then(|s| normalize_device_id_hint(&s));
+    let usb_serial = read_usb_serial(&device_link).and_then(|s| normalize_device_id_hint(&s));
+    Some(AltModeDevice {
+        hidraw_path: PathBuf::from("/dev").join(name),
+        vid,
+        pid,
+        kind,
+        hid_uniq,
+        usb_serial,
+    })
 }
 
 fn probe_hidraw_sysfs(sys_path: &Path) -> Option<DiscoveredDevice> {
@@ -78,11 +209,41 @@ fn probe_hidraw_sysfs(sys_path: &Path) -> Option<DiscoveredDevice> {
     } else {
         return None;
     };
+    let usb_serial = read_usb_serial(&device_link).and_then(|s| normalize_device_id_hint(&s));
+    let usb_phys = parse_uevent_field(&uevent, "HID_PHYS").filter(|s| !s.is_empty());
     Some(DiscoveredDevice {
         hidraw_path: PathBuf::from("/dev").join(name),
         pid,
         kind,
+        usb_serial,
+        usb_phys,
     })
+}
+
+pub(crate) fn parse_uevent_field(uevent: &str, key: &str) -> Option<String> {
+    for line in uevent.lines() {
+        if let Some((k, v)) = line.split_once('=')
+            && k == key
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn read_usb_serial(device_dir: &Path) -> Option<String> {
+    let mut cur = Some(device_dir);
+    for _ in 0..4 {
+        let dir = cur?;
+        if let Ok(raw) = fs::read_to_string(dir.join("serial")) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        cur = dir.parent();
+    }
+    None
 }
 
 pub(crate) fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {
@@ -127,12 +288,11 @@ impl HidrawTransport {
         Self::open_first_wait(Duration::ZERO)
     }
 
-    /// Opens the first matching config interface while waiting up to `lock_timeout` for `HidLock`.
+    /// Opens the first matching config interface while waiting up to `lock_timeout` for its per-device `HidLock`.
     pub fn open_first_wait(lock_timeout: Duration) -> Result<Self, CoreError> {
-        let hid_lock = HidLock::acquire_timeout(lock_timeout)?;
         let devs = discover_devices()?;
         let dev = devs.into_iter().next().ok_or(CoreError::DeviceNotFound)?;
-        Self::open_with_lock(dev, DEFAULT_TIMEOUT, hid_lock)
+        Self::open_with_lock_timeout(dev, DEFAULT_TIMEOUT, lock_timeout)
     }
 
     /// Non-blocking open (`LOCK_NB`) of an explicit discovered device.
@@ -140,13 +300,14 @@ impl HidrawTransport {
         Self::open_with_lock_timeout(device, timeout, Duration::ZERO)
     }
 
-    /// Opens an explicit discovered device while waiting up to `lock_timeout` for `HidLock`.
+    /// Opens an explicit discovered device while waiting up to `lock_timeout` for its per-device `HidLock`.
     pub fn open_with_lock_timeout(
         device: DiscoveredDevice,
         timeout: Duration,
         lock_timeout: Duration,
     ) -> Result<Self, CoreError> {
-        let hid_lock = HidLock::acquire_timeout(lock_timeout)?;
+        let key = device.lock_key();
+        let hid_lock = HidLock::acquire_timeout_for(&key, lock_timeout)?;
         Self::open_with_lock(device, timeout, hid_lock)
     }
 
@@ -322,6 +483,8 @@ mod tests {
                 hidraw_path: PathBuf::from("/dev/null"),
                 pid: PID_DONGLE,
                 kind: ConnectionKind::Dongle24Ghz,
+                usb_serial: None,
+                usb_phys: None,
             },
             timeout: DEFAULT_TIMEOUT,
             _hid_lock: hid_lock,
@@ -370,5 +533,64 @@ mod tests {
             .expect("busy");
         assert!(matches!(err, CoreError::DeviceBusy { .. }));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_device_id_hint_ignores_placeholder_and_zero_mac() {
+        assert_eq!(normalize_device_id_hint(""), None);
+        assert_eq!(normalize_device_id_hint("   "), None);
+        assert_eq!(normalize_device_id_hint("000000000001"), None);
+        assert_eq!(normalize_device_id_hint("00:00:00:00:00:00"), None);
+        assert_eq!(
+            normalize_device_id_hint("02:44:33:22:11:02"),
+            Some("02:44:33:22:11:02".to_owned())
+        );
+        assert_eq!(
+            normalize_device_id_hint("55667788"),
+            Some("55667788".to_owned())
+        );
+    }
+
+    #[test]
+    fn discover_alt_mode_devices_filters_placeholder_uniq() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("supernova-alt-scan-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sys_hidraw = root.join("sys_hidraw");
+        let dev_ds4 = root.join("dev_ds4");
+        let dev_sw = root.join("dev_sw");
+        fs::create_dir_all(&sys_hidraw).expect("mkdir");
+        fs::create_dir_all(&dev_ds4).expect("mkdir");
+        fs::create_dir_all(&dev_sw).expect("mkdir");
+
+        fs::write(
+            dev_ds4.join("uevent"),
+            "HID_ID=0003:0000054C:000009CC\nHID_UNIQ=02:44:33:22:11:02\n",
+        )
+        .expect("write");
+        fs::write(
+            dev_sw.join("uevent"),
+            "HID_ID=0003:0000057E:00002009\nHID_UNIQ=000000000001\n",
+        )
+        .expect("write");
+        fs::write(dev_sw.join("serial"), "000000000001\n").expect("write");
+
+        let h1 = sys_hidraw.join("hidraw8");
+        let h2 = sys_hidraw.join("hidraw9");
+        fs::create_dir_all(&h1).expect("mkdir");
+        fs::create_dir_all(&h2).expect("mkdir");
+        std::os::unix::fs::symlink(&dev_ds4, h1.join("device")).expect("symlink");
+        std::os::unix::fs::symlink(&dev_sw, h2.join("device")).expect("symlink");
+
+        let found = discover_alt_mode_devices_at(&sys_hidraw);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].kind, AltModeKind::Ds4);
+        assert_eq!(found[0].hid_uniq.as_deref(), Some("02:44:33:22:11:02"));
+        assert_eq!(found[1].kind, AltModeKind::SwitchPro);
+        assert_eq!(found[1].hid_uniq, None);
+        assert_eq!(found[1].usb_serial, None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

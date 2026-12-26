@@ -27,14 +27,23 @@ use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel,
     SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
-use supernova_core::ipc::{StatusSnapshot, now_epoch_ms, spawn_sibling_detached};
+use supernova_core::fleet::{
+    FleetEntry, FleetRegistry, MAX_FLEET_SLOT, MIN_FLEET_SLOT, evaluate_fw_compat,
+    is_fw_string_full_verified, validate_alias, validate_slot,
+};
+use supernova_core::ipc::{
+    StatusSnapshot, now_epoch_ms, spawn_sibling_detached, validate_device_selector,
+};
 use supernova_core::model::{
     ConnectionKind, DpadLayout, DpadMode, DpadType, KEY_L4, KEY_R4, LightMode, LiveState,
     MacroStep, MacroTick, MappingType, Percent, StateReportMode, StickShape, TURBO_MAX_HZ, WireHue,
     button_name, format_mac, turbo_mode_for_times,
 };
-use supernova_core::ops::{default_backup_dir, install_interrupt_handler};
+use supernova_core::ops::{
+    default_backup_dir, default_backup_dir_for_mac, install_interrupt_handler,
+};
 use supernova_core::snapshot::FullStatus;
+use supernova_core::transport::DiscoveredDevice;
 use supernova_core::{PID_DONGLE, PID_WIRED, POLLING_HZ};
 
 use crate::pad_stage::{PadStageFrame, PadStageRenderer};
@@ -76,13 +85,102 @@ fn truncate_hex(hex: &str, max_len: usize) -> String {
 }
 
 fn ideal_window_size(tab: Tab) -> (f32, f32) {
+    // Aligned with compact chrome (-22px top bars, -8px tab padding = -30px vs previous 56/40/40 chrome).
     match tab {
-        Tab::Buttons => (1440.0, 800.0),
-        Tab::Sticks => (1280.0, 860.0),
-        Tab::Triggers => (1280.0, 910.0),
-        Tab::Motion => (1410.0, 840.0),
-        Tab::PowerRgb => (1280.0, 825.0),
-        Tab::Tester => (1280.0, 720.0),
+        Tab::Buttons => (1440.0, 770.0),
+        Tab::Sticks => (1280.0, 830.0),
+        Tab::Triggers => (1280.0, 880.0),
+        Tab::Motion => (1410.0, 810.0),
+        Tab::PowerRgb => (1280.0, 795.0),
+        Tab::Tester => (1280.0, 690.0),
+    }
+}
+
+const PROFILE_COLOR_PRESETS: [[u8; 3]; 5] = [
+    [0x38, 0xBD, 0xF8], // 0: Cyan (Slot 1 default)
+    [0xF4, 0x72, 0xB6], // 1: Magenta (Slot 2 default)
+    [0xA3, 0xE6, 0x35], // 2: Lime (Slot 3 default)
+    [0xF5, 0x9E, 0x0B], // 3: Amber
+    [0xA8, 0x55, 0xF7], // 4: Violet
+];
+
+fn slot_accent_rgb(slot: u8) -> [u8; 3] {
+    match slot {
+        2 => PROFILE_COLOR_PRESETS[1],
+        3 => PROFILE_COLOR_PRESETS[2],
+        _ => PROFILE_COLOR_PRESETS[0],
+    }
+}
+
+fn profile_color_index(rgb: [u8; 3]) -> i32 {
+    PROFILE_COLOR_PRESETS
+        .iter()
+        .position(|p| *p == rgb)
+        .and_then(|i| i32::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+fn color_from_rgb(rgb: [u8; 3], alpha: u8) -> Color {
+    Color::from_argb_u8(alpha, rgb[0], rgb[1], rgb[2])
+}
+
+fn apply_theme_accent(ui: &AppWindow, rgb: [u8; 3]) {
+    let theme = ui.global::<Theme>();
+    theme.set_accent(color_from_rgb(rgb, 0xFF));
+    theme.set_accent_soft(color_from_rgb(rgb, 0x26));
+    theme.set_accent_mid(color_from_rgb(rgb, 0x60));
+}
+
+fn assign_gui_slots(preferred_slots: &[Option<u8>]) -> Vec<u8> {
+    let mut used = [false; 3];
+    let mut out = vec![0_u8; preferred_slots.len()];
+    for (i, pref) in preferred_slots.iter().enumerate() {
+        if let Some(s) = *pref
+            && (MIN_FLEET_SLOT..=MAX_FLEET_SLOT).contains(&s)
+        {
+            let idx = usize::from(s - MIN_FLEET_SLOT);
+            if !used[idx] {
+                used[idx] = true;
+                out[i] = s;
+            }
+        }
+    }
+    for slot in &mut out {
+        if *slot == 0 {
+            if let Some((idx, flag)) = used.iter_mut().enumerate().find(|(_, taken)| !**taken) {
+                *flag = true;
+                *slot = u8::try_from(idx + 1).unwrap_or(1);
+            } else {
+                *slot = 1;
+            }
+        }
+    }
+    out
+}
+
+fn format_pad_tab_label(slot: u8, alias: Option<&str>) -> String {
+    match alias.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(name) => format!("Pad {slot} • {name}"),
+        None => format!("Pad {slot}"),
+    }
+}
+
+fn format_switching_status_text(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        "Switching controller…".to_owned()
+    } else {
+        format!("Switching to {trimmed}…")
+    }
+}
+
+fn format_fw_warning_for_pad(slot: u8, alias: Option<&str>, raw_warn: &str) -> String {
+    if raw_warn.is_empty() {
+        return String::new();
+    }
+    match alias.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(name) => format!("Pad {slot} ({name}): {raw_warn}"),
+        None => format!("Pad {slot}: {raw_warn}"),
     }
 }
 
@@ -200,6 +298,9 @@ struct UiController {
     btn_dock_model: Rc<VecModel<QuickDockItem>>,
     backup_entries: Vec<BackupEntry>,
     backup_selected_path: Option<std::path::PathBuf>,
+    fleet_device_paths: Vec<String>,
+    fleet_devices: Vec<DiscoveredDevice>,
+    fw_write_unlocked: bool,
     live_timer: Timer,
 }
 
@@ -290,7 +391,9 @@ impl UiController {
                     self.config = Some(*config);
                     self.unsaved_changes = false;
                     self.pending_autosave_at = None;
+                    self.fw_write_unlocked = false;
                     self.clear_render_caches();
+                    ui.set_fw_write_unlocked(false);
                     ui.set_disconnect_reason(SharedString::default());
                     ui.set_disconnect_hint(SharedString::default());
                     ui.set_last_op_error(false);
@@ -308,8 +411,15 @@ impl UiController {
                     self.connected = false;
                     self.status = None;
                     self.pending_autosave_at = None;
+                    self.fw_write_unlocked = false;
                     self.clear_render_caches();
                     ui.set_connected(false);
+                    ui.set_fw_unverified(false);
+                    ui.set_fw_write_unlocked(false);
+                    ui.set_rename_modal_open(false);
+                    ui.set_pad_tabs(ModelRc::new(VecModel::from(Vec::<PadTabItem>::new())));
+                    ui.set_fw_warning_text(SharedString::from(""));
+                    apply_theme_accent(ui, slot_accent_rgb(1));
                     ui.set_transport_pill(SharedString::from("Disconnected"));
                     ui.set_disconnect_reason(SharedString::from(reason.clone()));
                     ui.set_disconnect_hint(SharedString::from(hint));
@@ -317,6 +427,11 @@ impl UiController {
                     ui.set_last_op_text(SharedString::from(reason));
                     self.sync_stream_lease(Some(ui));
                     lease_changed = true;
+                }
+                WorkerEvent::FleetChanged { devices, fleet } => {
+                    let active_mac = self.status.as_ref().map(|s| s.device_info.mac);
+                    self.refresh_fleet_switcher_with_devices(ui, &fleet, active_mac, &devices);
+                    self.fleet_devices = devices;
                 }
                 WorkerEvent::ConfigReloaded(cfg) => {
                     self.config = Some(*cfg);
@@ -407,7 +522,7 @@ impl UiController {
         lease_changed
     }
 
-    fn push_status_to_ui(&self, ui: &AppWindow) {
+    fn push_status_to_ui(&mut self, ui: &AppWindow) {
         ui.set_connected(self.connected);
         ui.set_demo_mode(self.demo);
         ui.set_poll_hz_pill(SharedString::from(format!("{POLLING_HZ} Hz")));
@@ -457,6 +572,15 @@ impl UiController {
         }
 
         ui.set_pad_mac_text(SharedString::from(format_mac(&st.device_info.mac)));
+        let fleet = FleetRegistry::load_default().unwrap_or_default();
+        let active_entry = fleet.find_by_controller_mac(st.device_info.mac);
+        let alias = active_entry.map(|e| e.alias.clone()).unwrap_or_default();
+        ui.set_active_alias_text(SharedString::from(alias.clone()));
+        let fw_str = st.device_info.firmware_string();
+        let fw_compat = evaluate_fw_compat(&st.device_info);
+        let raw_fw_warn = fw_compat.warning_message(&fw_str).unwrap_or_default();
+        ui.set_fw_unverified(fw_compat.is_unverified());
+        ui.set_fw_write_unlocked(self.fw_write_unlocked);
         if let Some(dmac) = &st.dongle_mac {
             ui.set_dongle_mac_text(SharedString::from(format_mac(dmac)));
         } else {
@@ -467,6 +591,17 @@ impl UiController {
             st.stick_trigger_cal_status
         )));
         ui.set_gyro_cal_text(SharedString::from(format!("0x{:02x}", st.gyro_cal_status)));
+        let active_mac = st.device_info.mac;
+        let devs = std::mem::take(&mut self.fleet_devices);
+        let active_slot =
+            self.refresh_fleet_switcher_with_devices(ui, &fleet, Some(active_mac), &devs);
+        self.fleet_devices = devs;
+        let alias_opt = (!alias.is_empty()).then_some(alias.as_str());
+        ui.set_fw_warning_text(SharedString::from(format_fw_warning_for_pad(
+            active_slot,
+            alias_opt,
+            &raw_fw_warn,
+        )));
     }
 
     fn push_all_configs_to_ui(&mut self, ui: &AppWindow) {
@@ -1138,8 +1273,140 @@ impl UiController {
         }
     }
 
+    fn refresh_fleet_switcher_with_devices(
+        &mut self,
+        ui: &AppWindow,
+        fleet: &FleetRegistry,
+        active_mac: Option<[u8; 6]>,
+        devs: &[DiscoveredDevice],
+    ) -> u8 {
+        if self.demo {
+            self.fleet_device_paths.clear();
+            let accent_rgb = slot_accent_rgb(1);
+            let fw_txt = self
+                .status
+                .as_ref()
+                .map(|s| s.device_info.firmware_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let tabs = vec![PadTabItem {
+                slot: 1,
+                label: SharedString::from("Pad 1 • Demo"),
+                meta: SharedString::from(format!("Simulated • {fw_txt}")),
+                accent: color_from_rgb(accent_rgb, 0xFF),
+                accent_soft: color_from_rgb(accent_rgb, 0x29),
+                fw_warn: false,
+                active: true,
+            }];
+            ui.set_pad_tabs(ModelRc::new(VecModel::from(tabs)));
+            ui.set_fleet_selected_idx(0);
+            apply_theme_accent(ui, accent_rgb);
+            return 1;
+        }
+
+        if devs.is_empty() {
+            self.fleet_device_paths.clear();
+            ui.set_pad_tabs(ModelRc::new(VecModel::from(Vec::<PadTabItem>::new())));
+            ui.set_fleet_selected_idx(0);
+            apply_theme_accent(ui, slot_accent_rgb(1));
+            return 1;
+        }
+
+        let mut entries: Vec<Option<&FleetEntry>> =
+            devs.iter().map(|d| fleet.match_discovered(d)).collect();
+
+        let mut active_idx: usize = 0;
+        let mut matched_active = false;
+        if let Some(mac) = active_mac {
+            for (i, entry) in entries.iter().enumerate() {
+                if entry.is_some_and(|e| e.controller_mac == Some(mac)) {
+                    active_idx = i;
+                    matched_active = true;
+                    break;
+                }
+            }
+        }
+        if !matched_active
+            && let Ok(prev) = usize::try_from(ui.get_fleet_selected_idx())
+            && prev < devs.len()
+        {
+            active_idx = prev;
+        }
+        if !matched_active
+            && let Some(mac) = active_mac
+            && let Some(by_mac) = fleet.find_by_controller_mac(mac)
+            && (entries[active_idx].is_none() || devs.len() == 1)
+        {
+            entries[active_idx] = Some(by_mac);
+        }
+
+        let pref_slots: Vec<Option<u8>> = entries.iter().map(|e| e.and_then(|x| x.slot)).collect();
+        let assigned_slots = assign_gui_slots(&pref_slots);
+
+        let mut tabs = Vec::with_capacity(devs.len());
+        let mut paths = Vec::with_capacity(devs.len());
+        let mut active_accent = slot_accent_rgb(1);
+        let mut active_slot = 1_u8;
+
+        for (i, d) in devs.iter().enumerate() {
+            let entry = entries[i];
+            let slot = assigned_slots[i];
+            let is_active = i == active_idx;
+            let accent_rgb = entry
+                .and_then(|e| e.panel_color)
+                .unwrap_or_else(|| slot_accent_rgb(slot));
+            let alias = entry.map(|e| e.alias.as_str());
+            let mut meta_parts: Vec<String> = Vec::with_capacity(3);
+            if is_active && let Some(ref st) = self.status {
+                meta_parts.push(match st.connection {
+                    ConnectionKind::Dongle24Ghz => "Dongle".to_owned(),
+                    ConnectionKind::WiredUsbC => "USB-C".to_owned(),
+                });
+                meta_parts.push(st.device_info.firmware_string());
+                if st.device_info.charging {
+                    meta_parts.push("Charging".to_owned());
+                } else if let Some(pct) = st.device_info.battery_percent {
+                    meta_parts.push(format!("{pct}%"));
+                }
+            } else if let Some(fw) = entry.and_then(|e| e.last_fw.as_deref()) {
+                meta_parts.push(fw.to_owned());
+            }
+            let fw_warn = if is_active && let Some(ref st) = self.status {
+                evaluate_fw_compat(&st.device_info)
+                    != supernova_core::fleet::FirmwareCompat::FullVerified
+            } else {
+                entry
+                    .and_then(|e| e.last_fw.as_deref())
+                    .is_some_and(|fw| !is_fw_string_full_verified(fw))
+            };
+
+            let label = format_pad_tab_label(slot, alias);
+            if is_active {
+                active_accent = accent_rgb;
+                active_slot = slot;
+            }
+            tabs.push(PadTabItem {
+                slot: i32::from(slot),
+                label: SharedString::from(label),
+                meta: SharedString::from(meta_parts.join(" • ")),
+                accent: color_from_rgb(accent_rgb, 0xFF),
+                accent_soft: color_from_rgb(accent_rgb, 0x29),
+                fw_warn,
+                active: is_active,
+            });
+            paths.push(d.hidraw_path.display().to_string());
+        }
+
+        self.fleet_device_paths = paths;
+        ui.set_pad_tabs(ModelRc::new(VecModel::from(tabs)));
+        ui.set_fleet_selected_idx(i32::try_from(active_idx).unwrap_or(0));
+        apply_theme_accent(ui, active_accent);
+        active_slot
+    }
+
     fn refresh_backup_list(&mut self, ui: &AppWindow) {
-        let dir = default_backup_dir();
+        let dir = self.status.as_ref().map_or_else(default_backup_dir, |st| {
+            default_backup_dir_for_mac(st.device_info.mac)
+        });
         ui.set_backup_dir_text(SharedString::from(dir.display().to_string()));
         let entries = list_backup_files(&dir);
         self.backup_entries = entries.into_iter().take(24).collect();
@@ -1174,6 +1441,7 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            --demo                      Run with synthetic {POLLING_HZ} Hz telemetry (no controller required)\n\
+           --device <selector>         Select target controller (alias, MAC, serial, or /dev/hidrawN)\n\
            --dump-hud-preview <path>   Render a headless PadStageRenderer PNG preview and exit\n\
            --no-tray                   Do not auto-start supernova-tray in the background\n\
            -h, --help                  Print this help and exit"
@@ -1183,12 +1451,17 @@ fn print_help() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut demo = false;
     let mut no_tray = false;
+    let mut device_selector: Option<String> = None;
     let mut dump_preview: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
             "--no-tray" => no_tray = true,
+            "--device" => {
+                let raw = args.next().ok_or("missing selector after --device")?;
+                device_selector = Some(validate_device_selector(&raw)?);
+            }
             "--dump-hud-preview" => {
                 let p = args.next().ok_or("missing path after --dump-hud-preview")?;
                 dump_preview = Some(std::path::PathBuf::from(p));
@@ -1214,8 +1487,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status_snapshot = Arc::new(Mutex::new(StatusSnapshot::default()));
     let pending_raise = Arc::new(AtomicBool::new(false));
     let pending_raise_ipc = Arc::clone(&pending_raise);
+    let pending_device: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let pending_device_ipc = Arc::clone(&pending_device);
     let _instance_guard = match single_instance::acquire(
-        Arc::new(move || {
+        device_selector.as_deref(),
+        Arc::new(move |sel| {
+            if let Some(s) = sel {
+                *pending_device_ipc.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+            }
             pending_raise_ipc.store(true, Ordering::Release);
             let _ = slint::invoke_from_event_loop(|| {
                 EVENT_WAKE_FN.with(|slot| {
@@ -1266,7 +1545,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     });
 
-    let worker = WorkerHandle::spawn(demo, interrupt, Arc::clone(&status_snapshot), wake_ui);
+    let worker = WorkerHandle::spawn(
+        demo,
+        device_selector,
+        interrupt,
+        Arc::clone(&status_snapshot),
+        wake_ui,
+    );
     let ctrl = Rc::new(RefCell::new(UiController {
         worker,
         status_snapshot,
@@ -1316,6 +1601,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         btn_dock_model: Rc::new(VecModel::default()),
         backup_entries: Vec::new(),
         backup_selected_path: None,
+        fleet_device_paths: Vec::new(),
+        fleet_devices: Vec::new(),
+        fw_write_unlocked: false,
         live_timer: Timer::default(),
     }));
     {
@@ -1329,6 +1617,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let c = Rc::clone(&ctrl);
         let w = weak_for_wake.clone();
         let raise_flag = Arc::clone(&pending_raise);
+        let device_slot = Arc::clone(&pending_device);
         EVENT_WAKE_FN.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 if let Some(app) = w.upgrade() {
@@ -1343,6 +1632,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.window().set_minimized(false);
                         }
                         let _ = app.window().show();
+                    }
+                    if let Some(sel) = device_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        c.borrow().worker.send(WorkerCmd::SelectDevice(sel));
                     }
                     let changed = c.borrow_mut().drain_events(&app);
                     if changed {
@@ -1493,12 +1786,203 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let path = default_backup_dir().join(format!("supernova-backup-{ts}.json"));
+            let dir = c
+                .borrow()
+                .status
+                .as_ref()
+                .map_or_else(default_backup_dir, |st| {
+                    default_backup_dir_for_mac(st.device_info.mac)
+                });
+            let path = dir.join(format!("supernova-backup-{ts}.json"));
             c.borrow().worker.send(WorkerCmd::SaveBackup(path));
         });
     }
 
     // Stick callbacks
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_fleet_device_selected(move |idx| {
+            let Some(target_idx) = usize::try_from(idx).ok() else {
+                return;
+            };
+            let path_opt = {
+                let g = c.borrow();
+                g.fleet_device_paths.get(target_idx).cloned()
+            };
+            if let Some(path) = path_opt {
+                if let Some(app) = w.upgrade() {
+                    // Optimistic 0 ms visual switch: activate tab, recolor accent, show switching status.
+                    let prev_tabs = app.get_pad_tabs();
+                    let mut next_tabs: Vec<PadTabItem> = Vec::with_capacity(prev_tabs.row_count());
+                    let mut target_accent: Option<[u8; 3]> = None;
+                    let mut target_label = String::new();
+                    for (i, mut tab) in prev_tabs.iter().enumerate() {
+                        let is_target = i == target_idx;
+                        tab.active = is_target;
+                        if is_target {
+                            target_accent =
+                                Some([tab.accent.red(), tab.accent.green(), tab.accent.blue()]);
+                            target_label = tab.label.to_string();
+                        }
+                        next_tabs.push(tab);
+                    }
+                    if !next_tabs.is_empty() {
+                        app.set_pad_tabs(ModelRc::new(VecModel::from(next_tabs)));
+                    }
+                    app.set_fleet_selected_idx(idx);
+                    if let Some(rgb) = target_accent {
+                        apply_theme_accent(&app, rgb);
+                    }
+                    app.set_last_op_error(false);
+                    app.set_last_op_text(SharedString::from(format_switching_status_text(
+                        &target_label,
+                    )));
+                }
+                c.borrow().worker.send(WorkerCmd::SelectDevice(path));
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_open_rename_modal(move || {
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let g = c.borrow();
+            if g.demo {
+                return;
+            }
+            let Some(ref st) = g.status else {
+                return;
+            };
+            let fleet = FleetRegistry::load_default().unwrap_or_default();
+            let entry = fleet.find_by_controller_mac(st.device_info.mac);
+            let alias = entry.map(|e| e.alias.clone()).unwrap_or_default();
+            let slot_idx = entry.and_then(|e| e.slot).map_or(0, i32::from);
+            let active_slot = app
+                .get_pad_tabs()
+                .iter()
+                .find(|t| t.active)
+                .and_then(|t| u8::try_from(t.slot).ok())
+                .unwrap_or(1);
+            let color_rgb = entry.and_then(|e| e.panel_color).unwrap_or_else(|| {
+                slot_accent_rgb(entry.and_then(|e| e.slot).unwrap_or(active_slot))
+            });
+            app.set_rename_alias_input(SharedString::from(alias));
+            app.set_rename_slot_idx(slot_idx);
+            app.set_rename_color_idx(profile_color_index(color_rgb));
+            app.set_rename_error_text(SharedString::from(""));
+            app.set_rename_modal_open(true);
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_save_pad_profile(move |raw_alias, slot_idx, color_idx| {
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let clean_alias = match validate_alias(raw_alias.as_str()) {
+                Ok(a) => a,
+                Err(err) => {
+                    app.set_rename_error_text(SharedString::from(err.to_string()));
+                    return;
+                }
+            };
+            let slot = match slot_idx {
+                1..=3 => match validate_slot(u8::try_from(slot_idx).unwrap_or(1)) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        app.set_rename_error_text(SharedString::from(err.to_string()));
+                        return;
+                    }
+                },
+                _ => None,
+            };
+            let rgb = usize::try_from(color_idx)
+                .ok()
+                .and_then(|i| PROFILE_COLOR_PRESETS.get(i).copied())
+                .unwrap_or_else(|| slot_accent_rgb(1));
+
+            let mut g = c.borrow_mut();
+            if g.demo {
+                return;
+            }
+            let Some(ref st) = g.status else {
+                app.set_rename_error_text(SharedString::from("No connected controller."));
+                return;
+            };
+            let mut fleet = match FleetRegistry::load_default() {
+                Ok(f) => f,
+                Err(err) => {
+                    app.set_rename_error_text(SharedString::from(format!(
+                        "Failed to load fleet registry: {err}"
+                    )));
+                    return;
+                }
+            };
+            let existing = fleet.find_by_controller_mac(st.device_info.mac).cloned();
+            if let Some(other) = fleet.find_by_alias(&clean_alias)
+                && other.controller_mac != Some(st.device_info.mac)
+            {
+                app.set_rename_error_text(SharedString::from(format!(
+                    "Name '{clean_alias}' is already used by another controller."
+                )));
+                return;
+            }
+            if let Some(ref prev) = existing
+                && !prev.alias.eq_ignore_ascii_case(&clean_alias)
+            {
+                fleet.remove(&prev.alias);
+            }
+            let entry = FleetEntry {
+                alias: clean_alias.clone(),
+                slot,
+                controller_mac: Some(st.device_info.mac),
+                dongle_mac: st
+                    .dongle_mac
+                    .or_else(|| existing.as_ref().and_then(|e| e.dongle_mac)),
+                usb_serial: existing.as_ref().and_then(|e| e.usb_serial.clone()),
+                ds4_uniq: existing.as_ref().and_then(|e| e.ds4_uniq.clone()),
+                panel_color: Some(rgb),
+                last_fw: Some(st.device_info.firmware_string()),
+                last_dongle_fw: st
+                    .dongle_version
+                    .map(|v| v.firmware_hex())
+                    .or_else(|| existing.as_ref().and_then(|e| e.last_dongle_fw.clone())),
+                notes: existing.as_ref().and_then(|e| e.notes.clone()),
+            };
+            if let Err(err) = fleet.upsert(entry).and_then(|()| fleet.save_default()) {
+                app.set_rename_error_text(SharedString::from(err.to_string()));
+                return;
+            }
+            app.set_rename_error_text(SharedString::from(""));
+            app.set_rename_modal_open(false);
+            g.push_status_to_ui(&app);
+            app.set_last_op_error(false);
+            app.set_last_op_text(SharedString::from(format!(
+                "Saved controller profile '{clean_alias}'"
+            )));
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_toggle_unverified_fw_writes(move || {
+            let next = {
+                let mut g = c.borrow_mut();
+                g.fw_write_unlocked = !g.fw_write_unlocked;
+                g.worker
+                    .send(WorkerCmd::SetAllowUnverifiedFw(g.fw_write_unlocked));
+                g.fw_write_unlocked
+            };
+            if let Some(app) = w.upgrade() {
+                app.set_fw_write_unlocked(next);
+            }
+        });
+    }
     {
         let c = Rc::clone(&ctrl);
         let w = weak_for_wake.clone();
@@ -2945,5 +3429,74 @@ mod tests {
         assert!(!should_ensure_tray(true, true, false, false));
         assert!(!should_ensure_tray(true, false, true, false));
         assert!(!should_ensure_tray(true, false, false, true));
+    }
+
+    #[test]
+    fn pad_tabs_slot_assignment_labels_and_theme_accent() {
+        assert_eq!(assign_gui_slots(&[Some(2), None, Some(2)]), vec![2, 1, 3]);
+        assert_eq!(
+            assign_gui_slots(&[Some(0), Some(3), Some(4), Some(1), None]),
+            vec![2, 3, 1, 1, 1]
+        );
+        assert_eq!(
+            format_pad_tab_label(1, Some("PadAlpha")),
+            "Pad 1 • PadAlpha"
+        );
+        assert_eq!(format_pad_tab_label(2, None), "Pad 2");
+        assert_eq!(format_pad_tab_label(3, Some("   ")), "Pad 3");
+        assert_eq!(
+            format_fw_warning_for_pad(1, Some("PadAlpha"), "FW V1.1.9 is read-verified"),
+            "Pad 1 (PadAlpha): FW V1.1.9 is read-verified"
+        );
+        assert_eq!(
+            format_fw_warning_for_pad(2, None, "FW V1.1.9 is read-verified"),
+            "Pad 2: FW V1.1.9 is read-verified"
+        );
+        assert_eq!(
+            format_fw_warning_for_pad(3, Some("  "), "FW V1.1.9 is read-verified"),
+            "Pad 3: FW V1.1.9 is read-verified"
+        );
+        assert_eq!(format_fw_warning_for_pad(1, None, ""), "");
+        assert_eq!(
+            format_switching_status_text("Pad 2 • PadBeta"),
+            "Switching to Pad 2 • PadBeta…"
+        );
+        assert_eq!(format_switching_status_text("  "), "Switching controller…");
+        assert_eq!(slot_accent_rgb(1), PROFILE_COLOR_PRESETS[0]);
+        assert_eq!(slot_accent_rgb(2), PROFILE_COLOR_PRESETS[1]);
+        assert_eq!(slot_accent_rgb(3), PROFILE_COLOR_PRESETS[2]);
+        assert_eq!(slot_accent_rgb(0), PROFILE_COLOR_PRESETS[0]);
+        assert_eq!(profile_color_index(PROFILE_COLOR_PRESETS[0]), 0);
+        assert_eq!(profile_color_index(PROFILE_COLOR_PRESETS[1]), 1);
+        assert_eq!(profile_color_index(PROFILE_COLOR_PRESETS[2]), 2);
+        assert_eq!(profile_color_index(PROFILE_COLOR_PRESETS[3]), 3);
+        assert_eq!(profile_color_index(PROFILE_COLOR_PRESETS[4]), 4);
+        assert_eq!(profile_color_index([0, 0, 0]), 0);
+
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        apply_theme_accent(&ui, slot_accent_rgb(2));
+        assert_eq!(
+            ui.global::<Theme>().get_accent(),
+            color_from_rgb(slot_accent_rgb(2), 0xFF)
+        );
+    }
+
+    #[test]
+    fn ideal_window_sizes_match_compact_chrome() {
+        let all_tabs = [
+            (Tab::Buttons, (1440.0, 770.0)),
+            (Tab::Sticks, (1280.0, 830.0)),
+            (Tab::Triggers, (1280.0, 880.0)),
+            (Tab::Motion, (1410.0, 810.0)),
+            (Tab::PowerRgb, (1280.0, 795.0)),
+            (Tab::Tester, (1280.0, 690.0)),
+        ];
+        for (tab, expected) in all_tabs {
+            let (w, h) = ideal_window_size(tab);
+            assert_eq!((w, h), expected, "unexpected size for {tab:?}");
+            assert!(w >= 920.0 && h >= 620.0, "{tab:?} below min window size");
+        }
+        assert_eq!(ideal_window_size(Tab::Sticks), (1280.0, 830.0));
     }
 }

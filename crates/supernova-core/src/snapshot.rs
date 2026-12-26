@@ -25,6 +25,17 @@ pub const BACKUP_FORMAT: &str = "deadband-supernova-backup/1";
 pub struct BackupFile {
     pub format: String,
     pub device_type: u8,
+    /// Optional fleet/device metadata (backward compatible with legacy backup files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_fw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dongle_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dongle_fw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     /// Hex-encoded block payloads keyed identically to `deadband-supernova-backup/1`.
     pub blocks: BTreeMap<String, String>,
 }
@@ -130,9 +141,15 @@ pub fn read_snapshot<L: Link>(link: &mut L, include_macros: bool) -> Result<Back
         }
     }
 
+    let parsed_info = parse_device_info(&info).ok();
     Ok(BackupFile {
         format: BACKUP_FORMAT.to_owned(),
         device_type: info[0],
+        pad_mac: parsed_info.map(|d| d.mac_string()),
+        pad_fw: parsed_info.map(|d| d.firmware_string()),
+        dongle_mac: None,
+        dongle_fw: None,
+        alias: None,
         blocks,
     })
 }
@@ -275,11 +292,21 @@ mod tests {
         let f1 = BackupFile {
             format: BACKUP_FORMAT.to_owned(),
             device_type: 3,
+            pad_mac: None,
+            pad_fw: None,
+            dongle_mac: None,
+            dongle_fw: None,
+            alias: None,
             blocks: a,
         };
         let f2 = BackupFile {
             format: BACKUP_FORMAT.to_owned(),
             device_type: 3,
+            pad_mac: None,
+            pad_fw: None,
+            dongle_mac: None,
+            dongle_fw: None,
+            alias: None,
             blocks: b,
         };
         let d = diff_snapshots(&f1, &f2);

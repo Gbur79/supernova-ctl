@@ -34,6 +34,7 @@ pub const REPLY_OK: &[u8] = b"OK\n";
 pub const REPLY_ERR: &[u8] = b"ERR\n";
 
 pub const MAX_IPC_CMD_BYTES: usize = 64;
+pub const MAX_DEVICE_SELECTOR_LEN: usize = 48;
 pub const MAX_STATUS_BYTES: usize = 4096;
 
 pub const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -156,6 +157,34 @@ pub fn tray_lock_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
     Ok(validate_runtime_dir(dir)?.join(TRAY_LOCK_NAME))
 }
 
+/// Validates a per-device lock key (`[A-Za-z0-9_-]{1,64}`), rejecting path traversal.
+pub fn sanitize_lock_key(key: &str) -> Result<String, CoreError> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CoreError::InvalidValue {
+            field: "lock_key",
+            detail: format!("invalid device lock key '{key}'"),
+        });
+    }
+    Ok(key.to_owned())
+}
+
+/// Returns `$XDG_RUNTIME_DIR/supernova-hidraw-<key>.lock` after validating both dir and key.
+pub fn hidraw_lock_path_for(dev_key: &str) -> Result<PathBuf, CoreError> {
+    let dir = runtime_dir()?;
+    hidraw_lock_path_for_in_dir(&dir, dev_key)
+}
+
+/// Returns `<dir>/supernova-hidraw-<key>.lock` after validating both `dir` and `dev_key`.
+pub fn hidraw_lock_path_for_in_dir(dir: &Path, dev_key: &str) -> Result<PathBuf, CoreError> {
+    let clean = sanitize_lock_key(dev_key)?;
+    Ok(validate_runtime_dir(dir)?.join(format!("supernova-hidraw-{clean}.lock")))
+}
+
 /// Returns `<dir>/supernova-hidraw.lock` after validating `dir`.
 pub fn hidraw_lock_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
     Ok(validate_runtime_dir(dir)?.join(HIDRAW_LOCK_NAME))
@@ -215,6 +244,18 @@ impl HidLock {
             thread::sleep(remaining.min(LOCK_POLL_STEP));
         }
     }
+
+    /// Non-blocking exclusive lock acquisition for a specific sanitized device key.
+    pub fn try_acquire_for(dev_key: &str) -> Result<Self, CoreError> {
+        let path = hidraw_lock_path_for(dev_key)?;
+        Self::try_acquire_at(&path)
+    }
+
+    /// Bounded-timeout exclusive lock acquisition for a specific sanitized device key.
+    pub fn acquire_timeout_for(dev_key: &str, timeout: Duration) -> Result<Self, CoreError> {
+        let path = hidraw_lock_path_for(dev_key)?;
+        Self::acquire_timeout_at(&path, timeout)
+    }
 }
 
 impl Drop for HidLock {
@@ -243,10 +284,39 @@ fn try_flock_exclusive(file: &File, path: &Path) -> Result<bool, CoreError> {
     }
 }
 
+/// Validates a device selector passed via `--device <selector>` or IPC `SHOW <selector>\n`.
+/// Strictly rejects empty, oversized (`> 48` bytes), whitespace, control, or arbitrary path inputs;
+/// permits either exact `/dev/hidraw<digits>` or `[A-Za-z0-9._:-]{1,48}`.
+pub fn validate_device_selector(raw: &str) -> Result<String, CoreError> {
+    if raw.is_empty() || raw.len() > MAX_DEVICE_SELECTOR_LEN {
+        return Err(CoreError::InvalidValue {
+            field: "device",
+            detail: format!("device selector length must be 1..={MAX_DEVICE_SELECTOR_LEN} bytes"),
+        });
+    }
+    let valid = if let Some(rest) = raw.strip_prefix("/dev/hidraw") {
+        !rest.is_empty() && rest.len() <= 8 && rest.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        raw != "."
+            && raw != ".."
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    };
+    if !valid {
+        return Err(CoreError::InvalidValue {
+            field: "device",
+            detail: format!("invalid device selector {raw:?}"),
+        });
+    }
+    Ok(raw.to_owned())
+}
+
 /// Supported read-only / window-raise IPC commands (no write-proxy in v1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
     Show,
+    ShowDevice(String),
     Status,
 }
 
@@ -256,11 +326,52 @@ pub fn parse_ipc_command(raw: &[u8]) -> Option<IpcCommand> {
     if raw.is_empty() || raw.len() > MAX_IPC_CMD_BYTES {
         return None;
     }
-    match raw.trim_ascii() {
-        b"SHOW" => Some(IpcCommand::Show),
-        b"STATUS" => Some(IpcCommand::Status),
-        _ => None,
+    let trimmed = raw.trim_ascii();
+    if trimmed == b"SHOW" {
+        Some(IpcCommand::Show)
+    } else if trimmed == b"STATUS" {
+        Some(IpcCommand::Status)
+    } else if let Some(rest) = trimmed.strip_prefix(b"SHOW ") {
+        let sel = std::str::from_utf8(rest).ok()?;
+        let clean = validate_device_selector(sel).ok()?;
+        Some(IpcCommand::ShowDevice(clean))
+    } else {
+        None
     }
+}
+
+/// Formats a validated `SHOW <selector>\n` IPC frame guaranteed to fit within `MAX_IPC_CMD_BYTES`.
+pub fn format_show_device_cmd(selector: &str) -> Result<Vec<u8>, CoreError> {
+    let clean = validate_device_selector(selector)?;
+    let mut out = Vec::with_capacity(5 + clean.len() + 1);
+    out.extend_from_slice(b"SHOW ");
+    out.extend_from_slice(clean.as_bytes());
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Per-device summary embedded inside `StatusSnapshot` and fleet tray/CLI views.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_fw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dongle_fw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+    #[serde(default)]
+    pub charging: bool,
+    #[serde(default)]
+    pub fw_unverified: bool,
 }
 
 /// Read-only cached status payload returned by `STATUS\n` on `supernova-gui.sock`.
@@ -282,6 +393,12 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub last_saved_epoch_ms: u64,
     pub updated_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceSummary>,
 }
 
 /// Reads a single newline-delimited (or EOF-terminated) frame up to `max_bytes`
@@ -407,12 +524,33 @@ pub fn send_show(sock_path: &Path) -> Result<(), CoreError> {
     }
 }
 
-/// Sends `SHOW\n` with short backoff while the primary instance finishes binding.
-/// Never retries security failures (`PermissionDenied`) or malformed replies.
-pub fn send_show_with_retry(sock_path: &Path, retry_window: Duration) -> Result<(), CoreError> {
+/// Sends `SHOW <selector>\n` (after strict selector validation) and requires `OK\n`.
+pub fn send_show_device(sock_path: &Path, selector: &str) -> Result<(), CoreError> {
+    let payload = format_show_device_cmd(selector)?;
+    let reply = send_raw_command(sock_path, &payload, MAX_IPC_CMD_BYTES)?;
+    if reply.trim_ascii() == REPLY_OK.trim_ascii() {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidFrame {
+            reason: "existing instance rejected SHOW device request",
+        })
+    }
+}
+
+/// Sends `SHOW\n` (or `SHOW <selector>\n` when `selector` is `Some`) with short backoff
+/// while the primary instance finishes binding. Never retries validation/security failures.
+pub fn send_show_device_with_retry(
+    sock_path: &Path,
+    selector: Option<&str>,
+    retry_window: Duration,
+) -> Result<(), CoreError> {
     let deadline = Instant::now() + retry_window;
     loop {
-        match send_show(sock_path) {
+        let res = match selector {
+            Some(sel) => send_show_device(sock_path, sel),
+            None => send_show(sock_path),
+        };
+        match res {
             Ok(()) => return Ok(()),
             Err(CoreError::Io { ref source, .. })
                 if matches!(
@@ -425,6 +563,12 @@ pub fn send_show_with_retry(sock_path: &Path, retry_window: Duration) -> Result<
             Err(err) => return Err(err),
         }
     }
+}
+
+/// Sends `SHOW\n` with short backoff while the primary instance finishes binding.
+/// Never retries security failures (`PermissionDenied`) or malformed replies.
+pub fn send_show_with_retry(sock_path: &Path, retry_window: Duration) -> Result<(), CoreError> {
+    send_show_device_with_retry(sock_path, None, retry_window)
 }
 
 /// Queries the read-only `STATUS\n` snapshot from `supernova-gui.sock` (`<= 4 KiB`, `500 ms`).
@@ -809,9 +953,10 @@ pub fn resolve_sibling_binary_at(
     None
 }
 
-fn build_detached_command(bin: &Path) -> Command {
+fn build_detached_command(bin: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(bin);
-    cmd.stdin(Stdio::null())
+    cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_remove("LD_PRELOAD")
@@ -823,15 +968,20 @@ fn build_detached_command(bin: &Path) -> Command {
 /// in its own process group with null stdio, stripped `LD_PRELOAD`, and a detached child reaper
 /// thread (`Delta-4`). Never invokes a shell or searches `$PATH`.
 pub fn spawn_sibling_detached(name: &str) -> Result<(), CoreError> {
+    spawn_sibling_detached_args(name, &[])
+}
+
+/// Safely spawns a sibling executable with explicit CLI arguments (no shell, no `$PATH`).
+pub fn spawn_sibling_detached_args(name: &str, args: &[&str]) -> Result<(), CoreError> {
     let bin = resolve_sibling_binary(name).ok_or_else(|| CoreError::Io {
         context: format!("could not locate a safe '{name}' executable"),
         source: io::Error::new(ErrorKind::NotFound, "sibling binary not found"),
     })?;
-    spawn_executable_detached(&bin)
+    spawn_executable_detached(&bin, args)
 }
 
-fn spawn_executable_detached(bin: &Path) -> Result<(), CoreError> {
-    let mut child = build_detached_command(bin)
+fn spawn_executable_detached(bin: &Path, args: &[&str]) -> Result<(), CoreError> {
+    let mut child = build_detached_command(bin, args)
         .spawn()
         .map_err(|source| CoreError::Io {
             context: format!("failed to launch '{}'", bin.display()),
@@ -949,6 +1099,47 @@ mod tests {
         assert_eq!(parse_ipc_command(CMD_SHOW), Some(IpcCommand::Show));
         assert_eq!(parse_ipc_command(CMD_STATUS), Some(IpcCommand::Status));
         assert_eq!(parse_ipc_command(b"  STATUS\r\n"), Some(IpcCommand::Status));
+        assert_eq!(
+            parse_ipc_command(b"SHOW PadAlpha\n"),
+            Some(IpcCommand::ShowDevice("PadAlpha".to_owned()))
+        );
+        assert_eq!(
+            parse_ipc_command(b"SHOW /dev/hidraw12\r\n"),
+            Some(IpcCommand::ShowDevice("/dev/hidraw12".to_owned()))
+        );
+        assert_eq!(
+            parse_ipc_command(b"SHOW 02:aa:bb:cc:dd:01\n"),
+            Some(IpcCommand::ShowDevice("02:aa:bb:cc:dd:01".to_owned()))
+        );
+        assert_eq!(
+            parse_ipc_command(b"SHOW 5566-7788_ab.1\n"),
+            Some(IpcCommand::ShowDevice("5566-7788_ab.1".to_owned()))
+        );
+        // Trailing whitespace with no selector trims to plain SHOW (same boundary as `exact_cmd` below).
+        assert_eq!(parse_ipc_command(b"SHOW \n"), Some(IpcCommand::Show));
+        assert_eq!(parse_ipc_command(b"SHOW Pad Alpha\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW  PadAlpha\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW ../etc/passwd\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW /dev/hidraw\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW /dev/hidraw12x\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW /dev/hidraw123456789\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW /tmp/hidraw1\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW PadAlpha;SAVE\n"), None);
+        assert_eq!(parse_ipc_command(b"SHOW Pad\x00Alpha\n"), None);
+        let max_sel = "A".repeat(MAX_DEVICE_SELECTOR_LEN);
+        let max_frame = format_show_device_cmd(&max_sel).expect("max selector ok");
+        assert_eq!(
+            parse_ipc_command(&max_frame),
+            Some(IpcCommand::ShowDevice(max_sel))
+        );
+        let too_long_sel = "A".repeat(MAX_DEVICE_SELECTOR_LEN + 1);
+        assert!(validate_device_selector(&too_long_sel).is_err());
+        assert!(format_show_device_cmd(&too_long_sel).is_err());
+        assert!(validate_device_selector("").is_err());
+        assert!(validate_device_selector("bad/path").is_err());
+        assert!(validate_device_selector(".").is_err());
+        assert!(validate_device_selector("..").is_err());
+        assert!(validate_device_selector("/dev/hidraw12345678").is_ok());
         assert_eq!(parse_ipc_command(b""), None);
         assert_eq!(parse_ipc_command(b"SAVE\n"), None);
         assert_eq!(parse_ipc_command(b"SET_RGB 50\n"), None);
@@ -979,6 +1170,7 @@ mod tests {
             dirty_ram: true,
             last_saved_epoch_ms: 12000,
             updated_at_epoch_ms: 12345,
+            ..StatusSnapshot::default()
         };
         let encoded = encode_status_reply(&snap).expect("encode");
         assert!(encoded.ends_with(b"\n"));
@@ -1047,16 +1239,19 @@ mod tests {
         let expected_bg = expected.clone();
 
         let srv = thread::spawn(move || {
-            for idx in 0..3 {
+            for idx in 0..4 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let frame = read_bounded_frame(&mut stream, MAX_IPC_CMD_BYTES).expect("read");
                 match (idx, parse_ipc_command(&frame)) {
                     (0, Some(IpcCommand::Show)) => stream.write_all(REPLY_OK).expect("write ok"),
-                    (1, Some(IpcCommand::Status)) => {
+                    (1, Some(IpcCommand::ShowDevice(sel))) if sel == "PadBeta" => {
+                        stream.write_all(REPLY_OK).expect("write ok device")
+                    }
+                    (2, Some(IpcCommand::Status)) => {
                         let out = encode_status_reply(&expected_bg).expect("enc");
                         stream.write_all(&out).expect("write status");
                     }
-                    (2, Some(IpcCommand::Status)) => {
+                    (3, Some(IpcCommand::Status)) => {
                         let oversized = vec![b'{'; MAX_STATUS_BYTES + 16];
                         stream.write_all(&oversized).expect("write oversized");
                     }
@@ -1066,6 +1261,11 @@ mod tests {
         });
 
         send_show_with_retry(&sock, Duration::from_millis(200)).expect("show");
+        send_show_device_with_retry(&sock, Some("PadBeta"), Duration::from_millis(200))
+            .expect("show device");
+        assert!(
+            send_show_device_with_retry(&sock, Some("../bad"), Duration::from_millis(200)).is_err()
+        );
         assert_eq!(query_status(&sock).expect("status"), expected);
         assert!(query_status(&sock).is_err(), "oversized reply must fail");
         srv.join().expect("srv join");
@@ -1383,8 +1583,10 @@ mod tests {
     #[test]
     fn detached_command_strips_ld_preload_and_sets_program() {
         let bin = Path::new("/usr/bin/true");
-        let cmd = build_detached_command(bin);
+        let cmd = build_detached_command(bin, &["--device", "/dev/hidraw0"]);
         assert_eq!(cmd.get_program(), bin.as_os_str());
+        let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+        assert_eq!(args, vec!["--device", "/dev/hidraw0"]);
         assert!(
             cmd.get_envs()
                 .any(|(key, val)| key == "LD_PRELOAD" && val.is_none()),
@@ -1396,6 +1598,7 @@ mod tests {
     fn spawn_sibling_detached_rejects_unsafe_and_missing_names() {
         assert!(spawn_sibling_detached("../supernova-tray").is_err());
         assert!(spawn_sibling_detached("").is_err());
+        assert!(spawn_sibling_detached_args("../supernova-gui", &["--device", "hidraw0"]).is_err());
         let err = spawn_sibling_detached("supernova-nonexistent-sibling-test")
             .expect_err("missing sibling must fail");
         match err {
@@ -1403,11 +1606,38 @@ mod tests {
             other => panic!("expected CoreError::Io(NotFound), got {other:?}"),
         }
         let missing = Path::new("/nonexistent-supernova-sibling-exe-test");
-        let spawn_err = spawn_executable_detached(missing)
+        let spawn_err = spawn_executable_detached(missing, &[])
             .expect_err("nonexistent executable must fail to spawn");
         match spawn_err {
             CoreError::Io { source, .. } => assert_eq!(source.kind(), ErrorKind::NotFound),
             other => panic!("expected CoreError::Io(NotFound), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sanitize_lock_key_rejects_traversal_and_builds_per_device_path() {
+        assert_eq!(sanitize_lock_key("hidraw5").expect("ok"), "hidraw5");
+        assert_eq!(sanitize_lock_key("pad-a_0").expect("ok"), "pad-a_0");
+        assert_eq!(
+            sanitize_lock_key("021122334402").expect("ok"),
+            "021122334402"
+        );
+        assert!(sanitize_lock_key(&"x".repeat(64)).is_ok());
+        assert!(sanitize_lock_key("").is_err());
+        assert!(sanitize_lock_key("../escape").is_err());
+        assert!(sanitize_lock_key("a/b").is_err());
+        assert!(sanitize_lock_key("a..b").is_err());
+        assert!(sanitize_lock_key("bad key").is_err());
+        assert!(sanitize_lock_key(&"x".repeat(65)).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("supernova-per-dev-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        let p = hidraw_lock_path_for_in_dir(&dir, "hidraw7").expect("path");
+        assert_eq!(p, dir.join("supernova-hidraw-hidraw7.lock"));
+        assert!(hidraw_lock_path_for_in_dir(&dir, "../evil").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -67,7 +67,7 @@ export component TabPowerRgb inherits HorizontalLayout {
         }
 
         Card {
-            vertical-stretch: 0;
+            vertical-stretch: 1;
             Text { text: "GRIP RUMBLE INTENSITY"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
 
             LabeledSliderRow { label: "Left Grip (LG)"; value: root.left-grip; min-value: 0; max-value: 100; suffix: "%"; changed(v) => { root.vib-changed(0, v); } }
@@ -170,8 +170,6 @@ export component TabPowerRgb inherits HorizontalLayout {
                 wrap: word-wrap;
             }
         }
-
-        Rectangle { vertical-stretch: 1; background: transparent; }
     }
 
     // RIGHT COLUMN — Global RGB & 4-Zone WireHue Color Editor (0x07/0x01–0x04)
@@ -225,7 +223,7 @@ export component TabPowerRgb inherits HorizontalLayout {
 
         // 4-Zone Exact WireHue Editor Card
         Card {
-            vertical-stretch: 0;
+            vertical-stretch: 1;
             HorizontalLayout {
                 height: 26px;
                 vertical-stretch: 0;
@@ -330,7 +328,5 @@ export component TabPowerRgb inherits HorizontalLayout {
                 ActionButton { text: "Apply Zone Color"; primary: true; btn-height: 28px; clicked => { root.zone-color-apply(); } }
             }
         }
-
-        Rectangle { vertical-stretch: 1; background: transparent; }
     }
 }

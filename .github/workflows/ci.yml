@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main, public-main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (strict, zero-gl, deny, release-strip)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            shellcheck \
+            desktop-file-utils \
+            udev \
+            file
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Run verification gate
+        run: ./dev-tools/verify-rust.sh --strict-tools --zero-gl --deny
+
+      - name: Build stripped release binaries
+        run: cargo build --release --locked --offline -p supernova-cli -p supernova-gui -p supernova-tray
+
+      - name: Verify stripped release artifacts and ZERO-GL
+        run: |
+          set -Eeuo pipefail
+          gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so'
+          for bin in supernova-ctl supernova-gui supernova-tray; do
+            path="target/release/$bin"
+            info=$(LC_ALL=C file --brief -- "$path")
+            [[ "$info" != *"not stripped"* && "$info" == *"stripped"* ]] || { echo "UNSTRIPPED: $path ($info)"; exit 1; }
+            ! LC_ALL=C ldd "$path" | grep -qE "$gl_re" || { echo "ZERO-GL FAIL: $path"; exit 1; }
+          done

@@ -10,6 +10,7 @@ use crate::model::{
 use crate::safety::{
     AllowedOpcode, REPORT_ID_IN, REPORT_ID_OUT, assert_is_super_nova, assert_not_blacklisted,
 };
+use serde::Serialize;
 
 pub const OUT_REPORT_LEN: usize = 32;
 pub const IN_REPORT_LEN: usize = 64;
@@ -621,16 +622,90 @@ pub fn encode_dpad_param(d: &DpadParam) -> [u8; 6] {
     ]
 }
 
+/// Single changed byte between two consecutive 64-byte raw HID input reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ByteDiff {
+    pub offset: usize,
+    pub prev: u8,
+    pub curr: u8,
+}
+
+/// Returns `true` when `report` carries the `0x06 .. 0x0A 0x03` (`NOTIFY_GamepadState`) header.
+#[must_use]
+pub fn is_live_state_report(report: &[u8]) -> bool {
+    report.len() >= 4
+        && report[0] == REPORT_ID_IN
+        && report[2] == NOTIFY_GAMEPAD_STATE.0
+        && report[3] == NOTIFY_GAMEPAD_STATE.1
+}
+
+/// Formats a raw HID report as lowercase space-separated hex bytes (e.g. `"06 1a 0a 03 ..."`).
+#[must_use]
+pub fn format_raw_report_hex(report: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(report.len().saturating_mul(3));
+    for (i, b) in report.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Computes byte-level differences between two 64-byte HID input reports in ascending offset order.
+#[must_use]
+pub fn diff_raw_reports(prev: &[u8; IN_REPORT_LEN], curr: &[u8; IN_REPORT_LEN]) -> Vec<ByteDiff> {
+    prev.iter()
+        .zip(curr.iter())
+        .enumerate()
+        .filter_map(|(offset, (&p, &c))| {
+            (p != c).then_some(ByteDiff {
+                offset,
+                prev: p,
+                curr: c,
+            })
+        })
+        .collect()
+}
+
+/// Formats byte diffs as compact lowercase `off:prev->curr` pairs, or `"none"` when empty.
+#[must_use]
+pub fn format_raw_report_diff(diffs: &[ByteDiff]) -> String {
+    use std::fmt::Write;
+    if diffs.is_empty() {
+        return "none".to_owned();
+    }
+    let mut out = String::with_capacity(diffs.len().saturating_mul(9));
+    for (i, d) in diffs.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(&mut out, "{:02x}:{:02x}->{:02x}", d.offset, d.prev, d.curr);
+    }
+    out
+}
+
+/// Formats a complete 64-byte raw HID report with a byte-level diff summary against `prev`.
+#[must_use]
+pub fn format_raw_report_line(
+    curr: &[u8; IN_REPORT_LEN],
+    prev: Option<&[u8; IN_REPORT_LEN]>,
+) -> String {
+    let hex = format_raw_report_hex(curr);
+    match prev {
+        None => format!("{hex} | diff: initial"),
+        Some(p) => {
+            let diffs = diff_raw_reports(p, curr);
+            format!("{hex} | diff: {}", format_raw_report_diff(&diffs))
+        }
+    }
+}
+
 /// Parses a full 64-byte `0x0A/0x03` (`NOTIFY_GamepadState`) raw report.
 #[must_use]
 pub fn parse_live_state(report: &[u8]) -> Option<LiveState> {
-    if report.len() < 27 {
-        return None;
-    }
-    if report[0] != REPORT_ID_IN
-        || report[2] != NOTIFY_GAMEPAD_STATE.0
-        || report[3] != NOTIFY_GAMEPAD_STATE.1
-    {
+    if report.len() < 27 || !is_live_state_report(report) {
         return None;
     }
     Some(LiveState {
@@ -772,5 +847,97 @@ mod tests {
         assert_eq!(st.accel, [0x0026, 0x0d61, 0x08c0]);
         assert_eq!(st.gyro, [-3, 3, -8]);
         assert!(st.pressed_buttons().is_empty());
+    }
+
+    #[test]
+    fn is_live_state_report_checks_len_and_header_bytes() {
+        assert!(!is_live_state_report(&[]));
+        assert!(!is_live_state_report(&[0x06, 0x1a, 0x0a]));
+        assert!(is_live_state_report(&[0x06, 0x1a, 0x0a, 0x03]));
+        assert!(!is_live_state_report(&[0x07, 0x1a, 0x0a, 0x03]));
+        assert!(!is_live_state_report(&[0x06, 0x1a, 0x0b, 0x03]));
+        assert!(!is_live_state_report(&[0x06, 0x1a, 0x0a, 0x04]));
+
+        let mut short = [0u8; 26];
+        short[0] = 0x06;
+        short[2] = 0x0a;
+        short[3] = 0x03;
+        assert!(parse_live_state(&short).is_none());
+
+        let mut ok = [0u8; 27];
+        ok[0] = 0x06;
+        ok[2] = 0x0a;
+        ok[3] = 0x03;
+        assert!(parse_live_state(&ok).is_some());
+    }
+
+    #[test]
+    fn raw_report_hex_and_diff_helpers_cover_boundaries() {
+        assert_eq!(format_raw_report_hex(&[]), "");
+        assert_eq!(format_raw_report_hex(&[0x0a]), "0a");
+        assert_eq!(
+            format_raw_report_hex(&[0x06, 0x1a, 0x0a, 0x03]),
+            "06 1a 0a 03"
+        );
+
+        let mut a = [0u8; IN_REPORT_LEN];
+        a[0] = 0x06;
+        a[1] = 0x1a;
+        a[2] = 0x0a;
+        a[3] = 0x03;
+        a[4] = 0x80;
+        let b = a;
+
+        assert!(diff_raw_reports(&a, &b).is_empty());
+        assert_eq!(format_raw_report_diff(&[]), "none");
+
+        let hex_a = format_raw_report_hex(&a);
+        assert_eq!(hex_a.len(), IN_REPORT_LEN * 3 - 1);
+        assert!(hex_a.starts_with("06 1a 0a 03 80 "));
+        assert_eq!(
+            format_raw_report_line(&a, None),
+            format!("{hex_a} | diff: initial")
+        );
+        assert_eq!(
+            format_raw_report_line(&b, Some(&a)),
+            format!("{hex_a} | diff: none")
+        );
+
+        let mut c = a;
+        c[0] = 0x07;
+        c[4] = 0x81;
+        c[IN_REPORT_LEN - 1] = 0xff;
+        let diffs = diff_raw_reports(&a, &c);
+        assert_eq!(
+            diffs,
+            vec![
+                ByteDiff {
+                    offset: 0,
+                    prev: 0x06,
+                    curr: 0x07,
+                },
+                ByteDiff {
+                    offset: 4,
+                    prev: 0x80,
+                    curr: 0x81,
+                },
+                ByteDiff {
+                    offset: 63,
+                    prev: 0x00,
+                    curr: 0xff,
+                },
+            ]
+        );
+        assert_eq!(
+            format_raw_report_diff(&diffs),
+            "00:06->07 04:80->81 3f:00->ff"
+        );
+        assert_eq!(
+            format_raw_report_line(&c, Some(&a)),
+            format!(
+                "{} | diff: 00:06->07 04:80->81 3f:00->ff",
+                format_raw_report_hex(&c)
+            )
+        );
     }
 }

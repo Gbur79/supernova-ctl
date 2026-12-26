@@ -8,7 +8,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd -P)
 cd "$repo_root"
 
 quiet=0; run_cov=0; run_cov_diff=0; run_mutants=0; mutants_only=0; mutants_list=0
-run_zero_gl=0; run_deny=0; strict_tools=0
+run_zero_gl=0; run_release_strip=0; run_deny=0; strict_tools=0
 mutants_filter=""; diff_base=""; external_diff=""
 test_timeout_secs="${SUPERNOVA_TEST_TIMEOUT_SECS:-180}"
 [[ "$test_timeout_secs" =~ ^[1-9][0-9]*$ ]] || { printf 'Invalid SUPERNOVA_TEST_TIMEOUT_SECS: %s\n' "$test_timeout_secs" >&2; exit 2; }
@@ -27,6 +27,7 @@ while (( $# > 0 )); do
         --base) (( $# >= 2 )) || { printf 'Missing git ref after %s\n' "$1" >&2; exit 2; }; diff_base="$2"; shift 2 ;;
         --diff-file) (( $# >= 2 )) || { printf 'Missing patch path after %s\n' "$1" >&2; exit 2; }; external_diff="$2"; shift 2 ;;
         --zero-gl) run_zero_gl=1; shift ;;
+        --release-strip) run_release_strip=1; shift ;;
         --deny) run_deny=1; shift ;;
         --strict-tools) strict_tools=1; shift ;;
         *) printf 'Unknown arg: %s\n' "$1" >&2; exit 2 ;;
@@ -202,10 +203,13 @@ for f in changed:
 if out: print("\n".join(sorted(out)))
 PY
 }
+workspace_bins() {
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--offline","--no-deps","--format-version","1"])); print("\n".join(t["name"] for p in m["packages"] for t in p["targets"] if "bin" in t["kind"]))'
+}
 check_zero_gl() {
     local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so' bin out bins_raw
     local bins=()
-    bins_raw=$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--offline","--no-deps","--format-version","1"])); print("\n".join(t["name"] for p in m["packages"] for t in p["targets"] if "bin" in t["kind"]))') || {
+    bins_raw=$(workspace_bins) || {
         printf 'ZERO-GL: failed to query workspace binaries\n' >&2; return 1
     }
     [[ -n "$bins_raw" ]] || { printf 'ZERO-GL: no workspace binaries found\n' >&2; return 1; }
@@ -219,11 +223,29 @@ check_zero_gl() {
         fi
     done
 }
+check_release_strip() {
+    local bin out bins_raw
+    local bins=()
+    bins_raw=$(workspace_bins) || {
+        printf 'RELEASE-STRIP: failed to query workspace binaries\n' >&2; return 1
+    }
+    [[ -n "$bins_raw" ]] || { printf 'RELEASE-STRIP: no workspace binaries found\n' >&2; return 1; }
+    mapfile -t bins <<<"$bins_raw"
+    for bin in "${bins[@]}"; do
+        local path="$target_dir/release/$bin"
+        [[ -x "$path" ]] || { printf 'RELEASE-STRIP: missing release binary %s\n' "$path" >&2; return 1; }
+        out=$(LC_ALL=C file --brief -- "$path") || { printf 'RELEASE-STRIP: file failed on %s\n' "$path" >&2; return 1; }
+        if [[ "$out" == *"not stripped"* || "$out" != *"stripped"* ]]; then
+            printf 'RELEASE-STRIP: unstripped release binary %s (%s)\n' "$path" "$out" >&2; return 1
+        fi
+    done
+}
 
 if (( ! mutants_only )); then
     for tool in cargo rustc shellcheck python3 cargo-clippy cargo-fmt; do require_cmd "$tool"; done
     (( run_deny )) && require_cmd cargo-deny
     (( run_zero_gl )) && require_cmd ldd
+    (( run_release_strip )) && require_cmd file
     (( run_cov || run_cov_diff )) && require_cmd cargo-llvm-cov
     shopt -s nullglob; sh_files=(dev-tools/*.sh); shopt -u nullglob
     (( ${#sh_files[@]} > 0 )) || { printf 'VERIFY_RUST: FAIL (no dev-tools/*.sh found)\n' >&2; exit 1; }
@@ -237,6 +259,7 @@ if (( ! mutants_only )); then
         run_step "build-bins" cargo build --workspace --bins --locked --offline
         run_step "zero-gl" check_zero_gl
     fi
+    (( run_release_strip )) && run_step "release-strip" check_release_strip
 fi
 
 if (( (run_cov || run_cov_diff) && ! mutants_only )); then

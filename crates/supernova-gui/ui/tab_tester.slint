@@ -1,4 +1,5 @@
 // Tab 6: Hardware Tester & Raw 0x0A/0x03 Packet Inspector + Identity KPIs.
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     ActionButton,
@@ -93,17 +94,21 @@ export component TabTester inherits BlueprintPanel {
             VerticalLayout { alignment: center; ActionButton { text: "Clear Log"; btn-height: 24px; clicked => { root.clear-log(); } } }
         }
 
-        Rectangle {
+        tester-scroll := ScrollView {
             vertical-stretch: 1;
-            border-radius: Theme.radius-control;
-            border-width: 1px;
-            border-color: Theme.border-subtle;
-            background: Theme.bg-well;
+            content-width: self.visible-width;
 
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                alignment: start;
+            Rectangle {
+                width: tester-scroll.visible-width;
+                height: max(self.preferred-height, tester-scroll.visible-height);
+                border-radius: Theme.radius-control;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: Theme.bg-well;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
 
                 if root.raw-frames.length == 0: Text {
                     text: "No raw HID frames captured yet (demo mode synthesizes structs directly; connect USB-C 3537:100e or Dongle 3537:103e for live hex frames).";
@@ -135,6 +140,12 @@ export component TabTester inherits BlueprintPanel {
                         overflow: elide;
                     }
                 }
+
+                if root.raw-frames.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    background: transparent;
+                }
+            }
             }
         }
     }

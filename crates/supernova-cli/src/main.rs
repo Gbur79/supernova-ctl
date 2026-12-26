@@ -2,35 +2,62 @@
 //! All writes use RMW + read-back verification + automatic rollback + auto-backup + SaveConfigPage.
 
 mod commands;
+mod fleet_cmd;
 
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use supernova_core::error::CoreError;
+use supernova_core::fleet::{
+    FleetRegistry, ensure_device_fw_writable, evaluate_fw_compat, resolve_target,
+};
 use supernova_core::ipc::CLI_LOCK_TIMEOUT;
 use supernova_core::model::{
     KEY_ID_RANGE, LightZone, MACRO_KEYS, StateReportMode, button_name, format_mac,
 };
-use supernova_core::ops::{
-    ensure_super_nova, install_interrupt_handler, save_config_page, set_state_report_mode,
-};
+use supernova_core::ops::{install_interrupt_handler, save_config_page, set_state_report_mode};
 use supernova_core::protocol::{
-    parse_dpad_param, parse_key_mapping, parse_light_color, parse_light_param, parse_live_state,
-    parse_macro_step, parse_motion_curve, parse_motion_mapping, parse_stick_curve,
-    parse_stick_mapping, parse_trigger_param, parse_vibrate_param,
+    ByteDiff, IN_REPORT_LEN, diff_raw_reports, format_raw_report_hex, format_raw_report_line,
+    is_live_state_report, parse_dpad_param, parse_key_mapping, parse_light_color,
+    parse_light_param, parse_live_state, parse_macro_step, parse_motion_curve,
+    parse_motion_mapping, parse_stick_curve, parse_stick_mapping, parse_trigger_param,
+    parse_vibrate_param,
 };
 use supernova_core::snapshot::{
     BackupFile, diff_snapshots, from_hex, load_backup_json, read_snapshot, read_status,
     save_backup_json,
 };
-use supernova_core::transport::{HidrawTransport, Link, discover_devices};
+use supernova_core::transport::{DEFAULT_TIMEOUT, HidrawTransport, Link, discover_devices};
 
-/// Opens the first matching config channel, waiting up to `CLI_LOCK_TIMEOUT` (`2 s`)
-/// for the shared `HidLock` before returning `CoreError::DeviceBusy`.
+static SELECTED_DEVICE: OnceLock<Option<String>> = OnceLock::new();
+static FORCE_UNVERIFIED_FW: OnceLock<bool> = OnceLock::new();
+
+fn selected_device() -> Option<&'static str> {
+    SELECTED_DEVICE.get().and_then(Option::as_deref)
+}
+
+fn force_unverified_fw() -> bool {
+    FORCE_UNVERIFIED_FW.get().copied().unwrap_or(false)
+}
+
+/// Resolves and opens the targeted config channel (fail-closed `AmbiguousDevice` when
+/// `>= 2` pads are connected without `--device`), waiting up to `CLI_LOCK_TIMEOUT`.
 pub(crate) fn open_device() -> Result<HidrawTransport, CoreError> {
-    HidrawTransport::open_first_wait(CLI_LOCK_TIMEOUT)
+    let fleet = FleetRegistry::load_default()?;
+    let devs = discover_devices()?;
+    let target = resolve_target(&devs, selected_device(), &fleet)?.clone();
+    HidrawTransport::open_with_lock_timeout(target, DEFAULT_TIMEOUT, CLI_LOCK_TIMEOUT)
+}
+
+/// Opens the targeted config channel for writes, verifying `device_type == 0x03` and
+/// enforcing `FirmwareCompat::allows_writes_by_default()` unless `--force-unverified-fw` is set.
+pub(crate) fn open_device_for_write() -> Result<HidrawTransport, CoreError> {
+    let mut link = open_device()?;
+    ensure_device_fw_writable(&mut link, force_unverified_fw())?;
+    Ok(link)
 }
 
 fn format_cli_error(err: &CoreError, json: bool) -> String {
@@ -38,6 +65,8 @@ fn format_cli_error(err: &CoreError, json: bool) -> String {
         let code = match err {
             CoreError::DeviceBusy { .. } => "device_busy",
             CoreError::DeviceNotFound => "device_not_found",
+            CoreError::AmbiguousDevice { .. } => "ambiguous_device",
+            CoreError::UnverifiedFirmware { .. } => "unverified_firmware",
             _ => "error",
         };
         serde_json::json!({
@@ -74,8 +103,40 @@ fn strip_json_flag(args: &[String]) -> (bool, Vec<&str>) {
     (json, rest)
 }
 
+fn strip_global_flags(raw: Vec<String>) -> Result<(Option<String>, bool, Vec<String>), CoreError> {
+    let mut selected = None;
+    let mut force_unverified = false;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--device" {
+            let val = iter.next().ok_or_else(|| CoreError::InvalidValue {
+                field: "--device",
+                detail: "missing value after --device (expected alias|mac|hidraw)".to_owned(),
+            })?;
+            selected = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--device=") {
+            if val.is_empty() {
+                return Err(CoreError::InvalidValue {
+                    field: "--device",
+                    detail: "empty value for --device=".to_owned(),
+                });
+            }
+            selected = Some(val.to_owned());
+        } else if arg == "--force-unverified-fw" {
+            force_unverified = true;
+        } else {
+            out.push(arg);
+        }
+    }
+    Ok((selected, force_unverified, out))
+}
+
 fn run() -> Result<(), CoreError> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (device_sel, force_unverified, args) = strip_global_flags(raw_args)?;
+    let _ = SELECTED_DEVICE.set(device_sel);
+    let _ = FORCE_UNVERIFIED_FW.set(force_unverified);
     let Some(cmd) = args.first().map(String::as_str) else {
         print_help();
         return Ok(());
@@ -85,12 +146,14 @@ fn run() -> Result<(), CoreError> {
             print_help();
             Ok(())
         }
+        "fleet" => fleet_cmd::cmd_fleet(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
         "info" => cmd_info(&args[1..]),
         "dump" => cmd_dump(&args[1..]),
         "backup" => cmd_backup(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "monitor" => cmd_monitor(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
         "save" => cmd_save(&args[1..]),
         "restore" => commands::cmd_restore(&args[1..]),
         "vibrate" => commands::cmd_vibrate(&args[1..]),
@@ -113,14 +176,20 @@ fn print_help() {
         "supernova-ctl (Step 2 — safe RMW + read-back + rollback + auto-backup)\n\
          \n\
          READ-ONLY:\n\
+         \t[--device <alias|mac|hidraw>]          Target specific pad when multiple are attached\n\
+         \tsupernova-ctl fleet list [--json]      List XInput + alt-mode pads with alias & FW\n\
+         \tsupernova-ctl fleet status [--json]    Waybar-ready compact multi-pad status\n\
+         \tsupernova-ctl fleet alias <list|set|remove> ...\n\
+         \tsupernova-ctl fleet sync --from <src|backup.json> --to <d1,d2|all> --sections <list> [--dry-run] [--no-save] [--force-unverified-fw] [--json]\n\
          \tsupernova-ctl scan [--json]            List matching 0xFFA0 if=1 hidraw nodes\n\
          \tsupernova-ctl info [--json]            Show identity, FW, MAC, battery, cal status\n\
          \tsupernova-ctl dump [--json]            Decode and print current pad configuration\n\
          \tsupernova-ctl backup <file.json> [--with-macros]\n\
          \tsupernova-ctl diff <backup.json> [--json]  Compare live pad against a JSON backup\n\
-         \tsupernova-ctl monitor [seconds] [--mode raw|mapped]\n\
+         \tsupernova-ctl monitor [seconds] [--mode raw|mapped] [--raw]\n\
+         \tsupernova-ctl inspect [seconds] [--mode raw|mapped] [--only-changed] [--json]\n\
          \n\
-         SAFE WRITES (append --no-save to skip 0x08/0x03, --no-backup to skip auto-backup, --json for JSON output):\n\
+         SAFE WRITES (append --no-save to skip 0x08/0x03, --no-backup to skip auto-backup, --force-unverified-fw for < V1.1.9, --json for JSON output):\n\
          \tsupernova-ctl save [--json]            Commit RAM config to flash (0x08/0x03)\n\
          \tsupernova-ctl restore <backup.json> [--dry-run] [--no-save] [--no-backup] [--json]\n\
          \tsupernova-ctl vibrate get [--json] | set [--left N] [--right N] [--lt-mode M] [--rt-mode M]\n\
@@ -180,12 +249,24 @@ fn cmd_info(args: &[String]) -> Result<(), CoreError> {
     }
     let mut link = open_device()?;
     let st = read_status(&mut link)?;
+    let fleet = FleetRegistry::load_default().unwrap_or_default();
+    let alias = fleet
+        .find_by_controller_mac(st.device_info.mac)
+        .or_else(|| fleet.match_discovered(link.device()))
+        .map(|e| e.alias.clone());
+    let fw_str = st.device_info.firmware_string();
+    let fw_compat = evaluate_fw_compat(&st.device_info);
+    let fw_warning = fw_compat.warning_message(&fw_str);
     if json {
         let out = serde_json::json!({
             "path": link.device().hidraw_path.display().to_string(),
+            "alias": alias,
+            "usb_serial": link.device().usb_serial,
             "connection": st.connection,
             "device_info": st.device_info,
-            "pad_fw": st.device_info.firmware_string(),
+            "pad_fw": fw_str,
+            "fw_compat": fw_compat,
+            "fw_warning": fw_warning,
             "pad_mac": st.device_info.mac_string(),
             "dongle_fw": st.dongle_version.map(|v| v.firmware_hex()),
             "dongle_mac": st.dongle_mac.as_ref().map(format_mac),
@@ -196,9 +277,15 @@ fn cmd_info(args: &[String]) -> Result<(), CoreError> {
         return Ok(());
     }
     println!("path:        {}", link.device().hidraw_path.display());
+    if let Some(a) = alias {
+        println!("alias:       {a}");
+    }
     println!("connection:  {}", st.connection);
     println!("device_type: {} (Super Nova)", st.device_info.device_type);
-    println!("pad_fw:      {}", st.device_info.firmware_string());
+    println!("pad_fw:      {fw_str} ({})", fw_compat.as_str());
+    if let Some(warn) = fw_warning {
+        println!("fw_warning:  {warn}");
+    }
     println!("pad_mac:     {}", st.device_info.mac_string());
     if st.device_info.charging {
         println!("battery:     charging (0xFF)");
@@ -229,8 +316,7 @@ fn cmd_save(args: &[String]) -> Result<(), CoreError> {
             detail: format!("unexpected argument '{extra}'"),
         });
     }
-    let mut link = open_device()?;
-    ensure_super_nova(&mut link)?;
+    let mut link = open_device_for_write()?;
     save_config_page(&mut link)?;
     if json {
         println!(
@@ -505,32 +591,67 @@ fn cmd_diff(args: &[String]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn cmd_monitor(args: &[String]) -> Result<(), CoreError> {
-    let mut secs: u64 = 5;
-    let mut mode = StateReportMode::Raw;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamArgs {
+    secs: u64,
+    mode: StateReportMode,
+    raw: bool,
+    only_changed: bool,
+    json: bool,
+}
+
+fn parse_stream_mode(field: &'static str, val: &str) -> Result<StateReportMode, CoreError> {
+    match val.to_ascii_lowercase().as_str() {
+        "raw" | "1" => Ok(StateReportMode::Raw),
+        "mapped" | "2" => Ok(StateReportMode::Mapped),
+        other => Err(CoreError::InvalidValue {
+            field,
+            detail: format!("expected raw|mapped, got '{other}'"),
+        }),
+    }
+}
+
+fn parse_stream_args(
+    cmd: &'static str,
+    args: &[String],
+    default_raw: bool,
+    allow_inspect_flags: bool,
+) -> Result<StreamArgs, CoreError> {
+    let mut out = StreamArgs {
+        secs: 5,
+        mode: StateReportMode::Raw,
+        raw: default_raw,
+        only_changed: false,
+        json: false,
+    };
     let mut got_secs = false;
     let mut i = 0usize;
+    let mode_field = if allow_inspect_flags {
+        "inspect --mode"
+    } else {
+        "monitor --mode"
+    };
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| CoreError::InvalidValue {
-                    field: "monitor --mode",
+                    field: mode_field,
                     detail: "missing value (raw|mapped)".to_owned(),
                 })?;
-                mode = match val.to_ascii_lowercase().as_str() {
-                    "raw" | "1" => StateReportMode::Raw,
-                    "mapped" | "2" => StateReportMode::Mapped,
-                    other => {
-                        return Err(CoreError::InvalidValue {
-                            field: "monitor --mode",
-                            detail: format!("expected raw|mapped, got '{other}'"),
-                        });
-                    }
-                };
+                out.mode = parse_stream_mode(mode_field, val)?;
             }
-            s if !got_secs => {
-                secs = s.parse().map_err(|_| CoreError::InvalidValue {
+            "--raw" if !allow_inspect_flags => {
+                out.raw = true;
+            }
+            "--only-changed" if allow_inspect_flags => {
+                out.only_changed = true;
+            }
+            "--json" if allow_inspect_flags => {
+                out.json = true;
+            }
+            s if !got_secs && !s.starts_with('-') => {
+                out.secs = s.parse().map_err(|_| CoreError::InvalidValue {
                     field: "seconds",
                     detail: format!("invalid duration '{s}'"),
                 })?;
@@ -538,48 +659,94 @@ fn cmd_monitor(args: &[String]) -> Result<(), CoreError> {
             }
             other => {
                 return Err(CoreError::InvalidValue {
-                    field: "monitor",
+                    field: cmd,
                     detail: format!("unexpected argument '{other}'"),
                 });
             }
         }
         i += 1;
     }
+    Ok(out)
+}
+
+fn should_emit_inspect_frame(prev_exists: bool, diffs_empty: bool, only_changed: bool) -> bool {
+    !(only_changed && prev_exists && diffs_empty)
+}
+
+fn format_inspect_json_line(
+    seq: u64,
+    raw: &[u8; IN_REPORT_LEN],
+    initial: bool,
+    diffs: &[ByteDiff],
+) -> String {
+    serde_json::json!({
+        "seq": seq,
+        "initial": initial,
+        "raw": format_raw_report_hex(raw),
+        "diffs": diffs,
+    })
+    .to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamAction {
+    Skip,
+    Counted,
+    Stop,
+}
+
+fn write_stdout_line(line: &str) -> bool {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}") {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(e) => {
+            eprintln!("stdout write error: {e}");
+            false
+        }
+    }
+}
+
+struct StreamOutcome {
+    count: u64,
+    interrupted: bool,
+    stopped_early: bool,
+}
+
+fn run_stream_loop<F>(opts: StreamArgs, mut on_report: F) -> Result<StreamOutcome, CoreError>
+where
+    F: FnMut(&[u8; IN_REPORT_LEN]) -> StreamAction,
+{
+    let duration = Duration::from_secs(opts.secs);
+    let precheck_deadline =
+        Instant::now()
+            .checked_add(duration)
+            .ok_or_else(|| CoreError::InvalidValue {
+                field: "seconds",
+                detail: format!("duration '{}s' is too large", opts.secs),
+            })?;
     let stop = install_interrupt_handler()?;
     let mut link = open_device()?;
-    set_state_report_mode(&mut link, mode)?;
+    set_state_report_mode(&mut link, opts.mode)?;
 
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    let deadline = Instant::now()
+        .checked_add(duration)
+        .unwrap_or(precheck_deadline);
     let mut count = 0u64;
-    let mut last_print = Instant::now() - Duration::from_secs(1);
+    let mut stopped_early = false;
     let mut loop_err: Option<CoreError> = None;
 
     while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
         match link.read_raw_report(Duration::from_millis(50)) {
-            Ok(Some(raw)) => {
-                if let Some(st) = parse_live_state(&raw) {
-                    count += 1;
-                    if last_print.elapsed() >= Duration::from_millis(100) {
-                        let btns = st.pressed_buttons();
-                        println!(
-                            "LS=({:3},{:3}) RS=({:3},{:3}) LT={:3} RT={:3} acc=({:6},{:6},{:6}) gyr=({:5},{:5},{:5}) btns={btns:?}",
-                            st.ls_x,
-                            st.ls_y,
-                            st.rs_x,
-                            st.rs_y,
-                            st.lt,
-                            st.rt,
-                            st.accel[0],
-                            st.accel[1],
-                            st.accel[2],
-                            st.gyro[0],
-                            st.gyro[1],
-                            st.gyro[2]
-                        );
-                        last_print = Instant::now();
-                    }
+            Ok(Some(raw)) => match on_report(&raw) {
+                StreamAction::Skip => {}
+                StreamAction::Counted => count += 1,
+                StreamAction::Stop => {
+                    stopped_early = true;
+                    break;
                 }
-            }
+            },
             Ok(None) => {}
             Err(e) => {
                 loop_err = Some(e);
@@ -600,10 +767,117 @@ fn cmd_monitor(args: &[String]) -> Result<(), CoreError> {
             return Err(e);
         }
     }
-    if interrupted {
-        println!("Interrupted — live stream disabled (0x0A/0x02 = Off). Received {count} packets.");
-    } else {
-        println!("Received {count} live state packets in {secs}s.");
+    Ok(StreamOutcome {
+        count,
+        interrupted,
+        stopped_early,
+    })
+}
+
+fn cmd_monitor(args: &[String]) -> Result<(), CoreError> {
+    let opts = parse_stream_args("monitor", args, false, false)?;
+    let mut last_print = Instant::now() - Duration::from_secs(1);
+    let mut prev_raw: Option<[u8; IN_REPORT_LEN]> = None;
+    let outcome = run_stream_loop(opts, |raw| {
+        if opts.raw {
+            if !is_live_state_report(raw) {
+                return StreamAction::Skip;
+            }
+            if !write_stdout_line(&format_raw_report_line(raw, prev_raw.as_ref())) {
+                return StreamAction::Stop;
+            }
+            prev_raw = Some(*raw);
+            return StreamAction::Counted;
+        }
+        if let Some(st) = parse_live_state(raw) {
+            if last_print.elapsed() >= Duration::from_millis(100) {
+                let btns = st.pressed_buttons();
+                let line = format!(
+                    "LS=({:3},{:3}) RS=({:3},{:3}) LT={:3} RT={:3} acc=({:6},{:6},{:6}) gyr=({:5},{:5},{:5}) btns={btns:?}",
+                    st.ls_x,
+                    st.ls_y,
+                    st.rs_x,
+                    st.rs_y,
+                    st.lt,
+                    st.rt,
+                    st.accel[0],
+                    st.accel[1],
+                    st.accel[2],
+                    st.gyro[0],
+                    st.gyro[1],
+                    st.gyro[2]
+                );
+                if !write_stdout_line(&line) {
+                    return StreamAction::Stop;
+                }
+                last_print = Instant::now();
+            }
+            return StreamAction::Counted;
+        }
+        StreamAction::Skip
+    })?;
+    if !outcome.stopped_early {
+        let summary = if outcome.interrupted {
+            format!(
+                "Interrupted — live stream disabled (0x0A/0x02 = Off). Received {} packets.",
+                outcome.count
+            )
+        } else {
+            format!(
+                "Received {} live state packets in {}s.",
+                outcome.count, opts.secs
+            )
+        };
+        let _ = write_stdout_line(&summary);
+    }
+    Ok(())
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), CoreError> {
+    let opts = parse_stream_args("inspect", args, true, true)?;
+    let mut prev_raw: Option<[u8; IN_REPORT_LEN]> = None;
+    let mut seq = 0u64;
+    let mut emitted = 0u64;
+    let outcome = run_stream_loop(opts, |raw| {
+        if !is_live_state_report(raw) {
+            return StreamAction::Skip;
+        }
+        seq += 1;
+        let initial = prev_raw.is_none();
+        let diffs = prev_raw
+            .as_ref()
+            .map(|p| diff_raw_reports(p, raw))
+            .unwrap_or_default();
+        if should_emit_inspect_frame(!initial, diffs.is_empty(), opts.only_changed) {
+            let line = if opts.json {
+                format_inspect_json_line(seq, raw, initial, &diffs)
+            } else {
+                format!(
+                    "[{seq:04}] {}",
+                    format_raw_report_line(raw, prev_raw.as_ref())
+                )
+            };
+            if !write_stdout_line(&line) {
+                return StreamAction::Stop;
+            }
+            emitted += 1;
+        }
+        prev_raw = Some(*raw);
+        StreamAction::Counted
+    })?;
+    if !opts.json && !outcome.stopped_early {
+        let summary = if outcome.interrupted {
+            format!(
+                "Interrupted — live stream disabled (0x0A/0x02 = Off). Received {} packets ({emitted} shown).",
+                outcome.count
+            )
+        } else {
+            format!(
+                "Inspected {} live state packets in {}s ({emitted} shown).",
+                outcome.count, opts.secs
+            )
+        };
+        let _ = write_stdout_line(&summary);
     }
     Ok(())
 }
@@ -641,5 +915,211 @@ mod tests {
         );
         let other_v: serde_json::Value = serde_json::from_str(&other).expect("valid json");
         assert_eq!(other_v["error"], "error");
+
+        let amb = format_cli_error(
+            &CoreError::AmbiguousDevice {
+                detail: "/dev/hidraw5, /dev/hidraw7".to_owned(),
+            },
+            true,
+        );
+        let amb_v: serde_json::Value = serde_json::from_str(&amb).expect("valid json");
+        assert_eq!(amb_v["error"], "ambiguous_device");
+
+        let ufw = format_cli_error(
+            &CoreError::UnverifiedFirmware {
+                fw: "V1.1.8".to_owned(),
+            },
+            true,
+        );
+        let ufw_v: serde_json::Value = serde_json::from_str(&ufw).expect("valid json");
+        assert_eq!(ufw_v["error"], "unverified_firmware");
+        assert!(
+            ufw_v["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("--force-unverified-fw"))
+        );
+    }
+
+    #[test]
+    fn strip_global_flags_parses_device_and_force_unverified_fw() {
+        let (sel, force, rest) = strip_global_flags(vec![
+            "--device".to_owned(),
+            "PadBeta".to_owned(),
+            "--force-unverified-fw".to_owned(),
+            "save".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("ok");
+        assert_eq!(sel.as_deref(), Some("PadBeta"));
+        assert!(force);
+        assert_eq!(rest, vec!["save", "--json"]);
+
+        let (sel2, force2, rest2) =
+            strip_global_flags(vec!["info".to_owned(), "--device=hidraw7".to_owned()]).expect("ok");
+        assert_eq!(sel2.as_deref(), Some("hidraw7"));
+        assert!(!force2);
+        assert_eq!(rest2, vec!["info"]);
+
+        assert!(strip_global_flags(vec!["--device".to_owned()]).is_err());
+        assert!(strip_global_flags(vec!["--device=".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parse_stream_args_handles_monitor_and_inspect_flags() {
+        let mon = parse_stream_args(
+            "monitor",
+            &[
+                "2".to_owned(),
+                "--mode".to_owned(),
+                "mapped".to_owned(),
+                "--raw".to_owned(),
+            ],
+            false,
+            false,
+        )
+        .expect("monitor ok");
+        assert_eq!(mon.secs, 2);
+        assert_eq!(mon.mode, StateReportMode::Mapped);
+        assert!(mon.raw);
+        assert!(!mon.only_changed);
+        assert!(!mon.json);
+
+        let insp = parse_stream_args(
+            "inspect",
+            &[
+                "3".to_owned(),
+                "--only-changed".to_owned(),
+                "--json".to_owned(),
+            ],
+            true,
+            true,
+        )
+        .expect("inspect ok");
+        assert_eq!(insp.secs, 3);
+        assert_eq!(insp.mode, StateReportMode::Raw);
+        assert!(insp.raw);
+        assert!(insp.only_changed);
+        assert!(insp.json);
+
+        let def_mon = parse_stream_args("monitor", &[], false, false).expect("default monitor");
+        assert_eq!(def_mon.secs, 5);
+        assert_eq!(def_mon.mode, StateReportMode::Raw);
+        assert!(!def_mon.raw);
+
+        assert_eq!(
+            parse_stream_mode("monitor --mode", "raw").expect("raw"),
+            StateReportMode::Raw
+        );
+        assert_eq!(
+            parse_stream_mode("monitor --mode", "1").expect("1"),
+            StateReportMode::Raw
+        );
+        assert_eq!(
+            parse_stream_mode("monitor --mode", "2").expect("2"),
+            StateReportMode::Mapped
+        );
+
+        let err_field = |res: Result<StreamArgs, CoreError>| match res {
+            Err(CoreError::InvalidValue { field, .. }) => field,
+            other => panic!("expected InvalidValue, got {other:?}"),
+        };
+        assert_eq!(
+            err_field(parse_stream_args(
+                "monitor",
+                &["--json".to_owned()],
+                false,
+                false
+            )),
+            "monitor"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "monitor",
+                &["--only-changed".to_owned()],
+                false,
+                false
+            )),
+            "monitor"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "monitor",
+                &["--mode".to_owned()],
+                false,
+                false
+            )),
+            "monitor --mode"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "monitor",
+                &["2".to_owned(), "3".to_owned()],
+                false,
+                false
+            )),
+            "monitor"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "inspect",
+                &["--raw".to_owned()],
+                true,
+                true
+            )),
+            "inspect"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "inspect",
+                &["--mode".to_owned()],
+                true,
+                true
+            )),
+            "inspect --mode"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "inspect",
+                &["--mode".to_owned(), "bad".to_owned()],
+                true,
+                true
+            )),
+            "inspect --mode"
+        );
+        assert_eq!(
+            err_field(parse_stream_args(
+                "inspect",
+                &["abc".to_owned()],
+                true,
+                true
+            )),
+            "seconds"
+        );
+    }
+
+    #[test]
+    fn should_emit_inspect_frame_and_json_line() {
+        assert!(should_emit_inspect_frame(false, true, true));
+        assert!(should_emit_inspect_frame(true, false, true));
+        assert!(!should_emit_inspect_frame(true, true, true));
+        assert!(should_emit_inspect_frame(true, true, false));
+
+        let mut raw = [0u8; IN_REPORT_LEN];
+        raw[0] = 0x06;
+        raw[2] = 0x0a;
+        raw[3] = 0x03;
+        let diffs = [ByteDiff {
+            offset: 4,
+            prev: 0x80,
+            curr: 0x81,
+        }];
+        let line = format_inspect_json_line(7, &raw, false, &diffs);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid ndjson");
+        assert_eq!(parsed["seq"], 7);
+        assert_eq!(parsed["initial"], false);
+        assert_eq!(parsed["raw"], format_raw_report_hex(&raw));
+        assert_eq!(parsed["diffs"][0]["offset"], 4);
+        assert_eq!(parsed["diffs"][0]["prev"], 0x80);
+        assert_eq!(parsed["diffs"][0]["curr"], 0x81);
     }
 }

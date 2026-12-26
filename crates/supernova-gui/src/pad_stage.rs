@@ -41,137 +41,137 @@ pub const HUD_ANCHORS: &[HudAnchor] = &[
     // Left rail (slots 0..4: LT, LB, L3, D-PAD, L4)
     HudAnchor {
         id: 5,
-        x: 0.274,
-        y: 0.095,
-        radius_w: 0.022,
+        x: 0.312,
+        y: 0.090,
+        radius_w: 0.021,
         rail: RailPort::Left(0),
     }, // LT
     HudAnchor {
         id: 4,
-        x: 0.292,
-        y: 0.132,
+        x: 0.242,
+        y: 0.150,
         radius_w: 0.018,
         rail: RailPort::Left(1),
     }, // LB
     HudAnchor {
         id: 6,
-        x: 0.271,
-        y: 0.352,
-        radius_w: 0.056,
+        x: 0.281,
+        y: 0.321,
+        radius_w: 0.053,
         rail: RailPort::Left(2),
     }, // L3
     HudAnchor {
         id: 14,
-        x: 0.392,
-        y: 0.461,
-        radius_w: 0.019,
+        x: 0.385,
+        y: 0.456,
+        radius_w: 0.018,
         rail: RailPort::Left(3),
     }, // D-Pad Up (primary leader)
     HudAnchor {
         id: 15,
-        x: 0.392,
-        y: 0.590,
-        radius_w: 0.019,
+        x: 0.385,
+        y: 0.592,
+        radius_w: 0.018,
         rail: RailPort::None,
     }, // Down
     HudAnchor {
         id: 12,
-        x: 0.350,
-        y: 0.525,
-        radius_w: 0.019,
+        x: 0.343,
+        y: 0.523,
+        radius_w: 0.018,
         rail: RailPort::None,
     }, // Left
     HudAnchor {
         id: 13,
-        x: 0.434,
-        y: 0.525,
-        radius_w: 0.019,
+        x: 0.427,
+        y: 0.523,
+        radius_w: 0.018,
         rail: RailPort::None,
     }, // Right
     HudAnchor {
         id: KEY_L4,
-        x: 0.295,
-        y: 0.748,
-        radius_w: 0.022,
+        x: 0.240,
+        y: 0.760,
+        radius_w: 0.021,
         rail: RailPort::Left(4),
     }, // L4
     // Right rail (slots 0..4: RT, RB, ABXY, R3, R4)
     HudAnchor {
         id: 8,
-        x: 0.726,
-        y: 0.095,
-        radius_w: 0.022,
+        x: 0.688,
+        y: 0.090,
+        radius_w: 0.021,
         rail: RailPort::Right(0),
     }, // RT
     HudAnchor {
         id: 7,
-        x: 0.708,
-        y: 0.132,
+        x: 0.758,
+        y: 0.150,
         radius_w: 0.018,
         rail: RailPort::Right(1),
     }, // RB
     HudAnchor {
         id: 2,
-        x: 0.713,
-        y: 0.271,
-        radius_w: 0.027,
+        x: 0.718,
+        y: 0.239,
+        radius_w: 0.0285,
         rail: RailPort::None,
     }, // Face Top (Y/X)
     HudAnchor {
         id: 3,
-        x: 0.657,
-        y: 0.357,
-        radius_w: 0.027,
+        x: 0.664,
+        y: 0.325,
+        radius_w: 0.0285,
         rail: RailPort::None,
     }, // Face Left (X/Y)
     HudAnchor {
         id: 0,
-        x: 0.766,
-        y: 0.356,
-        radius_w: 0.027,
+        x: 0.773,
+        y: 0.325,
+        radius_w: 0.0285,
         rail: RailPort::Right(2),
     }, // Face Right (B/A — primary ABXY leader)
     HudAnchor {
         id: 1,
-        x: 0.713,
-        y: 0.443,
-        radius_w: 0.027,
+        x: 0.718,
+        y: 0.410,
+        radius_w: 0.0285,
         rail: RailPort::None,
     }, // Face Bottom (A/B)
     HudAnchor {
         id: 9,
-        x: 0.602,
-        y: 0.528,
-        radius_w: 0.056,
+        x: 0.612,
+        y: 0.516,
+        radius_w: 0.053,
         rail: RailPort::Right(3),
     }, // R3
     HudAnchor {
         id: KEY_R4,
-        x: 0.705,
-        y: 0.748,
-        radius_w: 0.022,
+        x: 0.760,
+        y: 0.760,
+        radius_w: 0.021,
         rail: RailPort::Right(4),
     }, // R4
     // Bottom utility strip (View, Capture, Menu)
     HudAnchor {
         id: 10,
-        x: 0.422,
-        y: 0.229,
-        radius_w: 0.018,
+        x: 0.410,
+        y: 0.224,
+        radius_w: 0.0185,
         rail: RailPort::None,
     }, // View (-)
     HudAnchor {
         id: 45,
-        x: 0.447,
-        y: 0.307,
+        x: 0.437,
+        y: 0.324,
         radius_w: 0.020,
         rail: RailPort::None,
     }, // Capture
     HudAnchor {
         id: 11,
-        x: 0.577,
-        y: 0.229,
-        radius_w: 0.018,
+        x: 0.589,
+        y: 0.224,
+        radius_w: 0.0185,
         rail: RailPort::None,
     }, // Menu (+)
 ];
@@ -695,5 +695,58 @@ mod tests {
             Ok((880, 563))
         );
         let _ = std::fs::remove_file(&png_out);
+    }
+
+    #[test]
+    fn hud_anchors_match_button_anchors() {
+        use std::collections::BTreeSet;
+
+        use crate::ui_helpers::BUTTON_ANCHORS;
+
+        let mut hud_ids = BTreeSet::new();
+        for h in HUD_ANCHORS {
+            assert!(hud_ids.insert(h.id), "duplicate id {} in HUD_ANCHORS", h.id);
+            assert!(
+                (0.0..=1.0).contains(&h.x) && (0.0..=1.0).contains(&h.y),
+                "HUD_ANCHORS id {} out of bounds: ({}, {})",
+                h.id,
+                h.x,
+                h.y
+            );
+        }
+
+        let mut btn_ids = BTreeSet::new();
+        let mut shared = 0usize;
+        for b in BUTTON_ANCHORS {
+            assert!(
+                btn_ids.insert(b.id),
+                "duplicate id {} in BUTTON_ANCHORS",
+                b.id
+            );
+            assert!(
+                (0.0..=1.0).contains(&b.cx) && (0.0..=1.0).contains(&b.cy),
+                "BUTTON_ANCHORS id {} out of bounds: ({}, {})",
+                b.id,
+                b.cx,
+                b.cy
+            );
+            if let Some(h) = HUD_ANCHORS.iter().find(|h| h.id == b.id) {
+                shared += 1;
+                assert!(
+                    (h.x - b.cx).abs() < 1e-4 && (h.y - b.cy).abs() < 1e-4,
+                    "anchor drift for id {}: HUD=({}, {}) vs BUTTON=({}, {})",
+                    b.id,
+                    h.x,
+                    h.y,
+                    b.cx,
+                    b.cy
+                );
+            }
+        }
+        assert_eq!(
+            shared,
+            BUTTON_ANCHORS.len(),
+            "every BUTTON_ANCHORS id must have a matching HUD_ANCHORS entry"
+        );
     }
 }

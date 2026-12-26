@@ -1,0 +1,58 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+exceptions = [
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "slint" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "slint-build" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "slint-macros" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-backend-selector" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-backend-winit" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-common" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-compiler" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-core" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-core-macros" },
+    { allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-renderer-software" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+# Known upstream transitive duplicates (exact versions pinned so upgrades and
+# any new duplicate trigger warning[unmatched-skip] or warning[duplicate]).
+skip = [
+    { crate = "calloop@0.13.0", reason = "winit 0.30.13 / sctk 0.19.2 vs smithay-clipboard 0.7.3 (0.14.5)" },
+    { crate = "calloop-wayland-source@0.3.0", reason = "sctk 0.19.2 vs sctk 0.20.0 (0.4.2)" },
+    { crate = "hashbrown@0.14.5", reason = "rowan 0.17.0 via i-slint-compiler 1.19.1 vs 0.17.2" },
+    { crate = "hashbrown@0.16.1", reason = "clru 0.6.3 via i-slint-core 1.19.1 vs 0.17.2" },
+    { crate = "linux-raw-sys@0.4.15", reason = "rustix 0.38.44 via calloop 0.13.0 / winit 0.30.13 vs 0.12.1" },
+    { crate = "miniz_oxide@0.8.9", reason = "png 0.18.1 vs flate2 1.1.11 (0.9.1)" },
+    { crate = "read-fonts@0.41.0", reason = "fontique / skrifa 0.44.0 vs skrifa 0.49.0 (0.46.0)" },
+    { crate = "rustix@0.38.44", reason = "calloop 0.13.0 / sctk 0.19.2 / winit 0.30.13 vs 1.1.6" },
+    { crate = "skrifa@0.44.0", reason = "i-slint-* 1.19.1 / usvg 0.49.0 vs swash (0.49.0)" },
+    { crate = "smithay-client-toolkit@0.19.2", reason = "sctk-adwaita 0.10.1 / winit 0.30.13 vs smithay-clipboard 0.7.3 (0.20.0)" },
+    { crate = "smol_str@0.2.2", reason = "winit 0.30.13 vs i-slint-compiler 1.19.1 (0.3.7)" },
+    { crate = "syn@2.0.119", reason = "derive/macro crates (e.g. thiserror-impl 1.0) vs syn 3.0.9" },
+    { crate = "thiserror@1.0.69", reason = "calloop 0.13.0 / sctk 0.19.2 vs thiserror 2.0.21" },
+    { crate = "thiserror-impl@1.0.69", reason = "thiserror 1.0.69 vs thiserror 2.0.21" },
+    { crate = "tiny-skia@0.11.4", reason = "sctk-adwaita 0.10.1 vs resvg 0.49.0 / supernova-gui (0.12.0)" },
+    { crate = "tiny-skia-path@0.11.4", reason = "tiny-skia 0.11.4 vs tiny-skia 0.12.0 / usvg 0.49.0" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

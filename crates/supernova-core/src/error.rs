@@ -9,6 +9,14 @@ pub enum CoreError {
     )]
     DeviceNotFound,
 
+    #[error("multiple matching devices found: {detail}")]
+    AmbiguousDevice { detail: String },
+
+    #[error(
+        "firmware {fw} is older than verified V1.1.9; pass --force-unverified-fw (or unlock writes in GUI) to allow writes"
+    )]
+    UnverifiedFirmware { fw: String },
+
     #[error("device is busy (held by another process; waited {waited_ms} ms)")]
     DeviceBusy { waited_ms: u64 },
 

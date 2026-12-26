@@ -17,7 +17,17 @@ import { TabMotion } from "tab_motion.slint";
 import { TabPowerRgb } from "tab_power_rgb.slint";
 import { TabTester } from "tab_tester.slint";
 
-export { ButtonOverlayState, MacroStepItem, QuickDockItem }
+export { ButtonOverlayState, MacroStepItem, QuickDockItem, Theme }
+
+export struct PadTabItem {
+    slot: int,
+    label: string,
+    meta: string,
+    accent: color,
+    accent-soft: color,
+    fw-warn: bool,
+    active: bool,
+}
 
 export struct BackupListItem {
     file-name: string,
@@ -30,12 +40,112 @@ export struct BackupDiffRow {
     after: string,
 }
 
+component PadTabButton inherits Rectangle {
+    in property <PadTabItem> item;
+    callback clicked();
+
+    // Folder-tab depth effect: inactive tabs sit lower (24px), darker (#090E16), tucked behind
+    // the taller active tab (30px), which blends seamlessly into the navigation bar below.
+    height: root.item.active ? 30px : 24px;
+    vertical-stretch: 0;
+    clip: true;
+    border-top-left-radius: Theme.radius-control;
+    border-top-right-radius: Theme.radius-control;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    background: root.item.active
+        ? Theme.bg-header.darker(0.15)
+        : (pt-ta.has-hover ? #101826 : #090E16);
+
+    // Side & top borders drawn explicitly so the active tab has NO bottom dividing line.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 1px;
+        height: parent.height;
+        background: root.item.active ? root.item.accent.with-alpha(0.75) : Theme.border-subtle;
+    }
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0;
+        width: 1px;
+        height: parent.height;
+        background: root.item.active ? root.item.accent.with-alpha(0.75) : Theme.border-subtle;
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: root.item.active ? 2px : 1px;
+        background: root.item.active ? root.item.accent : Theme.border-subtle;
+    }
+    // Inactive tab subtle bottom line so it recedes cleanly behind the bar seam.
+    if !root.item.active: Rectangle {
+        x: 0;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+    // Active tab subtle accent tint near top edge for unmistakable slot identity.
+    if root.item.active: Rectangle {
+        x: 1px;
+        y: 2px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        background: root.item.accent-soft.with-alpha(0.08);
+    }
+
+    HorizontalLayout {
+        padding-left: root.item.active ? 10px : 8px;
+        padding-right: root.item.active ? 10px : 8px;
+        spacing: 6px;
+        alignment: center;
+
+        Rectangle {
+            width: root.item.active ? 8px : 7px;
+            height: root.item.active ? 8px : 7px;
+            border-radius: 4px;
+            background: root.item.active ? root.item.accent : root.item.accent.with-alpha(0.55);
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.item.label;
+            font-size: root.item.active ? Theme.fs-body : Theme.fs-meta;
+            font-weight: root.item.active ? 700 : 500;
+            color: root.item.active ? Theme.text-primary : Theme.text-muted;
+            vertical-alignment: center;
+        }
+
+        if root.item.meta != "": Text {
+            text: "(" + root.item.meta + ")";
+            font-size: Theme.fs-meta;
+            font-family: Theme.font-mono;
+            color: root.item.active ? Theme.text-primary.with-alpha(0.85) : Theme.text-muted.with-alpha(0.65);
+            vertical-alignment: center;
+        }
+
+        if root.item.fw-warn: Text {
+            text: "⚠";
+            font-size: Theme.fs-body;
+            color: root.item.active ? Theme.amber : Theme.amber.with-alpha(0.75);
+            vertical-alignment: center;
+        }
+    }
+
+    pt-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
     callback clicked();
 
-    height: 40px;
+    height: 34px;
     vertical-stretch: 0;
     background: root.active ? Theme.accent-soft : (ta.has-hover ? Theme.bg-control.with-alpha(0.5) : transparent);
 
@@ -73,7 +183,7 @@ export component AppWindow inherits Window {
     icon: root.app-icon;
     background: Theme.bg-app;
     preferred-width: 1280px;
-    preferred-height: 860px;
+    preferred-height: 830px;
     min-width: 920px;
     min-height: 620px;
 
@@ -105,6 +215,17 @@ export component AppWindow inherits Window {
 
     // Device identity / Tester info
     in property <string> pad-mac-text: "—";
+    in property <string> active-alias-text: "";
+    in property <string> fw-warning-text: "";
+    in property <bool> fw-unverified: false;
+    in property <bool> fw-write-unlocked: false;
+    in property <[PadTabItem]> pad-tabs: [];
+    in property <int> fleet-selected-idx: 0;
+    in-out property <bool> rename-modal-open: false;
+    in-out property <string> rename-alias-input: "";
+    in-out property <int> rename-slot-idx: 0;
+    in-out property <int> rename-color-idx: 0;
+    in property <string> rename-error-text: "";
     in property <string> dongle-mac-text: "N/A (USB wired)";
     in property <string> stick-cal-text: "—";
     in property <string> gyro-cal-text: "—";
@@ -344,6 +465,10 @@ export component AppWindow inherits Window {
 
     // Tester callbacks
     callback tester-clear-log();
+    callback fleet-device-selected(int);
+    callback open-rename-modal();
+    callback save-pad-profile(string, int, int);
+    callback toggle-unverified-fw-writes();
 
     // Stick callbacks
     callback stick-select(int);
@@ -373,15 +498,15 @@ export component AppWindow inherits Window {
     VerticalLayout {
         spacing: 0;
 
-        // 1. Persistent Top Header (56px, vertical-stretch: 0 — every item vertically centered)
+        // 1. Persistent Top Header (46px, vertical-stretch: 0 — every item vertically centered)
         Rectangle {
-            height: 56px;
+            height: 46px;
             vertical-stretch: 0;
             background: Theme.bg-header;
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 10px;
+                padding-right: 10px;
                 spacing: 8px;
                 alignment: stretch;
 
@@ -399,7 +524,7 @@ export component AppWindow inherits Window {
                 // Neutral Supernova Core star
                 VerticalLayout {
                     alignment: center;
-                    SupernovaStarLogo { size: 26px; }
+                    SupernovaStarLogo { size: 24px; }
                 }
 
                 Text {
@@ -464,7 +589,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     ActionButton {
                         text: "Backup / Restore";
-                        btn-height: 30px;
+                        btn-height: 28px;
                         clicked => { root.toggle-backup-modal(!root.backup-modal-open); }
                     }
                 }
@@ -472,7 +597,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     ActionButton {
                         text: "Reload";
-                        btn-height: 30px;
+                        btn-height: 28px;
                         enabled: root.connected;
                         clicked => { root.reload-clicked(); }
                     }
@@ -495,7 +620,7 @@ export component AppWindow inherits Window {
                         primary: root.unsaved-changes && root.connected;
                         active: !root.unsaved-changes && root.connected;
                         enabled: root.connected;
-                        btn-height: 30px;
+                        btn-height: 28px;
                         clicked => { root.save-to-pad-clicked(); }
                     }
                 }
@@ -509,15 +634,58 @@ export component AppWindow inherits Window {
             }
         }
 
-        // 2. Navigation Tab Bar (40px, vertical-stretch: 0)
+        // 1b. Color-coded Controller Folder-Tabs Bar (34px, matches systray slot colors; zero hidraw labels)
+        if root.connected && root.pad-tabs.length > 0: Rectangle {
+            height: 34px;
+            vertical-stretch: 0;
+            background: Theme.bg-header.darker(0.05);
+
+            // Bottom seam sits BEHIND the active tab so the active folder-tab connects seamlessly.
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 4px;
+                spacing: 4px;
+                alignment: stretch;
+
+                for tab[idx] in root.pad-tabs: VerticalLayout {
+                    alignment: end;
+                    PadTabButton {
+                        item: tab;
+                        clicked => { if !tab.active { root.fleet-device-selected(idx); } }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                if !root.demo-mode: VerticalLayout {
+                    alignment: center;
+                    padding-bottom: 4px;
+                    ActionButton {
+                        text: "✎ Name & Color";
+                        btn-height: 24px;
+                        clicked => { root.open-rename-modal(); }
+                    }
+                }
+            }
+        }
+
+        // 2. Navigation Tab Bar (34px, vertical-stretch: 0)
         Rectangle {
-            height: 40px;
+            height: 34px;
             vertical-stretch: 0;
             background: Theme.bg-header.darker(0.15);
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 10px;
+                padding-right: 10px;
                 spacing: 4px;
                 alignment: stretch;
 
@@ -611,7 +779,7 @@ export component AppWindow inherits Window {
 
             // Tab 0: 1. Buttons (Phase 3 — hybrid pad_base.png + overlays + remap + dpad + macros)
             if root.connected && root.active-tab == 0: VerticalLayout {
-                padding: 12px;
+                padding: 8px;
                 TabButtons {
                     vertical-stretch: 1;
                     pad-base-image: root.pad-base-image;
@@ -686,7 +854,7 @@ export component AppWindow inherits Window {
 
             // Tab 1: 2. Sticks (Phase 2 — COMPLETE)
             if root.connected && root.active-tab == 1: VerticalLayout {
-                padding: 12px;
+                padding: 8px;
                 TabSticks {
                     vertical-stretch: 1;
                     selected-stick: root.stick-selected;
@@ -736,7 +904,7 @@ export component AppWindow inherits Window {
 
             // Tab 2: 3. Triggers (Phase 1 — COMPLETE)
             if root.connected && root.active-tab == 2: VerticalLayout {
-                padding: 12px;
+                padding: 8px;
                 TabTriggers {
                     vertical-stretch: 1;
                     selected-trigger: root.trig-selected;
@@ -772,7 +940,7 @@ export component AppWindow inherits Window {
 
             // Tab 3: 4. Motion (Phase 3 — live IMU stacked waveform + full 0x04/0x01–0x04)
             if root.connected && root.active-tab == 3: VerticalLayout {
-                padding: 12px;
+                padding: 8px;
                 TabMotion {
                     vertical-stretch: 1;
                     hz-text: root.live-hz-text;
@@ -820,7 +988,7 @@ export component AppWindow inherits Window {
 
             // Tab 4: 5. Power & RGB (Phase 3 — static tab, 0% idle CPU)
             if root.connected && root.active-tab == 4: VerticalLayout {
-                padding: 12px;
+                padding: 8px;
                 TabPowerRgb {
                     vertical-stretch: 1;
                     left-grip: root.vib-left-grip;
@@ -860,7 +1028,7 @@ export component AppWindow inherits Window {
 
             // Tab 5: 6. Tester (Phase 3 — identity + pressed buttons + raw 0x0A/0x03 log)
             if root.connected && root.active-tab == 5: VerticalLayout {
-                padding: 12px;
+                padding: 8px;
                 TabTester {
                     vertical-stretch: 1;
                     hz-text: root.live-hz-text;
@@ -1050,6 +1218,155 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+
+            // Per-pad Name, Slot & Color modal (saved to ~/.config/supernova-ctl/fleet.json)
+            if root.connected && root.rename-modal-open: Rectangle {
+                x: 0; y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: #00000088;
+
+                TouchArea {
+                    clicked => { root.rename-modal-open = false; }
+                }
+
+                Rectangle {
+                    x: max(16px, (parent.width - 460px) / 2);
+                    y: max(20px, (parent.height - 316px) / 2);
+                    width: min(460px, parent.width - 32px);
+                    height: 316px;
+
+                    TouchArea {}
+
+                    Card {
+                        x: 0; y: 0;
+                        width: parent.width;
+                        height: parent.height;
+
+                    HorizontalLayout {
+                        height: 28px;
+                        vertical-stretch: 0;
+                        Text {
+                            text: "CONTROLLER NAME & COLOR";
+                            font-size: Theme.fs-title;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        ActionButton {
+                            text: "Close";
+                            btn-height: 26px;
+                            clicked => { root.rename-modal-open = false; }
+                        }
+                    }
+
+                    Text {
+                        text: "Saved locally by MAC (" + root.pad-mac-text + ") for GUI & tray icons.";
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Controller name (1–32 chars)"; font-size: Theme.fs-body; color: Theme.text-label; }
+                        Rectangle {
+                            height: 32px;
+                            border-radius: Theme.radius-control;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
+                            background: Theme.bg-well;
+                            alias-input := TextInput {
+                                x: 10px;
+                                y: 0;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text <=> root.rename-alias-input;
+                                font-size: Theme.fs-label;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                single-line: true;
+                                accepted => {
+                                    root.save-pad-profile(root.rename-alias-input, root.rename-slot-idx, root.rename-color-idx);
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 6px;
+                        Text { text: "Slot"; width: 52px; font-size: Theme.fs-body; color: Theme.text-label; vertical-alignment: center; }
+                        ActionButton { text: "Auto"; primary: root.rename-slot-idx == 0; btn-height: 26px; clicked => { root.rename-slot-idx = 0; } }
+                        ActionButton { text: "Pad 1"; primary: root.rename-slot-idx == 1; btn-height: 26px; clicked => { root.rename-slot-idx = 1; } }
+                        ActionButton { text: "Pad 2"; primary: root.rename-slot-idx == 2; btn-height: 26px; clicked => { root.rename-slot-idx = 2; } }
+                        ActionButton { text: "Pad 3"; primary: root.rename-slot-idx == 3; btn-height: 26px; clicked => { root.rename-slot-idx = 3; } }
+                    }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 6px;
+                        Text { text: "Color"; width: 52px; font-size: Theme.fs-body; color: Theme.text-label; vertical-alignment: center; }
+                        for sw[idx] in [
+                            { name: "Cyan", col: #38BDF8 },
+                            { name: "Magenta", col: #F472B6 },
+                            { name: "Lime", col: #A3E635 },
+                            { name: "Amber", col: #F59E0B },
+                            { name: "Violet", col: #A855F7 },
+                        ]: Rectangle {
+                            height: 26px;
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius-pill;
+                            border-width: root.rename-color-idx == idx ? 2px : 1px;
+                            border-color: root.rename-color-idx == idx ? #FFFFFF : Theme.border;
+                            background: sw.col.with-alpha(0.28);
+                            Text {
+                                text: sw.name;
+                                font-size: Theme.fs-meta;
+                                font-weight: root.rename-color-idx == idx ? 700 : 500;
+                                color: Theme.text-primary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.rename-color-idx = idx; }
+                            }
+                        }
+                    }
+
+                    if root.rename-error-text != "": Text {
+                        text: root.rename-error-text;
+                        font-size: Theme.fs-meta;
+                        color: Theme.red;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; background: transparent; }
+
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        ActionButton {
+                            text: "Cancel";
+                            btn-height: 28px;
+                            clicked => { root.rename-modal-open = false; }
+                        }
+                        ActionButton {
+                            text: "Save Profile";
+                            primary: true;
+                            btn-height: 28px;
+                            clicked => {
+                                root.save-pad-profile(root.rename-alias-input, root.rename-slot-idx, root.rename-color-idx);
+                            }
+                        }
+                    }
+                    }
+                }
+            }
         }
 
         // 4. Persistent Bottom Status Bar (28px, vertical-stretch: 0)
@@ -1085,6 +1402,33 @@ export component AppWindow inherits Window {
                     font-family: Theme.font-mono;
                     color: root.stream-effective-active ? Theme.text-label : Theme.text-muted;
                     vertical-alignment: center;
+                }
+
+                if root.active-alias-text != "": Text {
+                    text: root.active-alias-text;
+                    font-size: Theme.fs-meta;
+                    font-family: Theme.font-mono;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                }
+
+                if root.fw-warning-text != "": Text {
+                    text: "⚠ " + root.fw-warning-text;
+                    font-size: Theme.fs-meta;
+                    font-family: Theme.font-mono;
+                    color: Theme.amber;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.fw-unverified: VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: root.fw-write-unlocked ? "Lock writes" : "Allow writes";
+                        primary: !root.fw-write-unlocked;
+                        btn-height: 20px;
+                        clicked => { root.toggle-unverified-fw-writes(); }
+                    }
                 }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }

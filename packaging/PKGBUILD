@@ -1,4 +1,4 @@
-# Maintainer: Replace with maintainer name and email before AUR submission
+# Maintainer: Gbur79 <331660511+Gbur79@users.noreply.github.com>
 pkgname=supernova-ctl
 pkgver=0.1.0
 pkgrel=1

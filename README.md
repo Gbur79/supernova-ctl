@@ -1,26 +1,33 @@
 # supernova-ctl
 
-Linux configurator (CLI + ZERO-GL GUI + SNI tray) for the **GameSir Super Nova (T4NPro)** controller over USB-C (`3537:100e`) and the 2.4 GHz dongle (`3537:103e`).
+Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super Nova (T4NPro)** controller over USB-C (`3537:100e`) and the 2.4 GHz dongle (`3537:103e`).
 
 > Unofficial community project. Not affiliated with or endorsed by GameSir.
 
+## Why `supernova-ctl` vs GameSir Connect (Windows)?
+
+- **Native Linux, zero Windows/Wine/VM:** non-root `/dev/hidraw*` via `udev` `uaccess`, Wayland & X11 support, and event-driven `inotify` hotplug.
+- **ZERO-GL & tiny footprint:** pure Rust + Slint software renderer + `tiny-skia` — stripped release binaries (`~17 MB` GUI, `~2.4 MB` tray, `~850 KB` CLI) with zero OpenGL/Vulkan/EGL/GBM dependencies.
+- **Multi-controller fleet & Batch Sync:** persistent MAC-keyed aliases, slots, and colors (`fleet`), selective `fleet sync`, color-coded folder tabs, and Multi-SNI tray icons (one live battery/status icon per connected pad).
+- **Safer writes & explicit persistence:** atomic RMW with automatic rollback on mismatch, descriptor/device-type & firmware write gates, JSON backup/diff/restore, and explicit RAM-only edits vs flash save (`0x08/03`).
+- **Scriptable & transparent:** full CLI parity with `--json` output and a read-only raw `0x0A/0x03` HID inspector with byte diffs.
+
 ## Workspace Layout
 
-- `crates/supernova-core` — safe HID protocol codec, snapshot/diff/backup engine, IPC coexistence (`supernova-gui.sock`, `flock`), descriptor & device-type guards, atomic RMW + rollback.
-- `crates/supernova-cli` — command-line tool (`supernova-ctl`) for inspection, read-only monitoring, backups, and verified configuration writes (`--json`).
-- `crates/supernova-gui` — lightweight ZERO-GL desktop UI (`Slint` software renderer + `tiny-skia`, `~40 MiB RSS` live/demo, zero OpenGL/Vulkan/EGL/GBM dependencies; auto-starts `supernova-tray` on primary launch unless `--no-tray` is passed).
-- `crates/supernova-tray` — ultra-light ZERO-GL StatusNotifierItem tray daemon (`ksni`, `< 8 MiB RSS`) with dynamic ARGB32 battery icon, low-battery D-Bus alerts, adaptive polling, and RAM-only quick actions (`Save to Pad 0x08/03` persists explicitly).
-- `udev/70-gamesir-supernova.rules` — non-root `/dev/hidraw*` permissions (`TAG+="uaccess"`) and USB autosuspend workaround for the 2.4 GHz dongle.
-- `assets/` — desktop entries (`supernova-gui.desktop`, `supernova-tray.desktop`), SVG icon, and built-in controller artwork (see `assets/PAD_TEMPLATE_CONTRACT.md` for optional local override).
+- `crates/supernova-core` — HID protocol codec, snapshot/diff/backup engine, fleet registry & Batch Sync, `inotify` hotplug watcher, IPC coexistence (`supernova-gui.sock`, `flock`), and atomic RMW + rollback.
+- `crates/supernova-cli` — `supernova-ctl` CLI for inspection, raw monitoring, backups, fleet management, and verified writes (`--json`).
+- `crates/supernova-gui` — ZERO-GL desktop UI (`Slint` software renderer + `tiny-skia`) with color-coded controller tabs and auto-start of `supernova-tray` (skip with `--no-tray`).
+- `crates/supernova-tray` — ZERO-GL StatusNotifierItem daemon (`ksni`) with per-pad battery/mode icons, low-battery D-Bus alerts, adaptive polling, and RAM-only quick actions.
+- `udev/70-gamesir-supernova.rules` — non-root `/dev/hidraw*` permissions (`TAG+="uaccess"`) and 2.4 GHz dongle autosuspend workaround.
+- `assets/` — desktop entries, SVG icon, and built-in controller artwork (see `assets/PAD_TEMPLATE_CONTRACT.md` for optional local override).
 
 ## Features (T4NPro Real Wire Protocol)
 
-- **1. Buttons:** 3-zone HUD with live state rings & stick reticles, remapping (`0x05/0x01–02`), Turbo (`0..30 Hz`), D-pad/hardware layout (`0x09/0x01`, `ABXY ↔ BAYX`), and `L4`/`R4` macros (`0x01/0x01–02`).
-  - Note: USB protocol mode (`Switch ↔ XInput ↔ DS4`) is hardware-only — hold `View (-) + Menu (+)` for `2–3 s`.
-- **2. Sticks:** 1:1 `tiny-skia` ping-pong radar, circularity error KPI, deadzones (`0x02/0x01–02`), interactive response curve, and collapsible advanced options.
-- **3. Triggers:** direct 60 Hz trigger gauges, deadzones, software hair trigger (`0x03/0x01–02`), and response curve.
-- **4. Motion:** stacked live IMU waveform (`<= 760×300`) and gyroscope mapping/curve settings (`0x04/0x01–04`).
-- **5. Power & RGB:** grip/trigger vibration (`0x06/0x01–02`) with safe `300 ms` test pulse and 4-zone exact `WireHue` RGB editor (`0x07/0x01–04`).
+- **1. Buttons:** 3-zone HUD, remapping (`0x05/0x01–02`), Turbo (`0..30 Hz`), D-pad/hardware layout (`0x09/0x01`, `ABXY ↔ BAYX`), and `L4`/`R4` macros (`0x01/0x01–02`). USB protocol mode (`Switch ↔ XInput ↔ DS4`) is hardware-only (`View (-) + Menu (+)` for `2–3 s`).
+- **2. Sticks:** 1:1 `tiny-skia` ping-pong radar, circularity KPI, deadzones (`0x02/0x01–02`), interactive curve, and advanced options.
+- **3. Triggers:** 60 Hz trigger gauges, deadzones, software hair trigger (`0x03/0x01–02`), and response curve.
+- **4. Motion:** live IMU waveform and gyroscope mapping/curve settings (`0x04/0x01–04`).
+- **5. Power & RGB:** grip/trigger vibration (`0x06/0x01–02`) with safe test pulse and 4-zone `WireHue` RGB (`0x07/0x01–04`).
 - **6. Tester & Backups:** live `0x0A/0x03` (`125 Hz`) frame inspector, MAC/FW identity, and JSON backup/diff/restore (`Save to Pad: 0x08/03`).
 
 ## Setup & Build
@@ -35,31 +42,22 @@ sudo udevadm trigger --subsystem-match=hidraw
 
 Reconnect the controller or dongle afterwards.
 
-### 2. Build & Test
+### 2. Build, Verify & Install
 
 ```bash
-cargo test --workspace
-cargo build --release -p supernova-gui -p supernova-cli -p supernova-tray
-```
-
-Local XDG installation (with optional desktop shortcut and tray autostart):
-
-```bash
+./dev-tools/verify-rust.sh --zero-gl --deny
+cargo build --release --locked -p supernova-gui -p supernova-cli -p supernova-tray
+./dev-tools/verify-rust.sh --zero-gl --release-strip
 ./dev-tools/install-local.sh --desktop-shortcut --autostart
 ```
 
-Preview the GUI without hardware (or skip auto-starting the background tray with `--no-tray`):
+Preview without hardware (or skip background tray autostart):
 
 ```bash
 ./target/release/supernova-gui --demo
 ./target/release/supernova-gui --no-tray
 ```
 
-### 3. Verify ZERO-GL & Packaging
+## License
 
-```bash
-for b in supernova-ctl supernova-gui supernova-tray; do
-    ldd "./target/release/$b" | grep -iE 'libGL|libEGL|libvulkan|libgbm|libdrm' && echo "FAIL: $b" || echo "PASS: ZERO-GL ($b)"
-done
-namcap packaging/PKGBUILD
-```
+Project source code is licensed under the [MIT License](LICENSE). GUI/tray binaries link [Slint](https://slint.dev/), which is dual/triple-licensed under `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`.

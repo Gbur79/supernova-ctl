@@ -304,7 +304,11 @@ pub fn cmd_restore(args: &[String]) -> Result<(), CoreError> {
     })?;
     reject_extra_args("restore", &rest[1..])?;
     let backup = load_backup_json(Path::new(path_str))?;
-    let mut link = crate::open_device()?;
+    let mut link = if dry_run {
+        crate::open_device()?
+    } else {
+        crate::open_device_for_write()?
+    };
     let report = restore_backup(&mut link, &backup, opts, dry_run)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -394,7 +398,7 @@ pub fn cmd_vibrate(args: &[String]) -> Result<(), CoreError> {
                 reject_extra_args("vibrate test", &rest[6..])?;
             }
             let stop = install_interrupt_handler()?;
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             test_vibrate(&mut link, lg, rg, lt, rt)?;
             let mut interrupted = false;
             if ms > 0 {
@@ -473,7 +477,7 @@ pub fn cmd_vibrate(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_vibrate(&mut link, opts, |v| {
                 if let Some(x) = left {
                     v.left_grip = x;
@@ -568,7 +572,7 @@ pub fn cmd_rgb(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_light_param(&mut link, opts, |lp| {
                 if let Some(m) = mode {
                     lp.mode = m;
@@ -624,7 +628,7 @@ pub fn cmd_rgb(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_light_color(&mut link, zone, opts, |lc| {
                 apply_light_color_edit(lc, active_leds, all_hsv, &per_led, hue_deg);
                 Ok(())
@@ -739,7 +743,7 @@ pub fn cmd_dpad(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_dpad_param(&mut link, opts, |d| {
                 if let Some(x) = dtype {
                     d.dpad_type = x;
@@ -877,7 +881,7 @@ pub fn cmd_stick(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_stick_curve(&mut link, stick, opts, |c| {
                 if let Some(x) = shape {
                     c.shape = x;
@@ -979,7 +983,7 @@ pub fn cmd_stick(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_stick_mapping(&mut link, stick, opts, |m| {
                 if let Some(x) = inv_x {
                     m.invert_x = x;
@@ -1131,7 +1135,7 @@ pub fn cmd_trigger(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_trigger_param(&mut link, trig, opts, |t| {
                 if let Some(x) = hair {
                     t.hair_mode = x;
@@ -1213,7 +1217,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
             if rest.len() > 2 {
                 reject_extra_args("key reset", &rest[2..])?;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.toggle = false;
                 km.turbo_mode = 0;
@@ -1230,7 +1234,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
             if rest.len() > 2 {
                 reject_extra_args("key disable", &rest[2..])?;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.turbo_mode = 0;
                 km.turbo_times = 1;
@@ -1257,7 +1261,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
                 codes[count] = parse_button_id(part)?;
                 count += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.mapping_type = 1;
                 km.count = u8::try_from(count).unwrap_or(4);
@@ -1282,7 +1286,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.mapping_type = 2;
                 km.count = 2;
@@ -1315,7 +1319,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
                     ));
                 }
             };
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.mapping_type = 3;
                 km.count = 4;
@@ -1349,7 +1353,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
                     ));
                 }
             };
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.mapping_type = 4;
                 km.count = 4;
@@ -1367,7 +1371,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
                     .ok_or_else(|| invalid("key toggle", "usage: key <btn> toggle <on|off>"))?,
             )?;
             reject_extra_args("key toggle", &rest[3..])?;
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.toggle = on;
                 Ok(())
@@ -1389,7 +1393,7 @@ pub fn cmd_key(args: &[String]) -> Result<(), CoreError> {
                     format!("{times} out of range 0..={TURBO_MAX_HZ}"),
                 ));
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_key_mapping(&mut link, key_id, opts, |km| {
                 km.turbo_mode = turbo_mode_for_times(times);
                 km.turbo_times = if times == 0 { 1 } else { times };
@@ -1489,7 +1493,7 @@ pub fn cmd_macro(args: &[String]) -> Result<(), CoreError> {
                     }
                 }
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let report = clear_macro(&mut link, key, leave_vacant, opts)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1543,7 +1547,7 @@ pub fn cmd_macro(args: &[String]) -> Result<(), CoreError> {
             let tgt = target.ok_or_else(|| invalid("macro set", "missing --target <btn>"))?;
             let sm = start_ms.ok_or_else(|| invalid("macro set", "missing --start-ms <ms>"))?;
             let em = end_ms.ok_or_else(|| invalid("macro set", "missing --end-ms <ms>"))?;
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = set_macro_step(&mut link, key, idx, opts, |st| {
                 st.trigger = trigger;
                 st.loop_enabled = loop_enabled;
@@ -1722,7 +1726,7 @@ pub fn cmd_motion(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_motion_mapping(&mut link, opts, |m| {
                 if let Some(x) = mode {
                     m.mode = x;
@@ -1806,7 +1810,7 @@ pub fn cmd_motion(args: &[String]) -> Result<(), CoreError> {
                 }
                 i += 1;
             }
-            let mut link = crate::open_device()?;
+            let mut link = crate::open_device_for_write()?;
             let res = update_motion_curve(&mut link, opts, |c| {
                 if let Some(x) = dz {
                     c.points.begin_deadzone = x;

@@ -92,7 +92,7 @@ component RailCard inherits Rectangle {
                 horizontal-stretch: 1;
             }
             Text {
-                text: root.pressed ? "ON" : (root.selected ? "SEL" : root.status);
+                text: root.pressed ? "ON" : (root.selected ? "EDIT" : root.status);
                 font-size: 11px;
                 font-family: Theme.font-mono;
                 color: root.pressed ? #22E58A :
@@ -459,16 +459,16 @@ export component TabButtons inherits HorizontalLayout {
                     // Invisible click targets for L3 / R3
                     TouchArea {
                         property <length> d: parent.width * 0.11;
-                        x: parent.width * 0.271 - d / 2;
-                        y: parent.height * 0.352 - d / 2;
+                        x: parent.width * 0.281 - d / 2;
+                        y: parent.height * 0.321 - d / 2;
                         width: d; height: d;
                         mouse-cursor: pointer;
                         clicked => { root.select-key(6); }
                     }
                     TouchArea {
                         property <length> d: parent.width * 0.11;
-                        x: parent.width * 0.602 - d / 2;
-                        y: parent.height * 0.528 - d / 2;
+                        x: parent.width * 0.612 - d / 2;
+                        y: parent.height * 0.516 - d / 2;
                         width: d; height: d;
                         mouse-cursor: pointer;
                         clicked => { root.select-key(9); }
@@ -679,13 +679,14 @@ export component TabButtons inherits HorizontalLayout {
             Rectangle { horizontal-stretch: 1; background: transparent; }
         }
 
-        ScrollView {
+        btn-scroll := ScrollView {
             vertical-stretch: 1;
+            content-width: self.visible-width;
 
             VerticalLayout {
+                height: max(self.preferred-height, btn-scroll.visible-height);
                 spacing: 12px;
                 padding-right: 6px;
-                alignment: start;
 
                 // CARD 1: BUTTON MAPPING (0x05/0x01–0x02)
                 if root.right-subtab == 0: Card {
@@ -806,7 +807,7 @@ export component TabButtons inherits HorizontalLayout {
 
                 // CARD 2: D-PAD & HARDWARE LAYOUT (0x09/0x01)
                 if root.right-subtab == 0: Card {
-                    vertical-stretch: 0;
+                    vertical-stretch: 1;
 
                     HorizontalLayout {
                         height: 26px;
@@ -909,7 +910,7 @@ export component TabButtons inherits HorizontalLayout {
 
                 // CARD 3: MACROS (L4 / R4 — 0x01/0x01–0x02, 8 ms ticks)
                 if root.right-subtab == 1: Card {
-                    vertical-stretch: 0;
+                    vertical-stretch: 1;
 
                     HorizontalLayout {
                         height: 26px;
@@ -966,7 +967,7 @@ export component TabButtons inherits HorizontalLayout {
 
                     Rectangle {
                         min-height: 44px;
-                        vertical-stretch: 0;
+                        vertical-stretch: 1;
                         border-radius: Theme.radius-control;
                         border-width: 1px;
                         border-color: Theme.border-subtle;

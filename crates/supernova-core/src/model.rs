@@ -135,6 +135,19 @@ pub fn format_mac(mac: &[u8; 6]) -> String {
     format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
 }
 
+/// Formats a 6-byte hardware MAC address as 12 lowercase hex chars without separators.
+#[must_use]
+pub fn mac_hex(mac: &[u8; 6]) -> String {
+    let [a, b, c, d, e, f] = *mac;
+    format!("{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}")
+}
+
+/// Reverses byte order of a 6-byte MAC address (`GetDeviceInfo.mac` LE ↔ DS4 `HID_UNIQ` BE).
+#[must_use]
+pub const fn reverse_mac(mac: [u8; 6]) -> [u8; 6] {
+    [mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
     pub dev_id: u8,

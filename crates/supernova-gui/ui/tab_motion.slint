@@ -139,7 +139,7 @@ export component TabMotion inherits HorizontalLayout {
         }
 
         Card {
-            vertical-stretch: 0;
+            vertical-stretch: 1;
             Text { text: "Gyro Calibration Note (T4NPro)"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
             Text {
                 text: "GameSir Connect v1.17.12 does not expose software gyro calibration UI for T4NPro (0x0A/0x08 status = 0x01). Place the controller flat on a level surface for hardware rest calibration, or tune Deadzone / Sensitivity on the right.";
@@ -148,21 +148,20 @@ export component TabMotion inherits HorizontalLayout {
                 wrap: word-wrap;
             }
         }
-
-        Rectangle { vertical-stretch: 1; background: transparent; }
     }
 
     // RIGHT COLUMN — Motion Mapping + Response Curve
-    ScrollView {
+    motion-scroll := ScrollView {
         horizontal-stretch: 1.0;
         vertical-stretch: 1;
         min-width: 590px;
         max-width: 680px;
+        content-width: self.visible-width;
 
         VerticalLayout {
+            height: max(self.preferred-height, motion-scroll.visible-height);
             spacing: 12px;
             padding-right: 6px;
-            alignment: start;
 
             Card {
                 vertical-stretch: 0;
@@ -292,8 +291,9 @@ export component TabMotion inherits HorizontalLayout {
             }
 
             Card {
-                vertical-stretch: 0;
+                vertical-stretch: 1;
                 ResponseCurvePanel {
+                    vertical-stretch: 1;
                     curve-image: root.curve-image;
                     curve-type: root.curve-type;
                     curvature: root.curvature;

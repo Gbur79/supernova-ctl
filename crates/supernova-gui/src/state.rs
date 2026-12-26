@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use supernova_core::fleet::FleetRegistry;
 use supernova_core::model::{
     DpadLayout, DpadParam, HsvLed, KEY_ID_RANGE, KEY_L4, KEY_R4, KeyMapping, LightColor, LightMode,
     LightParam, LightZone, LiveState, MACRO_KEYS, MacroStep, MotionCurve, MotionMapping, Percent,
@@ -17,6 +18,7 @@ use supernova_core::protocol::{
     parse_stick_mapping, parse_trigger_param, parse_vibrate_param,
 };
 use supernova_core::snapshot::{BackupFile, BlockDiff, FullStatus, from_hex, to_hex};
+use supernova_core::transport::DiscoveredDevice;
 
 pub const TRAIL_CAP: usize = 128;
 pub const TRAIL_MAX_AGE: Duration = Duration::from_millis(850);
@@ -269,6 +271,11 @@ impl EditableConfig {
             snapshot: BackupFile {
                 format: supernova_core::snapshot::BACKUP_FORMAT.to_owned(),
                 device_type: 3,
+                pad_mac: None,
+                pad_fw: None,
+                dongle_mac: None,
+                dongle_fw: None,
+                alias: None,
                 blocks: BTreeMap::new(),
             },
             key_mappings,
@@ -686,6 +693,7 @@ pub fn list_backup_files(dir: &std::path::Path) -> Vec<BackupEntry> {
 #[derive(Debug)]
 pub enum WorkerCmd {
     Connect,
+    SelectDevice(String),
     SetStreamMode(StateReportMode),
     Reload,
     ApplyKeyMapping(KeyMapping),
@@ -717,6 +725,8 @@ pub enum WorkerCmd {
     SaveBackup(PathBuf),
     PreviewRestore(PathBuf),
     RestoreBackup(PathBuf),
+    SetAllowUnverifiedFw(bool),
+    HotplugChanged,
     Shutdown,
 }
 
@@ -731,6 +741,10 @@ pub enum WorkerEvent {
     Disconnected {
         reason: String,
         hint: String,
+    },
+    FleetChanged {
+        devices: Vec<DiscoveredDevice>,
+        fleet: Box<FleetRegistry>,
     },
     ConfigReloaded(Box<EditableConfig>),
     OpOk {

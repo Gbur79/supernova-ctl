@@ -21,7 +21,7 @@ use std::thread::{self, JoinHandle};
 use supernova_core::ipc::{
     CONNECT_RETRY_WINDOW, IPC_IO_TIMEOUT, IpcCommand, MAX_IPC_CMD_BYTES, REPLY_ERR, REPLY_OK,
     StatusSnapshot, current_euid, encode_status_reply, gui_lock_path, gui_socket_path,
-    parse_ipc_command, read_bounded_frame, send_show_with_retry,
+    parse_ipc_command, read_bounded_frame, send_show_device_with_retry,
 };
 use supernova_core::ops::open_owner_lock_file;
 
@@ -58,18 +58,26 @@ impl Drop for SingleInstanceGuard {
 }
 
 pub fn acquire(
-    on_raise: Arc<dyn Fn() + Send + Sync>,
+    device_selector: Option<&str>,
+    on_raise: Arc<dyn Fn(Option<String>) + Send + Sync>,
     status_snapshot: Arc<Mutex<StatusSnapshot>>,
 ) -> Result<AcquireOutcome, String> {
     let sock_path = gui_socket_path().map_err(|e| e.to_string())?;
     let lock_path = gui_lock_path().map_err(|e| e.to_string())?;
-    acquire_at(&sock_path, &lock_path, on_raise, status_snapshot)
+    acquire_at(
+        &sock_path,
+        &lock_path,
+        device_selector,
+        on_raise,
+        status_snapshot,
+    )
 }
 
 pub fn acquire_at(
     sock_path: &Path,
     lock_path: &Path,
-    on_raise: Arc<dyn Fn() + Send + Sync>,
+    device_selector: Option<&str>,
+    on_raise: Arc<dyn Fn(Option<String>) + Send + Sync>,
     status_snapshot: Arc<Mutex<StatusSnapshot>>,
 ) -> Result<AcquireOutcome, String> {
     let lock_file = open_owner_lock_file(lock_path)
@@ -78,12 +86,14 @@ pub fn acquire_at(
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            send_show_with_retry(sock_path, CONNECT_RETRY_WINDOW).map_err(|e| {
-                format!(
-                    "another supernova-gui holds the lock, but IPC failed on '{}': {e}",
-                    sock_path.display()
-                )
-            })?;
+            send_show_device_with_retry(sock_path, device_selector, CONNECT_RETRY_WINDOW).map_err(
+                |e| {
+                    format!(
+                        "another supernova-gui holds the lock, but IPC failed on '{}': {e}",
+                        sock_path.display()
+                    )
+                },
+            )?;
             return Ok(AcquireOutcome::Forwarded);
         }
         Err(TryLockError::Error(e)) => {
@@ -162,7 +172,11 @@ pub fn acquire_at(
                 }
                 match parse_ipc_command(&frame) {
                     Some(IpcCommand::Show) => {
-                        on_raise();
+                        on_raise(None);
+                        let _ = stream.write_all(REPLY_OK);
+                    }
+                    Some(IpcCommand::ShowDevice(sel)) => {
+                        on_raise(Some(sel));
                         let _ = stream.write_all(REPLY_OK);
                     }
                     Some(IpcCommand::Status) => {
@@ -221,6 +235,8 @@ mod tests {
         let lock = lock_path_for(&sock);
         let raises = Arc::new(AtomicUsize::new(0));
         let raises_cb = Arc::clone(&raises);
+        let seen_devices: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen_devices);
         let snap = StatusSnapshot {
             connected: true,
             demo: false,
@@ -236,14 +252,17 @@ mod tests {
             dirty_ram: true,
             last_saved_epoch_ms: 88,
             updated_at_epoch_ms: 99,
+            ..StatusSnapshot::default()
         };
         let status = Arc::new(Mutex::new(snap.clone()));
 
         let outcome = acquire_at(
             &sock,
             &lock,
-            Arc::new(move || {
+            None,
+            Arc::new(move |sel| {
                 raises_cb.fetch_add(1, Ordering::SeqCst);
+                seen_cb.lock().expect("lock seen").push(sel);
             }),
             Arc::clone(&status),
         )
@@ -256,19 +275,57 @@ mod tests {
         assert!(meta.file_type().is_socket());
         assert_eq!(meta.mode() & 0o777, 0o600);
 
-        let second =
-            acquire_at(&sock, &lock, Arc::new(|| {}), Arc::clone(&status)).expect("secondary");
+        let second = acquire_at(&sock, &lock, None, Arc::new(|_| {}), Arc::clone(&status))
+            .expect("secondary");
         assert!(matches!(second, AcquireOutcome::Forwarded));
         assert_eq!(raises.load(Ordering::SeqCst), 1);
+
+        let third = acquire_at(
+            &sock,
+            &lock,
+            Some("PadAlpha"),
+            Arc::new(|_| {}),
+            Arc::clone(&status),
+        )
+        .expect("secondary with selector");
+        assert!(matches!(third, AcquireOutcome::Forwarded));
+        assert_eq!(raises.load(Ordering::SeqCst), 2);
+
+        let fourth = acquire_at(
+            &sock,
+            &lock,
+            Some("/dev/hidraw5"),
+            Arc::new(|_| {}),
+            Arc::clone(&status),
+        )
+        .expect("secondary with hidraw");
+        assert!(matches!(fourth, AcquireOutcome::Forwarded));
+        assert_eq!(raises.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *seen_devices.lock().expect("lock seen"),
+            vec![
+                None,
+                Some("PadAlpha".to_owned()),
+                Some("/dev/hidraw5".to_owned())
+            ]
+        );
 
         // Read-only STATUS returns exact cached snapshot.
         let got = query_status(&sock).expect("query status");
         assert_eq!(got, snap);
 
-        // Unknown / write-proxy commands fail closed without raising window.
-        let bad = send_raw_command(&sock, b"SAVE\n", MAX_STATUS_BYTES).expect("send bad");
-        assert_eq!(bad, REPLY_ERR);
-        assert_eq!(raises.load(Ordering::SeqCst), 1);
+        // Unknown / write-proxy / malformed SHOW commands fail closed without raising window.
+        for rejected in [
+            b"SAVE\n".as_slice(),
+            b"SHOW ../evil\n".as_slice(),
+            b"SHOW a b\n".as_slice(),
+            b"SHOW /tmp/hidraw1\n".as_slice(),
+            b"SHOW PadAlpha;SAVE\n".as_slice(),
+        ] {
+            let bad = send_raw_command(&sock, rejected, MAX_STATUS_BYTES).expect("send bad");
+            assert_eq!(bad, REPLY_ERR, "expected ERR for {rejected:?}");
+        }
+        assert_eq!(raises.load(Ordering::SeqCst), 3);
 
         let huge_cmd = vec![b'X'; MAX_IPC_CMD_BYTES + 4];
         let mut s = UnixStream::connect(&sock).expect("connect huge");
@@ -292,7 +349,8 @@ mod tests {
         drop(stale);
         assert!(sock.exists());
 
-        let outcome = acquire_at(&sock, &lock, Arc::new(|| {}), status).expect("recover stale");
+        let outcome =
+            acquire_at(&sock, &lock, None, Arc::new(|_| {}), status).expect("recover stale");
         let AcquireOutcome::Primary(guard) = outcome else {
             panic!("expected primary after stale recovery");
         };
@@ -312,14 +370,14 @@ mod tests {
 
         let reg = dir.join("regular.sock");
         fs::write(&reg, b"not a socket").expect("write reg");
-        assert!(acquire_at(&reg, &lock, Arc::new(|| {}), Arc::clone(&status)).is_err());
+        assert!(acquire_at(&reg, &lock, None, Arc::new(|_| {}), Arc::clone(&status)).is_err());
 
         let sym = dir.join("sym.sock");
         std::os::unix::fs::symlink(&reg, &sym).expect("symlink");
-        assert!(acquire_at(&sym, &lock, Arc::new(|| {}), Arc::clone(&status)).is_err());
+        assert!(acquire_at(&sym, &lock, None, Arc::new(|_| {}), Arc::clone(&status)).is_err());
 
         let bad_parent = reg.join("child.sock");
-        let err = acquire_at(&bad_parent, &lock, Arc::new(|| {}), status)
+        let err = acquire_at(&bad_parent, &lock, None, Arc::new(|_| {}), status)
             .err()
             .expect("expected ENOTDIR error");
         assert!(err.contains("failed to stat socket"), "unexpected: {err}");

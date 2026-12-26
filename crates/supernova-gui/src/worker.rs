@@ -9,7 +9,8 @@
 //!   `Arc<Mutex<SharedLiveState>>` and bump monotonic `seq: u64`, pulled by the UI's 60 Hz timer.
 //! - Discrete low-frequency `WorkerEvent`s invoke `wake_ui` so static tabs keep idle CPU at ~0%.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -18,10 +19,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use supernova_core::POLLING_HZ;
 use supernova_core::error::CoreError;
+use supernova_core::fleet::{FirmwareCompat, FleetRegistry, evaluate_fw_compat, resolve_target};
+use supernova_core::hotplug::{
+    DEFAULT_HOTPLUG_DEBOUNCE, HidrawWatcher, HotplugWaitOutcome, HotplugWaker,
+};
 use supernova_core::ipc::{GUI_LOCK_TIMEOUT, StatusSnapshot, is_disconnect_error, now_epoch_ms};
 use supernova_core::model::{ConnectionKind, DeviceInfo, LiveState, StateReportMode};
 use supernova_core::ops::{
-    WriteOptions, clear_macro, default_backup_dir, ensure_super_nova, replace_macro,
+    WriteOptions, clear_macro, default_backup_dir, default_backup_dir_for_mac, replace_macro,
     restore_backup, save_config_page, test_vibrate, update_dpad_param, update_key_mapping,
     update_light_color, update_light_param, update_motion_curve, update_motion_mapping,
     update_stick_curve, update_stick_mapping, update_trigger_param, update_vibrate,
@@ -31,7 +36,9 @@ use supernova_core::safety::AllowedOpcode;
 use supernova_core::snapshot::{
     FullStatus, diff_snapshots, load_backup_json, read_snapshot, read_status, save_backup_json,
 };
-use supernova_core::transport::{HidrawTransport, Link};
+use supernova_core::transport::{
+    DEFAULT_TIMEOUT, DiscoveredDevice, HidrawTransport, Link, discover_devices,
+};
 
 use crate::state::{
     EditableConfig, SharedLiveState, WorkerCmd, WorkerEvent, diagnose_disconnect_hint_at,
@@ -176,6 +183,9 @@ fn clear_status_disconnected(s: &mut StatusSnapshot) {
     s.brightness = None;
     s.vibration_level = None;
     s.dirty_ram = false;
+    s.pad_mac = None;
+    s.alias = None;
+    s.devices.clear();
 }
 
 fn max_grip_vibration(cfg: &EditableConfig) -> u8 {
@@ -197,17 +207,103 @@ pub const fn should_hold_transport(
     lease_active || pulse_active || tx_active
 }
 
+fn check_fw_write_gate(
+    compat: Option<FirmwareCompat>,
+    fw: Option<&str>,
+    allow_unverified: bool,
+) -> Result<(), String> {
+    if let Some(c) = compat
+        && !c.allows_writes_by_default()
+        && !allow_unverified
+    {
+        let ver = fw.unwrap_or("unknown");
+        return Err(format!(
+            "FW {ver} is older than verified V1.1.9; click 'Allow writes' to unlock for this session"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `device_cache` for the active MAC must be invalidated after a transaction
+/// event: every config-mutating write invalidates unconditionally (even when `dirty: false`),
+/// while non-mutating operations (e.g. `TestPulse`, `SaveBackup`) invalidate only if `dirty: true`.
+const fn should_invalidate_cache_after_event(mutates_config: bool, evt: &WorkerEvent) -> bool {
+    mutates_config || matches!(evt, WorkerEvent::OpOk { dirty: true, .. })
+}
+
+/// Returns `true` when the active connected `/dev/hidrawN` still exists in `devs`
+/// (and matches the recorded `usb_phys` when available, guarding against path reuse).
+pub(crate) fn is_active_device_present(
+    active_path: &Path,
+    active_phys: Option<&str>,
+    devs: &[DiscoveredDevice],
+) -> bool {
+    devs.iter().any(|d| {
+        d.hidraw_path == active_path
+            && active_phys.is_none_or(|phys| d.usb_phys.as_deref() == Some(phys))
+    })
+}
+
 /// Handle owned by the UI controller; guarantees orderly `Shutdown` + `join()` on exit/drop.
 pub struct WorkerHandle {
     tx: SyncSender<WorkerCmd>,
     rx: Receiver<WorkerEvent>,
     live: Arc<Mutex<SharedLiveState>>,
     join: Option<JoinHandle<()>>,
+    hotplug_stop: Arc<AtomicBool>,
+    hotplug_waker: Option<HotplugWaker>,
+    hotplug_join: Option<JoinHandle<()>>,
+}
+
+fn spawn_hotplug_watcher(
+    cmd_tx: SyncSender<WorkerCmd>,
+    stop_flag: Arc<AtomicBool>,
+) -> (Option<HotplugWaker>, Option<JoinHandle<()>>) {
+    let watcher = match HidrawWatcher::new() {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("supernova-gui: hotplug watcher unavailable ({err}); manual refresh only");
+            return (None, None);
+        }
+    };
+    let waker = watcher.waker();
+    let join = thread::Builder::new()
+        .name("supernova-hotplug".to_owned())
+        .spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                match watcher.wait_event(Duration::from_secs(60), DEFAULT_HOTPLUG_DEBOUNCE) {
+                    HotplugWaitOutcome::Changed => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            cmd_tx.try_send(WorkerCmd::HotplugChanged)
+                        {
+                            break;
+                        }
+                    }
+                    HotplugWaitOutcome::Woken => break,
+                    HotplugWaitOutcome::Timeout => {}
+                    HotplugWaitOutcome::Error => {
+                        eprintln!("supernova-gui: hotplug watcher stopped after poll error");
+                        break;
+                    }
+                }
+            }
+        });
+    match join {
+        Ok(handle) => (Some(waker), Some(handle)),
+        Err(err) => {
+            eprintln!("supernova-gui: failed to spawn hotplug thread ({err})");
+            (None, None)
+        }
+    }
 }
 
 impl WorkerHandle {
     pub fn spawn(
         demo: bool,
+        initial_device: Option<String>,
         interrupt: &'static AtomicBool,
         status_snapshot: Arc<Mutex<StatusSnapshot>>,
         wake_ui: WakeFn,
@@ -216,6 +312,12 @@ impl WorkerHandle {
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let live = Arc::new(Mutex::new(SharedLiveState::default()));
         let live_clone = Arc::clone(&live);
+        let hotplug_stop = Arc::new(AtomicBool::new(false));
+        let (hotplug_waker, hotplug_join) = if demo {
+            (None, None)
+        } else {
+            spawn_hotplug_watcher(cmd_tx.clone(), Arc::clone(&hotplug_stop))
+        };
 
         let join = thread::Builder::new()
             .name("supernova-io".to_owned())
@@ -228,10 +330,18 @@ impl WorkerHandle {
                     interrupt,
                     wake_ui,
                     demo,
+                    selected_device: initial_device,
+                    active_fw_compat: None,
+                    active_fw_str: None,
+                    active_mac: None,
+                    active_hidraw_path: None,
+                    active_usb_phys: None,
+                    allow_unverified_fw: false,
                     session_connected: false,
                     transport: None,
                     lease: StreamLease::new(),
                     session_backup_done: false,
+                    device_cache: DeviceStateCache::default(),
                     pulse_deadline: None,
                     demo_start: Instant::now(),
                     last_demo_tick: Instant::now(),
@@ -245,6 +355,9 @@ impl WorkerHandle {
             rx: evt_rx,
             live,
             join,
+            hotplug_stop,
+            hotplug_waker,
+            hotplug_join,
         }
     }
 
@@ -266,6 +379,13 @@ impl WorkerHandle {
     }
 
     pub fn shutdown(&mut self) {
+        self.hotplug_stop.store(true, Ordering::Release);
+        if let Some(waker) = self.hotplug_waker.take() {
+            waker.wake();
+        }
+        if let Some(handle) = self.hotplug_join.take() {
+            let _ = handle.join();
+        }
         let _ = self.tx.send(WorkerCmd::Shutdown);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
@@ -279,6 +399,37 @@ impl Drop for WorkerHandle {
     }
 }
 
+#[derive(Clone)]
+struct CachedDeviceState {
+    config: EditableConfig,
+    backup_done: bool,
+}
+
+#[derive(Default)]
+struct DeviceStateCache {
+    entries: HashMap<[u8; 6], CachedDeviceState>,
+}
+
+impl DeviceStateCache {
+    fn get(&self, mac: &[u8; 6]) -> Option<&CachedDeviceState> {
+        if *mac == [0_u8; 6] {
+            return None;
+        }
+        self.entries.get(mac)
+    }
+
+    fn insert(&mut self, mac: [u8; 6], state: CachedDeviceState) {
+        if mac == [0_u8; 6] {
+            return;
+        }
+        self.entries.insert(mac, state);
+    }
+
+    fn invalidate(&mut self, mac: &[u8; 6]) -> bool {
+        self.entries.remove(mac).is_some()
+    }
+}
+
 struct WorkerRunner {
     cmd_rx: Receiver<WorkerCmd>,
     evt_tx: mpsc::Sender<WorkerEvent>,
@@ -287,10 +438,18 @@ struct WorkerRunner {
     interrupt: &'static AtomicBool,
     wake_ui: WakeFn,
     demo: bool,
+    selected_device: Option<String>,
+    active_fw_compat: Option<FirmwareCompat>,
+    active_fw_str: Option<String>,
+    active_mac: Option<[u8; 6]>,
+    active_hidraw_path: Option<PathBuf>,
+    active_usb_phys: Option<String>,
+    allow_unverified_fw: bool,
     session_connected: bool,
     transport: Option<HidrawTransport>,
     lease: StreamLease,
     session_backup_done: bool,
+    device_cache: DeviceStateCache,
     pulse_deadline: Option<Instant>,
     demo_start: Instant,
     last_demo_tick: Instant,
@@ -387,11 +546,30 @@ impl WorkerRunner {
         snap.updated_at_epoch_ms = now_epoch_ms();
     }
 
+    fn open_selected_transport(
+        &mut self,
+    ) -> Result<HidrawTransport, supernova_core::error::CoreError> {
+        let Some(ref sel) = self.selected_device else {
+            return HidrawTransport::open_first_wait(GUI_LOCK_TIMEOUT);
+        };
+        let fleet = FleetRegistry::load_default().unwrap_or_default();
+        let devs = discover_devices()?;
+        let target = match resolve_target(&devs, Some(sel.as_str()), &fleet) {
+            Ok(dev) => dev.clone(),
+            Err(CoreError::DeviceNotFound) if devs.len() == 1 => {
+                self.selected_device = None;
+                devs[0].clone()
+            }
+            Err(err) => return Err(err),
+        };
+        HidrawTransport::open_with_lock_timeout(target, DEFAULT_TIMEOUT, GUI_LOCK_TIMEOUT)
+    }
+
     fn ensure_transport(&mut self) -> Result<(), supernova_core::error::CoreError> {
         if self.transport.is_some() {
             return Ok(());
         }
-        match HidrawTransport::open_first_wait(GUI_LOCK_TIMEOUT) {
+        match self.open_selected_transport() {
             Ok(link) => {
                 self.transport = Some(link);
                 self.update_status_snapshot(|s| s.busy = true);
@@ -414,12 +592,44 @@ impl WorkerRunner {
         }
     }
 
+    fn invalidate_active_cache(&mut self) {
+        if let Some(mac) = self.active_mac {
+            self.device_cache.invalidate(&mac);
+        }
+    }
+
     fn emit_disconnected(&mut self, reason: String) {
         self.session_connected = false;
+        self.active_fw_compat = None;
+        self.active_fw_str = None;
+        self.active_mac = None;
+        self.active_hidraw_path = None;
+        self.active_usb_phys = None;
+        self.allow_unverified_fw = false;
         self.release_transport();
         self.update_status_snapshot(clear_status_disconnected);
         let hint = diagnose_disconnect_hint_at(Path::new("/sys/bus/usb/devices"), &reason);
         self.emit(WorkerEvent::Disconnected { reason, hint });
+    }
+
+    fn handle_hotplug_changed(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Ok(devs) = discover_devices() else {
+            return;
+        };
+        if self.session_connected
+            && let Some(active_path) = self.active_hidraw_path.clone()
+            && !is_active_device_present(&active_path, self.active_usb_phys.as_deref(), &devs)
+        {
+            self.emit_disconnected(format!("Device unplugged ({})", active_path.display()));
+        }
+        let fleet = FleetRegistry::load_default().unwrap_or_default();
+        self.emit(WorkerEvent::FleetChanged {
+            devices: devs,
+            fleet: Box::new(fleet),
+        });
     }
 
     fn emit_err(&self, msg: impl Into<String>) {
@@ -530,10 +740,39 @@ impl WorkerRunner {
         self.release_transport();
     }
 
+    fn with_paused_stream_for_write<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, TxError>,
+    {
+        self.with_paused_stream_for_write_inner(true, f);
+    }
+
+    fn with_paused_stream_for_write_inner<F>(&mut self, mutates_config: bool, f: F)
+    where
+        F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, TxError>,
+    {
+        if let Err(msg) = check_fw_write_gate(
+            self.active_fw_compat,
+            self.active_fw_str.as_deref(),
+            self.allow_unverified_fw,
+        ) {
+            self.emit_err(msg);
+            return;
+        }
+        self.with_paused_stream_inner(mutates_config, f);
+    }
+
     /// Runs a config transaction with `0x0A/0x02 = Off` enforced by `StreamLease`,
     /// acquires `HidLock` on demand if idle, restores streaming if still desired,
     /// and releases `Transport` / `HidLock` again when returning to idle.
     fn with_paused_stream<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, TxError>,
+    {
+        self.with_paused_stream_inner(false, f);
+    }
+
+    fn with_paused_stream_inner<F>(&mut self, mutates_config: bool, f: F)
     where
         F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, TxError>,
     {
@@ -566,10 +805,18 @@ impl WorkerRunner {
                 if matches!(evt, WorkerEvent::OpOk { dirty: true, .. }) {
                     self.update_status_snapshot(|s| s.dirty_ram = true);
                 }
+                if should_invalidate_cache_after_event(mutates_config, &evt) {
+                    self.invalidate_active_cache();
+                }
                 self.emit(evt);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if mutates_config {
+                    self.invalidate_active_cache();
+                }
+            }
             Err(TxError::Disconnected(msg)) => {
+                self.invalidate_active_cache();
                 let _ = self.lease.end_tx();
                 if let Ok(mut live) = self.live.lock() {
                     live.mark_stream_off();
@@ -577,7 +824,10 @@ impl WorkerRunner {
                 self.emit_disconnected(msg);
                 return;
             }
-            Err(TxError::Other(msg)) => self.emit_err(msg),
+            Err(TxError::Other(msg)) => {
+                self.invalidate_active_cache();
+                self.emit_err(msg);
+            }
         }
         if let Some(restore) = self.lease.end_tx()
             && self.transport.is_some()
@@ -659,20 +909,22 @@ impl WorkerRunner {
             self.apply_hw_stream(off);
         }
         self.session_connected = false;
+        self.active_fw_compat = None;
+        self.active_fw_str = None;
+        self.active_mac = None;
+        self.active_hidraw_path = None;
+        self.active_usb_phys = None;
+        self.allow_unverified_fw = false;
         self.release_transport();
         self.session_backup_done = false;
 
-        match HidrawTransport::open_first_wait(GUI_LOCK_TIMEOUT) {
+        match self.open_selected_transport() {
             Ok(mut link) => {
-                if let Err(err) = ensure_super_nova(&mut link) {
-                    self.emit_disconnected(format!("Device guard rejected hardware: {err}"));
-                    let _ = self.lease.end_tx();
-                    return;
-                }
                 let _ = link.request(
                     AllowedOpcode::SetGamepadStateReport,
                     &[StateReportMode::Off as u8],
                 );
+                // `read_status` calls `GetDeviceInfo` -> `parse_device_info` -> `assert_is_super_nova`.
                 let status = match read_status(&mut link) {
                     Ok(s) => s,
                     Err(err) => {
@@ -681,24 +933,56 @@ impl WorkerRunner {
                         return;
                     }
                 };
-                let snap = match read_snapshot(&mut link, true) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        self.emit_disconnected(format!("Failed to read config snapshot: {err}"));
-                        let _ = self.lease.end_tx();
-                        return;
-                    }
+                let mac = status.device_info.mac;
+                let (cfg, backup_done) = if let Some(cached) = self.device_cache.get(&mac) {
+                    (cached.config.clone(), cached.backup_done)
+                } else {
+                    let snap = match read_snapshot(&mut link, true) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            self.emit_disconnected(format!(
+                                "Failed to read config snapshot: {err}"
+                            ));
+                            let _ = self.lease.end_tx();
+                            return;
+                        }
+                    };
+                    let cfg = match EditableConfig::from_backup(&snap) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            self.emit_disconnected(format!(
+                                "Failed to parse config snapshot: {err}"
+                            ));
+                            let _ = self.lease.end_tx();
+                            return;
+                        }
+                    };
+                    self.device_cache.insert(
+                        mac,
+                        CachedDeviceState {
+                            config: cfg.clone(),
+                            backup_done: false,
+                        },
+                    );
+                    (cfg, false)
                 };
-                let cfg = match EditableConfig::from_backup(&snap) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        self.emit_disconnected(format!("Failed to parse config snapshot: {err}"));
-                        let _ = self.lease.end_tx();
-                        return;
-                    }
-                };
+                let fw_compat = evaluate_fw_compat(&status.device_info);
+                let fw_str = status.device_info.firmware_string();
+                let active_path = link.device().hidraw_path.clone();
+                let active_phys = link.device().usb_phys.clone();
                 self.transport = Some(link);
+                self.active_fw_compat = Some(fw_compat);
+                self.active_fw_str = Some(fw_str);
+                self.active_mac = Some(mac);
+                self.active_hidraw_path = Some(active_path);
+                self.active_usb_phys = active_phys;
+                self.session_backup_done = backup_done;
+                self.allow_unverified_fw = false;
                 self.session_connected = true;
+                let fleet = FleetRegistry::load_default().unwrap_or_default();
+                let alias = fleet
+                    .find_by_controller_mac(status.device_info.mac)
+                    .map(|e| e.alias.clone());
                 self.update_status_snapshot(|s| {
                     s.connected = true;
                     s.demo = false;
@@ -712,6 +996,14 @@ impl WorkerRunner {
                     s.brightness = Some(cfg.light_param.brightness.get());
                     s.vibration_level = Some(max_grip_vibration(&cfg));
                     s.dirty_ram = false;
+                    s.pad_mac = Some(status.device_info.mac_string());
+                    s.alias = alias;
+                    s.devices.clear();
+                });
+                let discovered = discover_devices().unwrap_or_default();
+                self.emit(WorkerEvent::FleetChanged {
+                    devices: discovered,
+                    fleet: Box::new(fleet),
                 });
                 self.emit(WorkerEvent::Connected {
                     status,
@@ -743,7 +1035,12 @@ impl WorkerRunner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let path = default_backup_dir().join(format!("gui-session-{ts}.json"));
+        let dir = snap
+            .pad_mac
+            .as_deref()
+            .and_then(|s| supernova_core::fleet::parse_mac_str(s).ok())
+            .map_or_else(default_backup_dir, default_backup_dir_for_mac);
+        let path = dir.join(format!("gui-session-{ts}.json"));
         save_backup_json(&path, &snap)
             .map_err(|e| TxError::Other(format!("auto-backup write: {e}")))?;
         *session_backup_done = true;
@@ -760,6 +1057,22 @@ impl WorkerRunner {
     fn handle_cmd(&mut self, cmd: WorkerCmd) {
         match cmd {
             WorkerCmd::Connect => self.handle_connect(),
+            WorkerCmd::SelectDevice(sel) => {
+                self.selected_device = Some(sel);
+                self.allow_unverified_fw = false;
+                self.handle_connect();
+            }
+            WorkerCmd::SetAllowUnverifiedFw(allow) => {
+                self.allow_unverified_fw = allow;
+                self.emit(WorkerEvent::OpOk {
+                    message: if allow {
+                        "Writes unlocked for unverified FW (this session only)".to_owned()
+                    } else {
+                        "Writes locked for unverified FW".to_owned()
+                    },
+                    dirty: false,
+                });
+            }
             WorkerCmd::SetStreamMode(mode) => {
                 let target = LiveStreamMode::from(mode);
                 if let Some(next) = self.lease.set_desired(target) {
@@ -777,6 +1090,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
+                self.invalidate_active_cache();
                 let mut new_cfg = None;
                 self.with_paused_stream(|link, _| {
                     let snap = read_snapshot(link, true).map_err(|e| tx_err("Reload failed", e))?;
@@ -785,6 +1099,15 @@ impl WorkerRunner {
                     Ok(Some(WorkerEvent::ConfigReloaded(Box::new(cfg))))
                 });
                 if let Some(cfg) = new_cfg.as_ref() {
+                    if let Some(mac) = self.active_mac {
+                        self.device_cache.insert(
+                            mac,
+                            CachedDeviceState {
+                                config: cfg.clone(),
+                                backup_done: self.session_backup_done,
+                            },
+                        );
+                    }
                     self.sync_status_from_config(cfg, Some(false));
                 }
             }
@@ -796,7 +1119,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_key_mapping(link, km.source_key, Self::write_opts(), |dst| {
                         dst.toggle = km.toggle;
@@ -827,7 +1150,7 @@ impl WorkerRunner {
                     return;
                 }
                 let mut applied_layout = None;
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_dpad_param(link, Self::write_opts(), |dst| {
                         dst.dpad_type = dp.dpad_type;
@@ -863,7 +1186,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     replace_macro(link, key, &steps, Self::write_opts())
                         .map_err(|e| tx_err("Macro replace failed", e))?;
@@ -881,7 +1204,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let rep = clear_macro(link, key, false, Self::write_opts())
                         .map_err(|e| tx_err("Clear macro failed", e))?;
@@ -903,7 +1226,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let c_res = update_stick_curve(link, curve.stick, Self::write_opts(), |dst| {
                         dst.shape = curve.shape;
@@ -948,7 +1271,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_trigger_param(link, tp.trigger, Self::write_opts(), |dst| {
                         dst.hair_mode = tp.hair_mode;
@@ -975,7 +1298,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let c_res = update_motion_curve(link, Self::write_opts(), |dst| {
                         dst.axis_ratio = curve.axis_ratio;
@@ -1015,7 +1338,7 @@ impl WorkerRunner {
                     return;
                 }
                 let mut applied_vib = None;
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_vibrate(link, Self::write_opts(), |dst| {
                         *dst = vib;
@@ -1049,7 +1372,7 @@ impl WorkerRunner {
                 // until `stop_pulse()` sends 0/0/0/0 (zero unlock/relock bounce).
                 self.pulse_deadline = Some(Instant::now() + TEST_PULSE_DURATION);
                 let mut armed = false;
-                self.with_paused_stream(|link, _| {
+                self.with_paused_stream_for_write_inner(false, |link, _| {
                     test_vibrate(link, left, right, 0, 0)
                         .map_err(|e| tx_err("Test pulse failed", e))?;
                     armed = true;
@@ -1072,7 +1395,7 @@ impl WorkerRunner {
                     return;
                 }
                 let mut applied_lp = None;
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_light_param(link, Self::write_opts(), |dst| {
                         *dst = lp;
@@ -1101,7 +1424,7 @@ impl WorkerRunner {
                     });
                     return;
                 }
-                self.with_paused_stream(|link, backed_up| {
+                self.with_paused_stream_for_write(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_light_color(link, lc.zone, Self::write_opts(), |dst| {
                         dst.leds = lc.leds;
@@ -1123,7 +1446,7 @@ impl WorkerRunner {
                     return;
                 }
                 let mut saved_ok = false;
-                self.with_paused_stream(|link, _| {
+                self.with_paused_stream_for_write(|link, _| {
                     save_config_page(link).map_err(|e| tx_err("SaveConfigPage failed", e))?;
                     saved_ok = true;
                     Ok(Some(WorkerEvent::SavedToPad))
@@ -1164,8 +1487,9 @@ impl WorkerRunner {
                     });
                     return;
                 }
+                self.invalidate_active_cache();
                 let mut restored_cfg = None;
-                self.with_paused_stream(|link, _| {
+                self.with_paused_stream_for_write(|link, _| {
                     let target = load_backup_json(&path)
                         .map_err(|e| TxError::Other(format!("Load backup failed: {e}")))?;
                     let opts = WriteOptions {
@@ -1189,6 +1513,15 @@ impl WorkerRunner {
                     }))
                 });
                 if let Some(cfg) = restored_cfg.as_ref() {
+                    if let Some(mac) = self.active_mac {
+                        self.device_cache.insert(
+                            mac,
+                            CachedDeviceState {
+                                config: cfg.clone(),
+                                backup_done: self.session_backup_done,
+                            },
+                        );
+                    }
                     self.sync_status_from_config(cfg, Some(false));
                     let saved_at = now_epoch_ms();
                     self.update_status_snapshot(|s| {
@@ -1196,6 +1529,7 @@ impl WorkerRunner {
                     });
                 }
             }
+            WorkerCmd::HotplugChanged => self.handle_hotplug_changed(),
             WorkerCmd::Shutdown => {}
         }
     }
@@ -1434,6 +1768,7 @@ mod tests {
             dirty_ram: true,
             last_saved_epoch_ms: 5000,
             updated_at_epoch_ms: 6000,
+            ..StatusSnapshot::default()
         };
         clear_status_disconnected(&mut snap);
         assert!(!snap.connected);
@@ -1448,5 +1783,155 @@ mod tests {
         assert_eq!(snap.vibration_level, None);
         assert!(!snap.dirty_ram);
         assert_eq!(snap.last_saved_epoch_ms, 5000);
+    }
+
+    #[test]
+    fn check_fw_write_gate_blocks_unverified_until_unlocked() {
+        assert!(check_fw_write_gate(None, None, false).is_ok());
+        assert!(
+            check_fw_write_gate(Some(FirmwareCompat::FullVerified), Some("V1.2.4"), false).is_ok()
+        );
+        assert!(
+            check_fw_write_gate(Some(FirmwareCompat::ReadVerified), Some("V1.1.9"), false).is_ok()
+        );
+        let err = check_fw_write_gate(Some(FirmwareCompat::UnverifiedOlder), Some("V1.1.8"), false)
+            .expect_err("must block unverified FW by default");
+        assert!(err.contains("V1.1.8"));
+        assert!(err.contains("Allow writes"));
+        assert!(
+            check_fw_write_gate(Some(FirmwareCompat::UnverifiedOlder), Some("V1.1.8"), true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn device_state_cache_hit_miss_and_invalidation() {
+        let mut cache = DeviceStateCache::default();
+        let mac_zero = [0_u8; 6];
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        assert!(cache.get(&mac_a).is_none());
+
+        // All-zero MAC is rejected fail-closed to prevent cross-controller aliasing.
+        cache.insert(
+            mac_zero,
+            CachedDeviceState {
+                config: EditableConfig::demo_default(),
+                backup_done: true,
+            },
+        );
+        assert!(cache.get(&mac_zero).is_none());
+        assert!(!cache.invalidate(&mac_zero));
+
+        cache.insert(
+            mac_a,
+            CachedDeviceState {
+                config: EditableConfig::demo_default(),
+                backup_done: true,
+            },
+        );
+        assert!(cache.get(&mac_a).is_some_and(|c| c.backup_done));
+        assert!(cache.get(&mac_b).is_none());
+        assert!(!cache.invalidate(&mac_b));
+        assert!(cache.invalidate(&mac_a));
+        assert!(cache.get(&mac_a).is_none());
+    }
+
+    #[test]
+    fn cache_invalidation_covers_mutating_writes_even_when_not_dirty() {
+        let dirty_ok = WorkerEvent::OpOk {
+            message: "changed".to_owned(),
+            dirty: true,
+        };
+        let clean_ok = WorkerEvent::OpOk {
+            message: "unchanged".to_owned(),
+            dirty: false,
+        };
+        assert!(should_invalidate_cache_after_event(true, &clean_ok));
+        assert!(should_invalidate_cache_after_event(true, &dirty_ok));
+        assert!(should_invalidate_cache_after_event(
+            true,
+            &WorkerEvent::SavedToPad
+        ));
+        assert!(!should_invalidate_cache_after_event(false, &clean_ok));
+        assert!(should_invalidate_cache_after_event(false, &dirty_ok));
+        assert!(!should_invalidate_cache_after_event(
+            false,
+            &WorkerEvent::SavedToPad
+        ));
+        assert!(!should_invalidate_cache_after_event(
+            false,
+            &WorkerEvent::BackupSaved(std::path::PathBuf::from("/tmp/b.json"))
+        ));
+
+        let mut cache = DeviceStateCache::default();
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x09];
+        cache.insert(
+            mac,
+            CachedDeviceState {
+                config: EditableConfig::demo_default(),
+                backup_done: true,
+            },
+        );
+        if should_invalidate_cache_after_event(false, &clean_ok) {
+            cache.invalidate(&mac);
+        }
+        assert!(
+            cache.get(&mac).is_some(),
+            "non-mutating TestPulse (dirty: false) must preserve cache"
+        );
+        if should_invalidate_cache_after_event(true, &clean_ok) {
+            cache.invalidate(&mac);
+        }
+        assert!(
+            cache.get(&mac).is_none(),
+            "mutating write (dirty: false) must invalidate cache"
+        );
+    }
+
+    #[test]
+    fn active_device_presence_checks_path_and_phys() {
+        let dev0 = DiscoveredDevice {
+            hidraw_path: PathBuf::from("/dev/hidraw0"),
+            pid: supernova_core::PID_WIRED,
+            kind: ConnectionKind::WiredUsbC,
+            usb_serial: None,
+            usb_phys: Some("usb-0000:00:14.0-1/input3".to_owned()),
+        };
+        let dev1 = DiscoveredDevice {
+            hidraw_path: PathBuf::from("/dev/hidraw1"),
+            pid: supernova_core::PID_DONGLE,
+            kind: ConnectionKind::Dongle24Ghz,
+            usb_serial: None,
+            usb_phys: Some("usb-0000:00:14.0-2/input3".to_owned()),
+        };
+        let devs = [dev0, dev1];
+
+        assert!(is_active_device_present(
+            Path::new("/dev/hidraw0"),
+            Some("usb-0000:00:14.0-1/input3"),
+            &devs
+        ));
+        assert!(is_active_device_present(
+            Path::new("/dev/hidraw1"),
+            None,
+            &devs
+        ));
+        // Path reused by a different physical port must be treated as disconnected.
+        assert!(!is_active_device_present(
+            Path::new("/dev/hidraw0"),
+            Some("usb-0000:00:14.0-9/input3"),
+            &devs
+        ));
+        assert!(!is_active_device_present(
+            Path::new("/dev/hidraw2"),
+            None,
+            &devs
+        ));
+        assert!(!is_active_device_present(
+            Path::new("/dev/hidraw0"),
+            None,
+            &[]
+        ));
     }
 }
