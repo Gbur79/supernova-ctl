@@ -276,7 +276,11 @@ pub struct StatusSnapshot {
     pub dongle_fw: Option<String>,
     pub layout: Option<DpadLayout>,
     pub brightness: Option<u8>,
+    #[serde(default)]
+    pub vibration_level: Option<u8>,
     pub dirty_ram: bool,
+    #[serde(default)]
+    pub last_saved_epoch_ms: u64,
     pub updated_at_epoch_ms: u64,
 }
 
@@ -429,6 +433,24 @@ pub fn query_status(sock_path: &Path) -> Result<StatusSnapshot, CoreError> {
     decode_status_reply(&reply)
 }
 
+/// Returns `true` when `err` indicates the controller/dongle disconnected or went away.
+#[must_use]
+pub fn is_disconnect_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::DeviceNotFound => true,
+        CoreError::Io { source, .. } => {
+            matches!(
+                source.kind(),
+                ErrorKind::NotFound | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+            ) || matches!(
+                source.raw_os_error(),
+                Some(libc::ENODEV | libc::ENXIO | libc::EIO | libc::ESHUTDOWN)
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Passive read-only diagnosis state for `/sys` + `/dev/hidraw*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceAccessState {
@@ -459,6 +481,8 @@ pub enum HidrawAccess {
     PermissionDenied,
     /// Node disappeared mid-hotplug (`ENOENT`, `ENODEV`, `ENXIO`); must not be misreported as udev denial.
     Missing,
+    /// Non-permission, non-hotplug error (`ELOOP`, `EBUSY`, `EMFILE`, `EIO`, etc.).
+    Unavailable,
 }
 
 fn classify_hidraw_open_error(err: &io::Error) -> HidrawAccess {
@@ -466,9 +490,84 @@ fn classify_hidraw_open_error(err: &io::Error) -> HidrawAccess {
         || matches!(err.raw_os_error(), Some(libc::ENODEV) | Some(libc::ENXIO))
     {
         HidrawAccess::Missing
-    } else {
+    } else if err.kind() == ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
+    {
         HidrawAccess::PermissionDenied
+    } else {
+        HidrawAccess::Unavailable
     }
+}
+
+/// Summary of relevant GameSir / alternate-mode USB devices visible under `/sys/bus/usb/devices`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsbPresence {
+    pub has_wired: bool,
+    pub has_dongle: bool,
+    pub has_ds4: bool,
+    pub has_switch: bool,
+}
+
+impl UsbPresence {
+    #[must_use]
+    pub const fn has_supernova(&self) -> bool {
+        self.has_wired || self.has_dongle
+    }
+}
+
+/// Scans a sysfs USB device directory for Super Nova XInput, DS4, and Switch Pro VID/PIDs.
+#[must_use]
+pub fn scan_usb_presence_at(usb_sysfs: &Path) -> UsbPresence {
+    let mut found = UsbPresence::default();
+    let Ok(entries) = fs::read_dir(usb_sysfs) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(vid_raw) = fs::read_to_string(p.join("idVendor")) else {
+            continue;
+        };
+        let Ok(pid_raw) = fs::read_to_string(p.join("idProduct")) else {
+            continue;
+        };
+        let Ok(vid) = u16::from_str_radix(vid_raw.trim(), 16) else {
+            continue;
+        };
+        let Ok(pid) = u16::from_str_radix(pid_raw.trim(), 16) else {
+            continue;
+        };
+        if vid == VENDOR_ID && pid == PID_WIRED {
+            found.has_wired = true;
+        } else if vid == VENDOR_ID && pid == PID_DONGLE {
+            found.has_dongle = true;
+        } else if vid == DS4_VID && pid == DS4_PID {
+            found.has_ds4 = true;
+        } else if vid == SWITCH_PRO_VID && pid == SWITCH_PRO_PID {
+            found.has_switch = true;
+        }
+    }
+    found
+}
+
+/// Builds the canonical `(mode_hint, message)` pair when DS4/Switch Pro mode is detected.
+#[must_use]
+pub fn format_wrong_mode_hint(presence: UsbPresence) -> Option<(String, String)> {
+    if presence.has_supernova() || (!presence.has_ds4 && !presence.has_switch) {
+        return None;
+    }
+    let mode_hint = if presence.has_ds4 && presence.has_switch {
+        format!(
+            "DS4 ({DS4_VID:04x}:{DS4_PID:04x}) / Switch Pro ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x})"
+        )
+    } else if presence.has_ds4 {
+        format!("DS4 ({DS4_VID:04x}:{DS4_PID:04x})")
+    } else {
+        format!("Switch Pro ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x})")
+    };
+    let message = format!(
+        "Detected {mode_hint} without Super Nova XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x}). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode."
+    );
+    Some((mode_hint, message))
 }
 
 fn probe_hidraw_access_nofollow(path: &Path) -> HidrawAccess {
@@ -535,6 +634,7 @@ pub fn diagnose_device_access_probe(
 ) -> DeviceAccessDiagnosis {
     let mut ready_paths = Vec::new();
     let mut denied_paths = Vec::new();
+    let mut unavailable_paths = Vec::new();
 
     if let Ok(entries) = fs::read_dir(hidraw_sysfs) {
         for entry in entries.flatten() {
@@ -567,41 +667,17 @@ pub fn diagnose_device_access_probe(
                 HidrawAccess::Ready => ready_paths.push(dev_path),
                 HidrawAccess::PermissionDenied => denied_paths.push(dev_path),
                 HidrawAccess::Missing => {}
+                HidrawAccess::Unavailable => unavailable_paths.push(dev_path),
             }
         }
     }
 
     ready_paths.sort();
     denied_paths.sort();
+    unavailable_paths.sort();
 
-    let mut has_supernova_usb = false;
-    let mut has_ds4 = false;
-    let mut has_switch = false;
-
-    if let Ok(entries) = fs::read_dir(usb_sysfs) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(vid_raw) = fs::read_to_string(p.join("idVendor")) else {
-                continue;
-            };
-            let Ok(pid_raw) = fs::read_to_string(p.join("idProduct")) else {
-                continue;
-            };
-            let Ok(vid) = u16::from_str_radix(vid_raw.trim(), 16) else {
-                continue;
-            };
-            let Ok(pid) = u16::from_str_radix(pid_raw.trim(), 16) else {
-                continue;
-            };
-            if vid == VENDOR_ID && (pid == PID_WIRED || pid == PID_DONGLE) {
-                has_supernova_usb = true;
-            } else if vid == DS4_VID && pid == DS4_PID {
-                has_ds4 = true;
-            } else if vid == SWITCH_PRO_VID && pid == SWITCH_PRO_PID {
-                has_switch = true;
-            }
-        }
-    }
+    let presence = scan_usb_presence_at(usb_sysfs);
+    let has_supernova_usb = presence.has_supernova();
 
     if !ready_paths.is_empty() {
         return DeviceAccessDiagnosis {
@@ -630,20 +706,24 @@ pub fn diagnose_device_access_probe(
         };
     }
 
-    if !has_supernova_usb && (has_ds4 || has_switch) {
-        let mode_hint = if has_ds4 && has_switch {
-            "DS4 (054c:09cc) / Switch Pro (057e:2009)"
-        } else if has_ds4 {
-            "DS4 (054c:09cc)"
-        } else {
-            "Switch Pro (057e:2009)"
+    if !unavailable_paths.is_empty() {
+        return DeviceAccessDiagnosis {
+            state: DeviceAccessState::NotFound,
+            hint: format!(
+                "Matching Super Nova hidraw node(s) ({}) could not be opened (busy, symlink, or I/O error).",
+                unavailable_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         };
-        let message = format!(
-            "Detected {mode_hint} without Super Nova XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x}). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode."
-        );
+    }
+
+    if let Some((mode_hint, message)) = format_wrong_mode_hint(presence) {
         return DeviceAccessDiagnosis {
             state: DeviceAccessState::WrongModeHint {
-                mode_hint: mode_hint.to_owned(),
+                mode_hint,
                 message: message.clone(),
             },
             hint: message,
@@ -895,7 +975,9 @@ mod tests {
             dongle_fw: Some("0250917A".to_owned()),
             layout: Some(DpadLayout::AbxyXbox),
             brightness: Some(80),
+            vibration_level: Some(75),
             dirty_ram: true,
+            last_saved_epoch_ms: 12000,
             updated_at_epoch_ms: 12345,
         };
         let encoded = encode_status_reply(&snap).expect("encode");
@@ -936,6 +1018,12 @@ mod tests {
         assert!(decode_status_reply(REPLY_ERR).is_err());
         assert!(decode_status_reply(b"{broken").is_err());
         assert!(decode_status_reply(&[b' '; MAX_STATUS_BYTES + 1]).is_err());
+
+        // Backwards compatibility: legacy STATUS JSON without vibration_level / last_saved_epoch_ms.
+        let legacy = br#"{"connected":true,"demo":false,"busy":false,"connection":"Dongle24Ghz","battery_percent":50,"charging":false,"pad_fw":"V1.2.4","dongle_fw":null,"layout":"AbxyXbox","brightness":80,"dirty_ram":false,"updated_at_epoch_ms":1}"#;
+        let legacy_snap = decode_status_reply(legacy).expect("legacy status decode");
+        assert_eq!(legacy_snap.vibration_level, None);
+        assert_eq!(legacy_snap.last_saved_epoch_ms, 0);
 
         let mut cur = io::Cursor::new(vec![b'z'; 10]);
         assert!(read_bounded_frame(&mut cur, 9).is_err());
@@ -1033,6 +1121,8 @@ mod tests {
             d_ds4.state,
             DeviceAccessState::WrongModeHint { .. }
         ));
+        assert!(d_ds4.hint.contains("DS4"));
+        assert!(!d_ds4.hint.contains("Switch Pro"));
         assert!(d_ds4.hint.contains("View (-) + Menu (+)"));
         assert!(d_ds4.hint.contains("2–3 s"));
 
@@ -1045,6 +1135,7 @@ mod tests {
             DeviceAccessState::WrongModeHint { .. }
         ));
         assert!(d_sw.hint.contains("Switch Pro"));
+        assert!(!d_sw.hint.contains("DS4"));
 
         // Super Nova hidraw present, RW denied -> PermissionDenied ("udev rule needed").
         write_hidraw_fixture(&hid_sys, "hidraw7", VENDOR_ID, PID_DONGLE, 1);
@@ -1082,6 +1173,46 @@ mod tests {
             classify_hidraw_open_error(&io::Error::new(ErrorKind::PermissionDenied, "denied")),
             HidrawAccess::PermissionDenied
         );
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::from_raw_os_error(libc::EPERM)),
+            HidrawAccess::PermissionDenied
+        );
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::from_raw_os_error(libc::ELOOP)),
+            HidrawAccess::Unavailable
+        );
+        assert_eq!(
+            classify_hidraw_open_error(&io::Error::from_raw_os_error(libc::EBUSY)),
+            HidrawAccess::Unavailable
+        );
+        assert!(is_disconnect_error(&CoreError::DeviceNotFound));
+        for raw in [libc::ENODEV, libc::ENXIO, libc::EIO, libc::ESHUTDOWN] {
+            assert!(is_disconnect_error(&CoreError::Io {
+                context: "write".to_owned(),
+                source: io::Error::from_raw_os_error(raw),
+            }));
+        }
+        assert!(is_disconnect_error(&CoreError::Io {
+            context: "write".to_owned(),
+            source: io::Error::from(ErrorKind::BrokenPipe),
+        }));
+        assert!(is_disconnect_error(&CoreError::Io {
+            context: "read".to_owned(),
+            source: io::Error::from(ErrorKind::UnexpectedEof),
+        }));
+        assert!(!is_disconnect_error(&CoreError::DeviceBusy {
+            waited_ms: 0
+        }));
+        assert!(!is_disconnect_error(&CoreError::Io {
+            context: "open".to_owned(),
+            source: io::Error::from(ErrorKind::PermissionDenied),
+        }));
+        let d_unavail = diagnose_device_access_probe(&hid_sys, &usb_sys, &dev_root, |_| {
+            HidrawAccess::Unavailable
+        });
+        assert_eq!(d_unavail.state, DeviceAccessState::NotFound);
+        assert!(d_unavail.hint.contains("could not be opened"));
+        assert!(!d_unavail.hint.contains("udev rule needed"));
         let d_vanished =
             diagnose_device_access_probe(&hid_sys, &usb_sys, &dev_root, |_| HidrawAccess::Missing);
         assert!(
@@ -1090,6 +1221,93 @@ mod tests {
             d_vanished.state
         );
         assert!(!d_vanished.hint.contains("udev rule needed"));
+
+        // Direct unit test for scan_usb_presence_at and format_wrong_mode_hint (including decoys and both alt modes).
+        let usb_mix = dir.join("usb_mix");
+        fs::create_dir_all(&usb_mix).expect("mkdir usb_mix");
+        for (name, vid, pid) in [
+            ("wired", "3537", "100e"),
+            ("dongle", "3537", "103e"),
+            ("ds4", "054c", "09cc"),
+            ("switch", "057e", "2009"),
+            ("decoy_vid", "1234", "100e"),
+            ("decoy_pid", "3537", "9999"),
+        ] {
+            let p = usb_mix.join(name);
+            fs::create_dir_all(&p).expect("mkdir dev");
+            fs::write(p.join("idVendor"), format!("{vid}\n")).expect("vid");
+            fs::write(p.join("idProduct"), format!("{pid}\n")).expect("pid");
+        }
+        let mixed = scan_usb_presence_at(&usb_mix);
+        assert_eq!(
+            mixed,
+            UsbPresence {
+                has_wired: true,
+                has_dongle: true,
+                has_ds4: true,
+                has_switch: true,
+            }
+        );
+        assert_eq!(format_wrong_mode_hint(mixed), None);
+
+        // Decoys alone must match nothing.
+        let usb_decoy = dir.join("usb_decoy");
+        fs::create_dir_all(&usb_decoy).expect("mkdir usb_decoy");
+        for (name, vid, pid) in [
+            ("bad_vid_wired", "1234", "100e"),
+            ("bad_pid_sn", "3537", "9999"),
+            ("bad_vid_ds4", "1234", "09cc"),
+            ("bad_pid_ds4", "054c", "9999"),
+            ("bad_vid_sw", "1234", "2009"),
+            ("bad_pid_sw", "057e", "9999"),
+        ] {
+            let p = usb_decoy.join(name);
+            fs::create_dir_all(&p).expect("mkdir decoy");
+            fs::write(p.join("idVendor"), format!("{vid}\n")).expect("vid");
+            fs::write(p.join("idProduct"), format!("{pid}\n")).expect("pid");
+        }
+        assert_eq!(scan_usb_presence_at(&usb_decoy), UsbPresence::default());
+
+        // Single-device checks ensure wired and dongle flags are distinct.
+        let usb_one = dir.join("usb_one");
+        let p_one = usb_one.join("dev");
+        fs::create_dir_all(&p_one).expect("mkdir one");
+        fs::write(p_one.join("idVendor"), "3537\n").expect("vid");
+        fs::write(p_one.join("idProduct"), "100e\n").expect("pid");
+        let only_wired = scan_usb_presence_at(&usb_one);
+        assert!(only_wired.has_wired && !only_wired.has_dongle);
+        assert!(!only_wired.has_ds4 && !only_wired.has_switch);
+        fs::write(p_one.join("idProduct"), "103e\n").expect("pid");
+        let only_dongle = scan_usb_presence_at(&usb_one);
+        assert!(!only_dongle.has_wired && only_dongle.has_dongle);
+        assert!(!only_dongle.has_ds4 && !only_dongle.has_switch);
+
+        let both_alt = UsbPresence {
+            has_wired: false,
+            has_dongle: false,
+            has_ds4: true,
+            has_switch: true,
+        };
+        let (mode_both, msg_both) = format_wrong_mode_hint(both_alt).expect("both alt hint");
+        assert_eq!(mode_both, "DS4 (054c:09cc) / Switch Pro (057e:2009)");
+        assert!(msg_both.contains(&mode_both));
+        assert!(msg_both.contains("View (-) + Menu (+)"));
+
+        let ds4_only = UsbPresence {
+            has_ds4: true,
+            ..UsbPresence::default()
+        };
+        let (mode_ds4, msg_ds4) = format_wrong_mode_hint(ds4_only).expect("ds4 hint");
+        assert_eq!(mode_ds4, "DS4 (054c:09cc)");
+        assert!(msg_ds4.contains(&mode_ds4));
+
+        let switch_only = UsbPresence {
+            has_switch: true,
+            ..UsbPresence::default()
+        };
+        let (mode_sw, msg_sw) = format_wrong_mode_hint(switch_only).expect("switch hint");
+        assert_eq!(mode_sw, "Switch Pro (057e:2009)");
+        assert!(msg_sw.contains(&mode_sw));
 
         let _ = fs::remove_dir_all(&dir);
     }

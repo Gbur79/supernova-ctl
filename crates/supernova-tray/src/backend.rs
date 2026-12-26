@@ -107,6 +107,8 @@ impl PollPort for LivePollPort<'_> {
             brightness: light.map(|l| l.brightness.get()),
             vibration_level: vibrate.map(|v| v.left_grip.get().max(v.right_grip.get())),
             dirty_ram: false,
+            local_dirty_since_ms: None,
+            last_seen_saved_ms: 0,
             access_hint: None,
             last_error: None,
             updated_at_epoch_ms: now_epoch_ms(),
@@ -284,8 +286,28 @@ fn build_notification_connection() -> Result<zbus::blocking::Connection, String>
 }
 
 #[must_use]
-fn should_retry_notify(reused_cached: bool, conn_closed: bool) -> bool {
-    reused_cached && conn_closed
+fn should_retry_notify(reused_cached: bool, conn_closed: bool, err: &zbus::Error) -> bool {
+    if !reused_cached {
+        return false;
+    }
+    if conn_closed {
+        return true;
+    }
+    // `Connection::is_closed()` loads with `Ordering::Relaxed` and can lag behind the
+    // background reader exiting; retry disconnect I/O errors, but never `TimedOut`
+    // (which `zbus` also wraps in `Error::InputOutput` on `method_timeout`).
+    matches!(
+        err,
+        zbus::Error::InputOutput(io_err)
+            if matches!(
+                io_err.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::UnexpectedEof
+            )
+    )
 }
 
 fn call_notify(
@@ -345,7 +367,7 @@ pub fn send_notification(summary: &str, body: &str, critical: bool) {
             *NOTIFY_CONN.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
         }
         Err(err) => {
-            if should_retry_notify(reused_cached, conn.is_closed()) {
+            if should_retry_notify(reused_cached, conn.is_closed(), &err) {
                 match build_notification_connection() {
                     Ok(fresh) => match call_notify(&fresh, &payload) {
                         Ok(_) => {
@@ -499,9 +521,52 @@ mod tests {
 
     #[test]
     fn notify_retry_only_on_closed_reused_connection() {
-        assert!(should_retry_notify(true, true));
-        assert!(!should_retry_notify(true, false));
-        assert!(!should_retry_notify(false, true));
-        assert!(!should_retry_notify(false, false));
+        let non_io = zbus::Error::InvalidField;
+        assert!(should_retry_notify(true, true, &non_io));
+        assert!(!should_retry_notify(true, false, &non_io));
+        assert!(!should_retry_notify(false, true, &non_io));
+        assert!(!should_retry_notify(false, false, &non_io));
+    }
+
+    #[test]
+    fn notify_retry_on_disconnect_io_errors_before_is_closed_flips() {
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+            ErrorKind::UnexpectedEof,
+        ] {
+            let err = zbus::Error::from(std::io::Error::from(kind));
+            assert!(
+                should_retry_notify(true, false, &err),
+                "expected retry on reused conn for {kind:?}"
+            );
+            assert!(
+                !should_retry_notify(false, false, &err),
+                "must not retry on fresh conn for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_retry_skips_timeout_and_non_disconnect_io_errors() {
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            let err = zbus::Error::from(std::io::Error::from(kind));
+            assert!(
+                !should_retry_notify(true, false, &err),
+                "must not retry on non-disconnect I/O error {kind:?}"
+            );
+            assert!(
+                should_retry_notify(true, true, &err),
+                "closed reused conn should still retry even for {kind:?}"
+            );
+        }
     }
 }

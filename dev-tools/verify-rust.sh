@@ -35,6 +35,63 @@ done
 [[ -n "$diff_base" && -n "$external_diff" ]] && { printf 'Cannot combine --base and --diff-file\n' >&2; exit 2; }
 [[ -n "$external_diff" && ! -f "$external_diff" ]] && { printf 'Diff file not found: %s\n' "$external_diff" >&2; exit 2; }
 
+validate_external_diff() {
+    local patch="$1"
+    command -v python3 >/dev/null 2>&1 || { printf 'VERIFY_RUST: FAIL (missing required tool: python3)\n' >&2; exit 1; }
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$patch" <<'PY'
+import pathlib, re, sys
+
+patch_path = pathlib.Path(sys.argv[1])
+hunk_re = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+old_rem = 0
+new_rem = 0
+bad = []
+
+def extract_path(raw: str) -> str:
+    head = raw.split("\t", 1)[0].strip()
+    if len(head) >= 2 and head[0] == '"' and head[-1] == '"':
+        head = head[1:-1]
+    return head
+
+with patch_path.open("r", encoding="utf-8", errors="replace") as fh:
+    for lineno, line in enumerate(fh, 1):
+        line = line.rstrip("\r\n")
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith(" "):
+                if old_rem > 0: old_rem -= 1
+                if new_rem > 0: new_rem -= 1
+            elif line.startswith("-"):
+                if old_rem > 0: old_rem -= 1
+            elif line.startswith("+"):
+                if new_rem > 0: new_rem -= 1
+            elif line.startswith("\\"):
+                pass
+            else:
+                old_rem = 0
+                new_rem = 0
+            continue
+        m = hunk_re.match(line)
+        if m:
+            old_rem = 1 if m.group(1) is None else int(m.group(1))
+            new_rem = 1 if m.group(2) is None else int(m.group(2))
+            continue
+        if line.startswith("--- ") or line.startswith("+++ "):
+            prefix, rest = line[:3], line[4:]
+            path = extract_path(rest)
+            if path.startswith("/") and path != "/dev/null":
+                bad.append((lineno, prefix, path))
+
+if bad:
+    print(f"VERIFY_RUST: FAIL (invalid --diff-file header in {patch_path}: absolute paths rejected; use diff -u --label 'a/<rel>' --label 'b/<rel>')", file=sys.stderr)
+    for lineno, prefix, path in bad[:5]:
+        print(f"  line {lineno}: {prefix} {path}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+if [[ -n "$external_diff" ]]; then
+    validate_external_diff "$external_diff"
+fi
+
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 cov_target_dir="$target_dir/llvm-cov"
 dirty_stamp="$target_dir/.supernova-mutants-dirty"

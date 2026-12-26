@@ -17,7 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use supernova_core::POLLING_HZ;
-use supernova_core::ipc::{GUI_LOCK_TIMEOUT, StatusSnapshot, now_epoch_ms};
+use supernova_core::error::CoreError;
+use supernova_core::ipc::{GUI_LOCK_TIMEOUT, StatusSnapshot, is_disconnect_error, now_epoch_ms};
 use supernova_core::model::{ConnectionKind, DeviceInfo, LiveState, StateReportMode};
 use supernova_core::ops::{
     WriteOptions, clear_macro, default_backup_dir, ensure_super_nova, replace_macro,
@@ -147,6 +148,41 @@ impl StreamLease {
     pub fn mark_hw_applied(&mut self, mode: LiveStreamMode) {
         self.hw_mode = mode;
     }
+}
+
+enum TxError {
+    Disconnected(String),
+    Other(String),
+}
+
+fn tx_err(prefix: &str, err: CoreError) -> TxError {
+    let msg = format!("{prefix}: {err}");
+    if is_disconnect_error(&err) {
+        TxError::Disconnected(msg)
+    } else {
+        TxError::Other(msg)
+    }
+}
+
+fn clear_status_disconnected(s: &mut StatusSnapshot) {
+    s.connected = false;
+    s.busy = false;
+    s.connection = None;
+    s.battery_percent = None;
+    s.charging = false;
+    s.pad_fw = None;
+    s.dongle_fw = None;
+    s.layout = None;
+    s.brightness = None;
+    s.vibration_level = None;
+    s.dirty_ram = false;
+}
+
+fn max_grip_vibration(cfg: &EditableConfig) -> u8 {
+    cfg.vibrate
+        .left_grip
+        .get()
+        .max(cfg.vibrate.right_grip.get())
 }
 
 /// Returns `true` when the GUI worker should keep holding `/dev/hidrawN` and `HidLock`.
@@ -381,11 +417,7 @@ impl WorkerRunner {
     fn emit_disconnected(&mut self, reason: String) {
         self.session_connected = false;
         self.release_transport();
-        self.update_status_snapshot(|s| {
-            s.connected = false;
-            s.busy = false;
-            s.dirty_ram = false;
-        });
+        self.update_status_snapshot(clear_status_disconnected);
         let hint = diagnose_disconnect_hint_at(Path::new("/sys/bus/usb/devices"), &reason);
         self.emit(WorkerEvent::Disconnected { reason, hint });
     }
@@ -435,10 +467,17 @@ impl WorkerRunner {
         if let Some(link) = self.transport.as_mut() {
             let wire_mode = StateReportMode::from(mode) as u8;
             if let Err(err) = link.request(AllowedOpcode::SetGamepadStateReport, &[wire_mode]) {
+                self.lease.mark_hw_applied(LiveStreamMode::Off);
+                if is_disconnect_error(&err) {
+                    if let Ok(mut live) = self.live.lock() {
+                        live.mark_stream_off();
+                    }
+                    self.emit_disconnected(format!("Device disconnected: {err}"));
+                    return;
+                }
                 if enable {
                     self.emit_err(format!("Failed to toggle 0x0A/0x02 stream: {err}"));
                 }
-                self.lease.mark_hw_applied(LiveStreamMode::Off);
             } else {
                 self.lease.mark_hw_applied(mode);
             }
@@ -496,14 +535,14 @@ impl WorkerRunner {
     /// and releases `Transport` / `HidLock` again when returning to idle.
     fn with_paused_stream<F>(&mut self, f: F)
     where
-        F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, String>,
+        F: FnOnce(&mut HidrawTransport, &mut bool) -> Result<Option<WorkerEvent>, TxError>,
     {
         if !self.session_connected {
             self.emit_err("No device connected");
             return;
         }
         if let Err(err) = self.ensure_transport() {
-            if matches!(err, supernova_core::error::CoreError::DeviceNotFound) {
+            if is_disconnect_error(&err) {
                 self.emit_disconnected(format!("Device disconnected: {err}"));
             } else {
                 self.emit_err(err.to_string());
@@ -512,16 +551,33 @@ impl WorkerRunner {
         }
         if let Some(off) = self.lease.begin_tx() {
             self.apply_hw_stream_with_tx(off, true);
+            if !self.session_connected {
+                let _ = self.lease.end_tx();
+                return;
+            }
         }
         let result = if let Some(link) = self.transport.as_mut() {
             f(link, &mut self.session_backup_done)
         } else {
-            Err("Device disconnected".to_owned())
+            Err(TxError::Disconnected("Device disconnected".to_owned()))
         };
         match result {
-            Ok(Some(evt)) => self.emit(evt),
+            Ok(Some(evt)) => {
+                if matches!(evt, WorkerEvent::OpOk { dirty: true, .. }) {
+                    self.update_status_snapshot(|s| s.dirty_ram = true);
+                }
+                self.emit(evt);
+            }
             Ok(None) => {}
-            Err(msg) => self.emit_err(msg),
+            Err(TxError::Disconnected(msg)) => {
+                let _ = self.lease.end_tx();
+                if let Ok(mut live) = self.live.lock() {
+                    live.mark_stream_off();
+                }
+                self.emit_disconnected(msg);
+                return;
+            }
+            Err(TxError::Other(msg)) => self.emit_err(msg),
         }
         if let Some(restore) = self.lease.end_tx()
             && self.transport.is_some()
@@ -532,9 +588,14 @@ impl WorkerRunner {
     }
 
     fn sync_status_from_config(&self, cfg: &EditableConfig, dirty_ram: Option<bool>) {
+        let vib_level = max_grip_vibration(cfg);
         self.update_status_snapshot(|s| {
+            if !s.connected {
+                return;
+            }
             s.layout = Some(cfg.dpad.layout);
             s.brightness = Some(cfg.light_param.brightness.get());
+            s.vibration_level = Some(vib_level);
             if let Some(dirty) = dirty_ram {
                 s.dirty_ram = dirty;
             }
@@ -573,6 +634,7 @@ impl WorkerRunner {
                 s.dongle_fw = None;
                 s.layout = Some(cfg.dpad.layout);
                 s.brightness = Some(cfg.light_param.brightness.get());
+                s.vibration_level = Some(max_grip_vibration(&cfg));
                 s.dirty_ram = false;
             });
             self.demo_start = Instant::now();
@@ -648,6 +710,7 @@ impl WorkerRunner {
                     s.dongle_fw = status.dongle_version.map(|v| v.firmware_hex());
                     s.layout = Some(cfg.dpad.layout);
                     s.brightness = Some(cfg.light_param.brightness.get());
+                    s.vibration_level = Some(max_grip_vibration(&cfg));
                     s.dirty_ram = false;
                 });
                 self.emit(WorkerEvent::Connected {
@@ -671,17 +734,18 @@ impl WorkerRunner {
     fn maybe_session_backup(
         link: &mut HidrawTransport,
         session_backup_done: &mut bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), TxError> {
         if *session_backup_done {
             return Ok(());
         }
-        let snap = read_snapshot(link, true).map_err(|e| format!("auto-backup read: {e}"))?;
+        let snap = read_snapshot(link, true).map_err(|e| tx_err("auto-backup read", e))?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let path = default_backup_dir().join(format!("gui-session-{ts}.json"));
-        save_backup_json(&path, &snap).map_err(|e| format!("auto-backup write: {e}"))?;
+        save_backup_json(&path, &snap)
+            .map_err(|e| TxError::Other(format!("auto-backup write: {e}")))?;
         *session_backup_done = true;
         Ok(())
     }
@@ -715,9 +779,8 @@ impl WorkerRunner {
                 }
                 let mut new_cfg = None;
                 self.with_paused_stream(|link, _| {
-                    let snap =
-                        read_snapshot(link, true).map_err(|e| format!("Reload failed: {e}"))?;
-                    let cfg = EditableConfig::from_backup(&snap)?;
+                    let snap = read_snapshot(link, true).map_err(|e| tx_err("Reload failed", e))?;
+                    let cfg = EditableConfig::from_backup(&snap).map_err(TxError::Other)?;
                     new_cfg = Some(cfg.clone());
                     Ok(Some(WorkerEvent::ConfigReloaded(Box::new(cfg))))
                 });
@@ -744,7 +807,7 @@ impl WorkerRunner {
                         dst.codes = km.codes;
                         Ok(())
                     })
-                    .map_err(|e| format!("Key mapping write failed: {e}"))?;
+                    .map_err(|e| tx_err("Key mapping write failed", e))?;
                     Ok(Some(WorkerEvent::OpOk {
                         message: if res.changed {
                             format!("Applied key 0x{:02x} (RMW + read-back OK)", km.source_key)
@@ -774,18 +837,17 @@ impl WorkerRunner {
                         dst.fast_trigger = dp.fast_trigger;
                         Ok(())
                     })
-                    .map_err(|e| format!("D-pad write failed: {e}"))?;
-                    applied_layout = Some((res.after.layout, res.changed));
+                    .map_err(|e| tx_err("D-pad write failed", e))?;
+                    applied_layout = Some(res.after.layout);
                     Ok(Some(WorkerEvent::OpOk {
                         message: "Applied D-pad & Layout (RMW + read-back OK)".to_owned(),
                         dirty: res.changed,
                     }))
                 });
-                if let Some((layout, changed)) = applied_layout {
+                if let Some(layout) = applied_layout {
                     self.update_status_snapshot(|s| {
-                        s.layout = Some(layout);
-                        if changed {
-                            s.dirty_ram = true;
+                        if s.connected {
+                            s.layout = Some(layout);
                         }
                     });
                 }
@@ -804,7 +866,7 @@ impl WorkerRunner {
                 self.with_paused_stream(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     replace_macro(link, key, &steps, Self::write_opts())
-                        .map_err(|e| format!("Macro replace failed: {e}"))?;
+                        .map_err(|e| tx_err("Macro replace failed", e))?;
                     Ok(Some(WorkerEvent::OpOk {
                         message: format!("Applied {} macro step(s) on 0x{key:02x} OK", steps.len()),
                         dirty: true,
@@ -822,7 +884,7 @@ impl WorkerRunner {
                 self.with_paused_stream(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let rep = clear_macro(link, key, false, Self::write_opts())
-                        .map_err(|e| format!("Clear macro failed: {e}"))?;
+                        .map_err(|e| tx_err("Clear macro failed", e))?;
                     Ok(Some(WorkerEvent::OpOk {
                         message: if rep.keymap_restored_to_self {
                             format!("Cleared macro 0x{key:02x} and restored Self mapping")
@@ -851,7 +913,7 @@ impl WorkerRunner {
                         dst.curvature = curve.curvature;
                         Ok(())
                     })
-                    .map_err(|e| format!("Stick curve write failed: {e}"))?;
+                    .map_err(|e| tx_err("Stick curve write failed", e))?;
                     let m_res =
                         update_stick_mapping(link, mapping.stick, Self::write_opts(), |dst| {
                             dst.angle = mapping.angle;
@@ -867,7 +929,7 @@ impl WorkerRunner {
                             dst.mouse_invert_y = mapping.mouse_invert_y;
                             Ok(())
                         })
-                        .map_err(|e| format!("Stick mapping write failed: {e}"))?;
+                        .map_err(|e| tx_err("Stick mapping write failed", e))?;
                     let label = if mapping.stick == 0 { "Left" } else { "Right" };
                     Ok(Some(WorkerEvent::OpOk {
                         message: format!("Applied {label} Stick (RMW + read-back OK)"),
@@ -897,7 +959,7 @@ impl WorkerRunner {
                         dst.curvature = tp.curvature;
                         Ok(())
                     })
-                    .map_err(|e| format!("Trigger write failed: {e}"))?;
+                    .map_err(|e| tx_err("Trigger write failed", e))?;
                     let label = if tp.trigger == 0 { "LT" } else { "RT" };
                     Ok(Some(WorkerEvent::OpOk {
                         message: format!("Applied {label} (RMW + read-back OK)"),
@@ -922,7 +984,7 @@ impl WorkerRunner {
                         dst.curvature = curve.curvature;
                         Ok(())
                     })
-                    .map_err(|e| format!("Motion curve write failed: {e}"))?;
+                    .map_err(|e| tx_err("Motion curve write failed", e))?;
                     let m_res = update_motion_mapping(link, Self::write_opts(), |dst| {
                         dst.angle = mapping.angle;
                         dst.output_trigger_range = mapping.output_trigger_range;
@@ -937,7 +999,7 @@ impl WorkerRunner {
                         dst.invert_y = mapping.invert_y;
                         Ok(())
                     })
-                    .map_err(|e| format!("Motion mapping write failed: {e}"))?;
+                    .map_err(|e| tx_err("Motion mapping write failed", e))?;
                     Ok(Some(WorkerEvent::OpOk {
                         message: "Applied Motion/Gyro (RMW + read-back OK)".to_owned(),
                         dirty: c_res.changed || m_res.changed,
@@ -952,18 +1014,27 @@ impl WorkerRunner {
                     });
                     return;
                 }
+                let mut applied_vib = None;
                 self.with_paused_stream(|link, backed_up| {
                     Self::maybe_session_backup(link, backed_up)?;
                     let res = update_vibrate(link, Self::write_opts(), |dst| {
                         *dst = vib;
                         Ok(())
                     })
-                    .map_err(|e| format!("Vibration write failed: {e}"))?;
+                    .map_err(|e| tx_err("Vibration write failed", e))?;
+                    applied_vib = Some(res.after.left_grip.get().max(res.after.right_grip.get()));
                     Ok(Some(WorkerEvent::OpOk {
                         message: "Applied vibration (RMW + read-back OK)".to_owned(),
                         dirty: res.changed,
                     }))
                 });
+                if let Some(vib_level) = applied_vib {
+                    self.update_status_snapshot(|s| {
+                        if s.connected {
+                            s.vibration_level = Some(vib_level);
+                        }
+                    });
+                }
             }
             WorkerCmd::TestPulse { left, right } => {
                 if self.demo {
@@ -980,7 +1051,7 @@ impl WorkerRunner {
                 let mut armed = false;
                 self.with_paused_stream(|link, _| {
                     test_vibrate(link, left, right, 0, 0)
-                        .map_err(|e| format!("Test pulse failed: {e}"))?;
+                        .map_err(|e| tx_err("Test pulse failed", e))?;
                     armed = true;
                     Ok(Some(WorkerEvent::OpOk {
                         message: format!("Test pulse L={left}% R={right}% (auto-stop 300 ms)"),
@@ -1007,18 +1078,17 @@ impl WorkerRunner {
                         *dst = lp;
                         Ok(())
                     })
-                    .map_err(|e| format!("Light param write failed: {e}"))?;
-                    applied_lp = Some((res.after.brightness.get(), res.changed));
+                    .map_err(|e| tx_err("Light param write failed", e))?;
+                    applied_lp = Some(res.after.brightness.get());
                     Ok(Some(WorkerEvent::OpOk {
                         message: "Applied RGB animation (RMW + read-back OK)".to_owned(),
                         dirty: res.changed,
                     }))
                 });
-                if let Some((brightness, changed)) = applied_lp {
+                if let Some(brightness) = applied_lp {
                     self.update_status_snapshot(|s| {
-                        s.brightness = Some(brightness);
-                        if changed {
-                            s.dirty_ram = true;
+                        if s.connected {
+                            s.brightness = Some(brightness);
                         }
                     });
                 }
@@ -1037,7 +1107,7 @@ impl WorkerRunner {
                         dst.leds = lc.leds;
                         Ok(())
                     })
-                    .map_err(|e| format!("Light zone {} write failed: {e}", lc.zone))?;
+                    .map_err(|e| tx_err(&format!("Light zone {} write failed", lc.zone), e))?;
                     Ok(Some(WorkerEvent::OpOk {
                         message: format!(
                             "Applied LED zone {} (WireHue exact, read-back OK)",
@@ -1054,12 +1124,16 @@ impl WorkerRunner {
                 }
                 let mut saved_ok = false;
                 self.with_paused_stream(|link, _| {
-                    save_config_page(link).map_err(|e| format!("SaveConfigPage failed: {e}"))?;
+                    save_config_page(link).map_err(|e| tx_err("SaveConfigPage failed", e))?;
                     saved_ok = true;
                     Ok(Some(WorkerEvent::SavedToPad))
                 });
                 if saved_ok {
-                    self.update_status_snapshot(|s| s.dirty_ram = false);
+                    let saved_at = now_epoch_ms();
+                    self.update_status_snapshot(|s| {
+                        s.dirty_ram = false;
+                        s.last_saved_epoch_ms = s.last_saved_epoch_ms.max(saved_at);
+                    });
                 }
             }
             WorkerCmd::SaveBackup(path) => {
@@ -1072,10 +1146,10 @@ impl WorkerRunner {
                     return;
                 }
                 self.with_paused_stream(|link, _| {
-                    let snap = read_snapshot(link, true)
-                        .map_err(|e| format!("Backup read failed: {e}"))?;
+                    let snap =
+                        read_snapshot(link, true).map_err(|e| tx_err("Backup read failed", e))?;
                     save_backup_json(&path, &snap)
-                        .map_err(|e| format!("Backup save failed: {e}"))?;
+                        .map_err(|e| TxError::Other(format!("Backup save failed: {e}")))?;
                     Ok(Some(WorkerEvent::BackupSaved(path)))
                 });
             }
@@ -1092,17 +1166,17 @@ impl WorkerRunner {
                 }
                 let mut restored_cfg = None;
                 self.with_paused_stream(|link, _| {
-                    let target =
-                        load_backup_json(&path).map_err(|e| format!("Load backup failed: {e}"))?;
+                    let target = load_backup_json(&path)
+                        .map_err(|e| TxError::Other(format!("Load backup failed: {e}")))?;
                     let opts = WriteOptions {
                         save: true,
                         auto_backup: true,
                     };
                     let report = restore_backup(link, &target, opts, false)
-                        .map_err(|e| format!("Restore failed: {e}"))?;
-                    let fresh = read_snapshot(link, true)
-                        .map_err(|e| format!("Reload after restore: {e}"))?;
-                    let cfg = EditableConfig::from_backup(&fresh)?;
+                        .map_err(|e| tx_err("Restore failed", e))?;
+                    let fresh =
+                        read_snapshot(link, true).map_err(|e| tx_err("Reload after restore", e))?;
+                    let cfg = EditableConfig::from_backup(&fresh).map_err(TxError::Other)?;
                     restored_cfg = Some(cfg.clone());
                     Ok(Some(WorkerEvent::Restored {
                         message: format!(
@@ -1116,6 +1190,10 @@ impl WorkerRunner {
                 });
                 if let Some(cfg) = restored_cfg.as_ref() {
                     self.sync_status_from_config(cfg, Some(false));
+                    let saved_at = now_epoch_ms();
+                    self.update_status_snapshot(|s| {
+                        s.last_saved_epoch_ms = s.last_saved_epoch_ms.max(saved_at);
+                    });
                 }
             }
             WorkerCmd::Shutdown => {}
@@ -1142,7 +1220,7 @@ impl WorkerRunner {
         let path_buf = path.to_path_buf();
         self.with_paused_stream(|link, _| {
             let current =
-                read_snapshot(link, true).map_err(|e| format!("Read current failed: {e}"))?;
+                read_snapshot(link, true).map_err(|e| tx_err("Read current failed", e))?;
             let diffs = diff_snapshots(&current, &target);
             Ok(Some(WorkerEvent::RestorePreview {
                 path: path_buf,
@@ -1315,5 +1393,60 @@ mod tests {
         lease.mark_hw_applied(LiveStreamMode::Off);
         assert_eq!(lease.set_desired(LiveStreamMode::Raw), None);
         assert_eq!(lease.effective_target(), LiveStreamMode::Off);
+    }
+
+    #[test]
+    fn disconnect_error_detection_and_snapshot_clear() {
+        assert!(is_disconnect_error(&CoreError::DeviceNotFound));
+        assert!(is_disconnect_error(&CoreError::Io {
+            context: "write".to_owned(),
+            source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        }));
+        assert!(is_disconnect_error(&CoreError::Io {
+            context: "read".to_owned(),
+            source: std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+        }));
+        assert!(!is_disconnect_error(&CoreError::DeviceBusy {
+            waited_ms: 0
+        }));
+        assert!(!is_disconnect_error(&CoreError::Timeout {
+            group: 0x09,
+            op: 0x01,
+            timeout_ms: 800,
+        }));
+        assert!(!is_disconnect_error(&CoreError::Io {
+            context: "open".to_owned(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        }));
+
+        let mut snap = StatusSnapshot {
+            connected: true,
+            demo: false,
+            busy: true,
+            connection: Some(ConnectionKind::Dongle24Ghz),
+            battery_percent: Some(65),
+            charging: true,
+            pad_fw: Some("V1.2.4".to_owned()),
+            dongle_fw: Some("0250917A".to_owned()),
+            layout: Some(supernova_core::model::DpadLayout::BayxSwitch),
+            brightness: Some(50),
+            vibration_level: Some(100),
+            dirty_ram: true,
+            last_saved_epoch_ms: 5000,
+            updated_at_epoch_ms: 6000,
+        };
+        clear_status_disconnected(&mut snap);
+        assert!(!snap.connected);
+        assert!(!snap.busy);
+        assert_eq!(snap.connection, None);
+        assert_eq!(snap.battery_percent, None);
+        assert!(!snap.charging);
+        assert_eq!(snap.pad_fw, None);
+        assert_eq!(snap.dongle_fw, None);
+        assert_eq!(snap.layout, None);
+        assert_eq!(snap.brightness, None);
+        assert_eq!(snap.vibration_level, None);
+        assert!(!snap.dirty_ram);
+        assert_eq!(snap.last_saved_epoch_ms, 5000);
     }
 }

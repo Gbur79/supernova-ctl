@@ -622,31 +622,7 @@ pub struct BackupEntry {
 /// Passive sysfs USB scanner producing actionable disconnect hints without opening any HID fd.
 #[must_use]
 pub fn diagnose_disconnect_hint_at(sysfs_root: &std::path::Path, err_text: &str) -> String {
-    let mut has_wired = false;
-    let mut has_dongle = false;
-    let mut has_ds4 = false;
-    let mut has_switch = false;
-
-    if let Ok(entries) = fs::read_dir(sysfs_root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(vid_raw) = fs::read_to_string(p.join("idVendor")) else {
-                continue;
-            };
-            let Ok(pid_raw) = fs::read_to_string(p.join("idProduct")) else {
-                continue;
-            };
-            let vid = vid_raw.trim().to_ascii_lowercase();
-            let pid = pid_raw.trim().to_ascii_lowercase();
-            match (vid.as_str(), pid.as_str()) {
-                ("3537", "100e") => has_wired = true,
-                ("3537", "103e") => has_dongle = true,
-                ("054c", "09cc") => has_ds4 = true,
-                ("057e", "2009") => has_switch = true,
-                _ => {}
-            }
-        }
-    }
+    let presence = supernova_core::ipc::scan_usb_presence_at(sysfs_root);
 
     let err_lc = err_text.to_ascii_lowercase();
     let is_timeout = err_lc.contains("timeout")
@@ -654,25 +630,24 @@ pub fn diagnose_disconnect_hint_at(sysfs_root: &std::path::Path, err_text: &str)
         || err_lc.contains("no reply")
         || err_lc.contains("resource temporarily unavailable");
 
-    if !has_wired && !has_dongle && (has_ds4 || has_switch) {
-        let mode = if has_ds4 && has_switch {
-            "DS4 (054c:09cc) / Switch Pro (057e:2009)"
-        } else if has_ds4 {
-            "DS4 (054c:09cc)"
-        } else {
-            "Switch Pro (057e:2009)"
-        };
+    if let Some((_, message)) = supernova_core::ipc::format_wrong_mode_hint(presence) {
+        return message;
+    }
+
+    if presence.has_dongle && is_timeout {
         return format!(
-            "Detected {mode} USB device without Super Nova XInput (3537:100e/103e). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode."
+            "2.4 GHz dongle ({:04x}:{:04x}) is plugged in, but the wireless link timed out. Wait 2–3 s after unplugging USB-C for the controller to reconnect, then click Reconnect.",
+            supernova_core::safety::VENDOR_ID,
+            supernova_core::safety::PID_DONGLE
         );
     }
 
-    if has_dongle && is_timeout {
-        return "2.4 GHz dongle (3537:103e) is plugged in, but the wireless link timed out. Wait 2–3 s after unplugging USB-C for the controller to reconnect, then click Reconnect.".to_owned();
-    }
-
-    if has_wired && is_timeout {
-        return "USB-C controller (3537:100e) detected, but HID reply timed out. Check udev permissions or replug USB-C and click Reconnect.".to_owned();
+    if presence.has_wired && is_timeout {
+        return format!(
+            "USB-C controller ({:04x}:{:04x}) detected, but HID reply timed out. Check udev permissions or replug USB-C and click Reconnect.",
+            supernova_core::safety::VENDOR_ID,
+            supernova_core::safety::PID_WIRED
+        );
     }
 
     String::new()
@@ -958,6 +933,11 @@ mod tests {
         fs::write(d1.join("idProduct"), "103e\n").expect("pid");
         let hint_to = diagnose_disconnect_hint_at(&base, "HID reply timeout");
         assert!(hint_to.contains("unplugging USB-C"));
+        assert!(diagnose_disconnect_hint_at(&base, "permission denied").is_empty());
+
+        fs::write(d1.join("idProduct"), "100e\n").expect("pid");
+        let hint_wired = diagnose_disconnect_hint_at(&base, "HID reply timeout");
+        assert!(hint_wired.contains("USB-C controller"));
         assert!(diagnose_disconnect_hint_at(&base, "permission denied").is_empty());
         let _ = fs::remove_dir_all(&base);
     }

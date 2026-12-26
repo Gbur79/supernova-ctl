@@ -56,12 +56,28 @@ pub struct TraySnapshot {
     pub brightness: Option<u8>,
     pub vibration_level: Option<u8>,
     pub dirty_ram: bool,
+    pub local_dirty_since_ms: Option<u64>,
+    pub last_seen_saved_ms: u64,
     pub access_hint: Option<String>,
     pub last_error: Option<String>,
     pub updated_at_epoch_ms: u64,
 }
 
 impl TraySnapshot {
+    /// Marks a local tray RAM-only write as unsaved with a monotonic timestamp
+    /// strictly newer than any previously observed Flash save.
+    pub fn mark_local_dirty(&mut self, now_ms: u64) {
+        self.dirty_ram = true;
+        self.local_dirty_since_ms = Some(now_ms.max(self.last_seen_saved_ms.saturating_add(1)));
+    }
+
+    /// Clears unsaved RAM markers after an explicit Flash commit (`0x08/03`).
+    pub fn mark_saved(&mut self, now_ms: u64) {
+        self.dirty_ram = false;
+        self.local_dirty_since_ms = None;
+        self.last_seen_saved_ms = self.last_seen_saved_ms.max(now_ms);
+    }
+
     /// Applies a read-only `STATUS\n` snapshot received from `supernova-gui.sock`.
     pub fn apply_ipc_status(&mut self, status: StatusSnapshot) {
         self.connected = status.connected;
@@ -74,8 +90,21 @@ impl TraySnapshot {
         self.dongle_fw = status.dongle_fw;
         self.layout = status.layout;
         self.brightness = status.brightness;
-        self.dirty_ram = status.dirty_ram;
+        self.vibration_level = status.vibration_level;
         self.updated_at_epoch_ms = status.updated_at_epoch_ms;
+        self.last_seen_saved_ms = self.last_seen_saved_ms.max(status.last_saved_epoch_ms);
+        if !status.connected {
+            self.dirty_ram = false;
+            self.local_dirty_since_ms = None;
+        } else {
+            let local_cleared = self
+                .local_dirty_since_ms
+                .is_some_and(|since| status.last_saved_epoch_ms >= since);
+            if local_cleared {
+                self.local_dirty_since_ms = None;
+            }
+            self.dirty_ram = status.dirty_ram || self.local_dirty_since_ms.is_some();
+        }
         if status.connected {
             self.access_hint = None;
         }
@@ -511,7 +540,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Connected non-demo keeps vibration_level and clears access_hint/last_error.
+        // Connected non-demo syncs vibration_level from StatusSnapshot and clears access_hint/last_error.
         snap.apply_ipc_status(StatusSnapshot {
             connected: true,
             demo: false,
@@ -523,11 +552,13 @@ mod tests {
             dongle_fw: None,
             layout: Some(DpadLayout::AbxyXbox),
             brightness: Some(50),
+            vibration_level: Some(40),
             dirty_ram: true,
+            last_saved_epoch_ms: 0,
             updated_at_epoch_ms: 42,
         });
         assert!(snap.connected);
-        assert_eq!(snap.vibration_level, Some(75));
+        assert_eq!(snap.vibration_level, Some(40));
         assert_eq!(snap.access_hint, None);
         assert_eq!(snap.last_error, None);
         assert!(snap.is_low_battery());
@@ -547,6 +578,7 @@ mod tests {
             demo: true,
             battery_percent: Some(5),
             charging: false,
+            vibration_level: Some(80),
             ..Default::default()
         });
         assert_eq!(snap.vibration_level, None);
@@ -562,6 +594,63 @@ mod tests {
         });
         assert_eq!(snap.vibration_level, None);
         assert!(!snap.is_low_battery());
+    }
+
+    #[test]
+    fn dirty_ram_persists_across_handover_until_gui_save_or_disconnect() {
+        let mut snap = TraySnapshot::default();
+        snap.mark_local_dirty(1000);
+        assert!(snap.dirty_ram);
+        assert_eq!(snap.local_dirty_since_ms, Some(1000));
+
+        // GUI opens with clean local state (last_saved_epoch_ms = 0): tray keeps • Unsaved!
+        snap.apply_ipc_status(StatusSnapshot {
+            connected: true,
+            busy: true,
+            dirty_ram: false,
+            last_saved_epoch_ms: 0,
+            ..Default::default()
+        });
+        assert!(snap.dirty_ram);
+        assert_eq!(snap.local_dirty_since_ms, Some(1000));
+
+        // GUI saves to Flash at t=5000: clears tray • Unsaved!
+        snap.apply_ipc_status(StatusSnapshot {
+            connected: true,
+            busy: false,
+            dirty_ram: false,
+            last_saved_epoch_ms: 5000,
+            ..Default::default()
+        });
+        assert!(!snap.dirty_ram);
+        assert_eq!(snap.local_dirty_since_ms, None);
+        assert_eq!(snap.last_seen_saved_ms, 5000);
+
+        // Same-millisecond tray edit after save MUST stay dirty against old save timestamp.
+        snap.mark_local_dirty(5000);
+        assert_eq!(snap.local_dirty_since_ms, Some(5001));
+        snap.apply_ipc_status(StatusSnapshot {
+            connected: true,
+            dirty_ram: false,
+            last_saved_epoch_ms: 5000,
+            ..Default::default()
+        });
+        assert!(snap.dirty_ram);
+
+        // Disconnect clears dirty flag cleanly.
+        snap.apply_ipc_status(StatusSnapshot {
+            connected: false,
+            ..Default::default()
+        });
+        assert!(!snap.dirty_ram);
+        assert_eq!(snap.local_dirty_since_ms, None);
+
+        // mark_saved clears dirty flag and advances last_seen_saved_ms.
+        snap.mark_local_dirty(6000);
+        snap.mark_saved(7000);
+        assert!(!snap.dirty_ram);
+        assert_eq!(snap.local_dirty_since_ms, None);
+        assert_eq!(snap.last_seen_saved_ms, 7000);
     }
 
     #[test]

@@ -232,7 +232,9 @@ mod tests {
             dongle_fw: Some("0250917A".to_owned()),
             layout: Some(DpadLayout::AbxyXbox),
             brightness: Some(50),
+            vibration_level: Some(100),
             dirty_ram: true,
+            last_saved_epoch_ms: 88,
             updated_at_epoch_ms: 99,
         };
         let status = Arc::new(Mutex::new(snap.clone()));

@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ksni::blocking::{Handle, TrayMethods};
-use supernova_core::ipc::{current_euid, gui_socket_path, tray_lock_path};
+use supernova_core::ipc::{current_euid, gui_socket_path, now_epoch_ms, tray_lock_path};
 use supernova_core::ops::{install_interrupt_handler, open_owner_lock_file};
 
 use crate::backend::{
@@ -339,10 +339,14 @@ fn do_poll(
     consecutive_misses: &mut u32,
 ) {
     let prev_dirty = state.dirty_ram;
+    let prev_dirty_since = state.local_dirty_since_ms;
+    let prev_saved_ms = state.last_seen_saved_ms;
     match poll_with_fallback(port) {
         PollOutcome::DirectHardware(mut snap) => {
             // Preserve local RAM-dirty indicator while GUI is not reporting authoritative state.
             snap.dirty_ram = prev_dirty;
+            snap.local_dirty_since_ms = prev_dirty_since;
+            snap.last_seen_saved_ms = prev_saved_ms;
             *state = snap;
             *consecutive_misses = 0;
         }
@@ -372,6 +376,7 @@ fn do_poll(
             state.brightness = None;
             state.vibration_level = None;
             state.dirty_ram = false;
+            state.local_dirty_since_ms = None;
             state.access_hint = hint;
             state.last_error = error;
             *consecutive_misses = consecutive_misses.saturating_add(1);
@@ -396,14 +401,14 @@ fn handle_action(
     match outcome {
         ActionOutcome::Applied { dirty_ram, message } => {
             if dirty_ram {
-                state.dirty_ram = true;
+                state.mark_local_dirty(now_epoch_ms());
             }
             state.last_error = None;
             do_poll(port, state, alerts, consecutive_misses);
             eprintln!("supernova-tray: {message}");
         }
         ActionOutcome::Saved { message } => {
-            state.dirty_ram = false;
+            state.mark_saved(now_epoch_ms());
             state.last_error = None;
             do_poll(port, state, alerts, consecutive_misses);
             send_notification("SuperNova Saved", &message, false);
