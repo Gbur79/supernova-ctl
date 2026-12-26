@@ -19,6 +19,11 @@ export component TabMotion inherits HorizontalLayout {
     in property <image> imu-image;
     in property <string> accel-text: "0, 0, 0";
     in property <string> gyro-text: "0, 0, 0";
+    in property <string> gyro-dps-text: "0.0, 0.0, 0.0 °/s";
+    in property <string> accel-g-text: "0.00, 0.00, 0.00 g";
+    in property <string> bias-status-text: "Not calibrated";
+    in property <bool> bias-busy: false;
+    in property <bool> bias-has-value: false;
 
     // Motion Mapping (0x04/0x03–0x04)
     in property <int> mode: 0;              // 0=Off, 1=LS, 2=RS, 3=Key, 4=Mouse
@@ -63,6 +68,8 @@ export component TabMotion inherits HorizontalLayout {
     callback curvature-changed(int);
     callback curve-resized(length, length);
     callback apply-motion();
+    callback bias-calibrate();
+    callback bias-clear();
 
     spacing: 12px;
 
@@ -116,7 +123,7 @@ export component TabMotion inherits HorizontalLayout {
             Text {
                 x: (parent.width - parent.plot-w) / 2 + 18px;
                 y: (parent.height - parent.plot-h) / 2 + 14px;
-                text: "GYRO (X / Y / Z)";
+                text: "GYRO (X=Pitch / Y=Roll / Z=Yaw • 16.384 LSB/(°/s) ±2000°/s)";
                 font-size: Theme.fs-meta;
                 font-family: Theme.font-mono;
                 color: Theme.text-muted;
@@ -124,7 +131,7 @@ export component TabMotion inherits HorizontalLayout {
             Text {
                 x: (parent.width - parent.plot-w) / 2 + 18px;
                 y: (parent.height - parent.plot-h) / 2 + parent.plot-h * 0.5 + 12px;
-                text: "ACCEL (X / Y / Z • ~4096 LSB/g)";
+                text: "ACCEL (X=Right / Y=Fwd / Z=Up • 4096 LSB/g ±8g • med3 X)";
                 font-size: Theme.fs-meta;
                 font-family: Theme.font-mono;
                 color: Theme.text-muted;
@@ -134,15 +141,57 @@ export component TabMotion inherits HorizontalLayout {
         HorizontalLayout {
             spacing: 10px;
             vertical-stretch: 0;
-            KpiTile { title: "GYRO (X, Y, Z)"; value: root.gyro-text; sub: "0x0A/0x03 live i16 BE"; value-color: Theme.purple; }
-            KpiTile { title: "ACCEL (X, Y, Z)"; value: root.accel-text; sub: "0x0A/0x03 live i16 BE"; value-color: Theme.accent; }
+            KpiTile { title: "GYRO (X, Y, Z)"; value: root.gyro-dps-text; sub: "raw: " + root.gyro-text + " LSB"; value-color: Theme.purple; }
+            KpiTile { title: "ACCEL (X, Y, Z)"; value: root.accel-g-text; sub: "med3-X: " + root.accel-text + " LSB"; value-color: Theme.accent; }
         }
 
         Card {
             vertical-stretch: 1;
-            Text { text: "Gyro Calibration Note (T4NPro)"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+            HorizontalLayout {
+                height: 26px;
+                vertical-stretch: 0;
+                spacing: 8px;
+                Text { text: "Host-Side Auto-Zero Gyro Bias (Steam-Ready)"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        text: root.bias-busy ? "Sampling…" : (root.bias-has-value ? "Calibrated" : "Uncalibrated");
+                        fg: root.bias-busy ? Theme.amber : (root.bias-has-value ? Theme.green : Theme.text-muted);
+                    }
+                }
+            }
             Text {
-                text: "GameSir Connect v1.17.12 does not expose software gyro calibration UI for T4NPro (0x0A/0x08 status = 0x01). Place the controller flat on a level surface for hardware rest calibration, or tune Deadzone / Sensitivity on the right.";
+                text: root.bias-status-text;
+                font-size: Theme.fs-meta;
+                font-family: Theme.font-mono;
+                color: root.bias-has-value ? Theme.text-primary : Theme.text-muted;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                height: 30px;
+                vertical-stretch: 0;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: root.bias-busy ? "Cancel" : "Auto-Zero (1.5s)";
+                        btn-height: 26px;
+                        clicked => { root.bias-calibrate(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: "Clear Bias";
+                        btn-height: 26px;
+                        enabled: root.bias-has-value && !root.bias-busy;
+                        clicked => { root.bias-clear(); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+            }
+            Text {
+                text: "Per-controller resting bias saved locally in fleet.json (no 0x0A/0x07 hardware write). Place pad flat on a level surface; USB-C streams 125 Hz, 2.4 GHz dongle ~95 Hz.";
                 font-size: Theme.fs-body;
                 color: Theme.text-label;
                 wrap: word-wrap;

@@ -3,6 +3,7 @@
 pub mod error;
 pub mod fleet;
 pub mod hotplug;
+pub mod imu;
 pub mod ipc;
 pub mod model;
 pub mod ops;
@@ -12,5 +13,6 @@ pub mod snapshot;
 pub mod sync;
 pub mod transport;
 
+pub use imu::{ACCEL_FULL_SCALE_G, ACCEL_LSB_PER_G, GYRO_FULL_SCALE_DPS, GYRO_LSB_PER_DPS};
 pub use model::{POLLING_HZ, TURBO_MAX_HZ};
 pub use safety::{PID_DONGLE, PID_WIRED, VENDOR_ID};

@@ -6,21 +6,28 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use supernova_core::error::CoreError;
+use supernova_core::fleet::FleetRegistry;
+use supernova_core::imu::{
+    BiasCalState, DEFAULT_BIAS_SAMPLES, GyroBiasCalibrator, MAX_BIAS_SAMPLES, MIN_BIAS_SAMPLES,
+    format_bias_dps, gyro_bias_mlsb_to_dps,
+};
 use supernova_core::model::{
     DpadLayout, HairTriggerMode, HsvLed, KEY_L4, KEY_R4, LightColor, LightMode, LightZone,
-    MAX_MACRO_STEPS, MacroTick, Percent, StickShape, TURBO_MAX_HZ, WireHue, button_name,
-    parse_button_id, parse_hid_key_code, turbo_mode_for_times,
+    MAX_MACRO_STEPS, MacroTick, Percent, StateReportMode, StickShape, TURBO_MAX_HZ, WireHue,
+    button_name, format_mac, parse_button_id, parse_hid_key_code, turbo_mode_for_times,
 };
 use supernova_core::ops::{
     WriteOptions, WriteResult, clear_macro, install_interrupt_handler, read_dpad_param,
     read_key_mapping, read_light_color, read_light_param, read_macro_step, read_macro_steps,
     read_motion_curve, read_motion_mapping, read_stick_curve, read_stick_mapping,
-    read_trigger_param, read_vibrate, restore_backup, set_macro_step, test_vibrate,
-    update_dpad_param, update_key_mapping, update_light_color, update_light_param,
+    read_trigger_param, read_vibrate, restore_backup, set_macro_step, set_state_report_mode,
+    test_vibrate, update_dpad_param, update_key_mapping, update_light_color, update_light_param,
     update_motion_curve, update_motion_mapping, update_stick_curve, update_stick_mapping,
     update_trigger_param, update_vibrate,
 };
-use supernova_core::snapshot::load_backup_json;
+use supernova_core::protocol::parse_live_state;
+use supernova_core::snapshot::{load_backup_json, read_status};
+use supernova_core::transport::Link;
 
 /// Maps every canonical `supernova_core::ops::ALL_OP_NAMES` entry to its `supernova-ctl` command.
 #[cfg(test)]
@@ -1841,10 +1848,193 @@ pub fn cmd_motion(args: &[String]) -> Result<(), CoreError> {
             emit_write_status!("motion curve", &res, json);
             Ok(())
         }
+        "bias" => cmd_motion_bias(&rest[1..], json),
         other => Err(invalid(
             "motion",
-            format!("unknown subcommand '{other}' (get|set|curve)"),
+            format!("unknown subcommand '{other}' (get|set|curve|bias)"),
         )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotionBiasAction {
+    Show,
+    Clear,
+    Measure { samples: u32 },
+}
+
+fn parse_motion_bias_args(args: &[&str]) -> Result<MotionBiasAction, CoreError> {
+    let action = args.first().copied().unwrap_or("show");
+    match action {
+        "show" => {
+            reject_extra_args("motion bias show", args.get(1..).unwrap_or(&[]))?;
+            Ok(MotionBiasAction::Show)
+        }
+        "clear" => {
+            reject_extra_args("motion bias clear", &args[1..])?;
+            Ok(MotionBiasAction::Clear)
+        }
+        "measure" => {
+            let mut samples = DEFAULT_BIAS_SAMPLES;
+            let mut iter = args[1..].iter().copied();
+            while let Some(flag) = iter.next() {
+                match flag {
+                    "--samples" => {
+                        let raw = iter
+                            .next()
+                            .ok_or_else(|| invalid("--samples", "missing value for --samples"))?;
+                        let parsed = raw.parse::<u32>().map_err(|_| {
+                            invalid(
+                                "samples",
+                                format!(
+                                    "expected integer {MIN_BIAS_SAMPLES}..={MAX_BIAS_SAMPLES}, got '{raw}'"
+                                ),
+                            )
+                        })?;
+                        if !(MIN_BIAS_SAMPLES..=MAX_BIAS_SAMPLES).contains(&parsed) {
+                            return Err(invalid(
+                                "samples",
+                                format!(
+                                    "expected integer {MIN_BIAS_SAMPLES}..={MAX_BIAS_SAMPLES}, got {parsed}"
+                                ),
+                            ));
+                        }
+                        samples = parsed;
+                    }
+                    other => {
+                        return Err(invalid(
+                            "motion bias measure",
+                            format!("unknown flag '{other}'"),
+                        ));
+                    }
+                }
+            }
+            Ok(MotionBiasAction::Measure { samples })
+        }
+        other => Err(invalid(
+            "motion bias",
+            format!("unknown action '{other}' (show|measure|clear)"),
+        )),
+    }
+}
+
+/// Host-side per-MAC gyroscope bias calibration (`show` / `measure` / `clear`).
+/// Never writes to pad hardware or sends `0x0A/0x07`.
+fn cmd_motion_bias(args: &[&str], json: bool) -> Result<(), CoreError> {
+    match parse_motion_bias_args(args)? {
+        MotionBiasAction::Show => {
+            let mut link = crate::open_device()?;
+            let st = read_status(&mut link)?;
+            let mac = st.device_info.mac;
+            let fleet = FleetRegistry::load_default()?;
+            let bias = fleet
+                .find_by_controller_mac(mac)
+                .and_then(|e| e.gyro_bias_mlsb);
+            if json {
+                let dps = bias.map(gyro_bias_mlsb_to_dps);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mac": format_mac(&mac),
+                        "gyro_bias_mlsb": bias,
+                        "gyro_bias_dps": dps,
+                    }))?
+                );
+                return Ok(());
+            }
+            match bias {
+                Some(b) => println!(
+                    "mac={} bias_mlsb={b:?} ({})",
+                    format_mac(&mac),
+                    format_bias_dps(b)
+                ),
+                None => println!("mac={} bias=none (not calibrated)", format_mac(&mac)),
+            }
+            Ok(())
+        }
+        MotionBiasAction::Clear => {
+            let mut link = crate::open_device()?;
+            let st = read_status(&mut link)?;
+            let mac = st.device_info.mac;
+            let mut fleet = FleetRegistry::load_default()?;
+            fleet.set_gyro_bias_for_mac(mac, None)?;
+            fleet.save_default()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mac": format_mac(&mac),
+                        "cleared": true,
+                    }))?
+                );
+            } else {
+                println!("Cleared host-side gyro bias for {}", format_mac(&mac));
+            }
+            Ok(())
+        }
+        MotionBiasAction::Measure { samples } => {
+            let stop = install_interrupt_handler()?;
+            let mut link = crate::open_device()?;
+            let st = read_status(&mut link)?;
+            let mac = st.device_info.mac;
+            let mut cal = GyroBiasCalibrator::default();
+            cal.start(samples);
+            set_state_report_mode(&mut link, StateReportMode::Raw)?;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let result = loop {
+                if stop.load(Ordering::Acquire) {
+                    break Err(invalid("motion bias measure", "interrupted"));
+                }
+                if Instant::now() >= deadline {
+                    break Err(invalid(
+                        "motion bias measure",
+                        "timed out waiting for IMU samples",
+                    ));
+                }
+                match link.read_raw_report(Duration::from_millis(50)) {
+                    Ok(Some(raw)) => {
+                        if let Some(live) = parse_live_state(&raw) {
+                            match cal.push(live.gyro) {
+                                BiasCalState::Done(bias) => break Ok(bias),
+                                BiasCalState::MovedTooMuch => {
+                                    break Err(invalid(
+                                        "motion bias measure",
+                                        "controller moved too much; keep it flat on a table",
+                                    ));
+                                }
+                                BiasCalState::Idle | BiasCalState::Sampling { .. } => {}
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            let _ = set_state_report_mode(&mut link, StateReportMode::Off);
+            let bias = result?;
+            let mut fleet = FleetRegistry::load_default()?;
+            fleet.set_gyro_bias_for_mac(mac, Some(bias))?;
+            fleet.save_default()?;
+            if json {
+                let dps = gyro_bias_mlsb_to_dps(bias);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mac": format_mac(&mac),
+                        "gyro_bias_mlsb": bias,
+                        "gyro_bias_dps": dps,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Saved host-side gyro bias for {}: {:?} ({})",
+                    format_mac(&mac),
+                    bias,
+                    format_bias_dps(bias)
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2006,5 +2196,42 @@ mod tests {
         assert!(parse_hsv_tuple("42,101,6").is_err());
         assert!(parse_hsv_tuple("42,100").is_err());
         assert!(parse_hsv_tuple("42,100,6,1").is_err());
+    }
+
+    #[test]
+    fn parse_motion_bias_args_handles_valid_and_edge_cases() {
+        assert_eq!(parse_motion_bias_args(&[]).unwrap(), MotionBiasAction::Show);
+        assert_eq!(
+            parse_motion_bias_args(&["show"]).unwrap(),
+            MotionBiasAction::Show
+        );
+        assert!(parse_motion_bias_args(&["show", "--extra"]).is_err());
+
+        assert_eq!(
+            parse_motion_bias_args(&["clear"]).unwrap(),
+            MotionBiasAction::Clear
+        );
+        assert!(parse_motion_bias_args(&["clear", "--extra"]).is_err());
+
+        assert_eq!(
+            parse_motion_bias_args(&["measure"]).unwrap(),
+            MotionBiasAction::Measure {
+                samples: DEFAULT_BIAS_SAMPLES
+            }
+        );
+        assert_eq!(
+            parse_motion_bias_args(&["measure", "--samples", "10"]).unwrap(),
+            MotionBiasAction::Measure { samples: 10 }
+        );
+        assert_eq!(
+            parse_motion_bias_args(&["measure", "--samples", "1000"]).unwrap(),
+            MotionBiasAction::Measure { samples: 1000 }
+        );
+        assert!(parse_motion_bias_args(&["measure", "--samples"]).is_err());
+        assert!(parse_motion_bias_args(&["measure", "--samples", "9"]).is_err());
+        assert!(parse_motion_bias_args(&["measure", "--samples", "1001"]).is_err());
+        assert!(parse_motion_bias_args(&["measure", "--samples", "abc"]).is_err());
+        assert!(parse_motion_bias_args(&["measure", "--unknown"]).is_err());
+        assert!(parse_motion_bias_args(&["bogus"]).is_err());
     }
 }

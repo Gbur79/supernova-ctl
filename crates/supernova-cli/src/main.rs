@@ -207,7 +207,8 @@ fn print_help() {
          \t                                     | mouse <act> | media <act> | toggle <on|off> | turbo <0..30>\n\
          \tsupernova-ctl macro <l4|r4> get [idx|--all] [--json] | clear [--leave-vacant]\n\
          \t                                     | set <idx> --target <btn> --start-ms MS --end-ms MS\n\
-         \tsupernova-ctl motion get [--json] | set [flags] | curve [--pts x1,y1:x2,y2:x3,y3 ...]"
+         \tsupernova-ctl motion get [--json] | set [flags] | curve [--pts x1,y1:x2,y2:x3,y3 ...]\n\
+         \t                                     | bias [show|measure [--samples N]|clear] [--json]"
     );
 }
 

@@ -333,6 +333,11 @@ export component AppWindow inherits Window {
 
     // Tab 3: 4. Motion
     in property <image> imu-image;
+    in property <string> motion-gyro-dps-text: "0.0, 0.0, 0.0 °/s";
+    in property <string> motion-accel-g-text: "0.00, 0.00, 0.00 g";
+    in property <string> motion-bias-status-text: "Not calibrated";
+    in property <bool> motion-bias-busy: false;
+    in property <bool> motion-bias-has-value: false;
     in property <int> motion-mode: 0;
     in property <int> motion-sensor-type: 0;
     in property <int> motion-shooting-mode: 0;
@@ -449,6 +454,8 @@ export component AppWindow inherits Window {
     callback motion-curvature-changed(int);
     callback motion-curve-resized(length, length);
     callback motion-apply();
+    callback motion-bias-calibrate();
+    callback motion-bias-clear();
 
     // Power & RGB callbacks
     callback vib-changed(int, int);
@@ -947,6 +954,11 @@ export component AppWindow inherits Window {
                     imu-image: root.imu-image;
                     accel-text: root.accel-text;
                     gyro-text: root.gyro-text;
+                    gyro-dps-text: root.motion-gyro-dps-text;
+                    accel-g-text: root.motion-accel-g-text;
+                    bias-status-text: root.motion-bias-status-text;
+                    bias-busy: root.motion-bias-busy;
+                    bias-has-value: root.motion-bias-has-value;
                     mode: root.motion-mode;
                     sensor-type: root.motion-sensor-type;
                     shooting-mode: root.motion-shooting-mode;
@@ -983,6 +995,8 @@ export component AppWindow inherits Window {
                     curvature-changed(v) => { root.motion-curvature-changed(v); }
                     curve-resized(w, h) => { root.motion-curve-resized(w, h); }
                     apply-motion => { root.motion-apply(); }
+                    bias-calibrate => { root.motion-bias-calibrate(); }
+                    bias-clear => { root.motion-bias-clear(); }
                 }
             }
 

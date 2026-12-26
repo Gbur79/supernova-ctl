@@ -31,6 +31,9 @@ use supernova_core::fleet::{
     FleetEntry, FleetRegistry, MAX_FLEET_SLOT, MIN_FLEET_SLOT, evaluate_fw_compat,
     is_fw_string_full_verified, validate_alias, validate_slot,
 };
+use supernova_core::imu::{
+    BiasCalState, DEFAULT_BIAS_SAMPLES, accel_raw_to_g, format_bias_dps, gyro_raw_to_dps,
+};
 use supernova_core::ipc::{
     StatusSnapshot, now_epoch_ms, spawn_sibling_detached, validate_device_selector,
 };
@@ -192,6 +195,16 @@ fn format_motion_activation_key(trigger: u8, key: u8) -> String {
     }
 }
 
+fn format_motion_gyro_dps(gyr_dps: [f32; 3]) -> String {
+    let norm = |v: f32| if v.abs() < 0.05 { 0.0 } else { v };
+    format!(
+        "{:+.1}, {:+.1}, {:+.1} °/s",
+        norm(gyr_dps[0]),
+        norm(gyr_dps[1]),
+        norm(gyr_dps[2])
+    )
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes >= 1024 {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
@@ -300,6 +313,7 @@ struct UiController {
     backup_selected_path: Option<std::path::PathBuf>,
     fleet_device_paths: Vec<String>,
     fleet_devices: Vec<DiscoveredDevice>,
+    active_gyro_bias: Option<[i32; 3]>,
     fw_write_unlocked: bool,
     live_timer: Timer,
 }
@@ -392,6 +406,12 @@ impl UiController {
                     self.unsaved_changes = false;
                     self.pending_autosave_at = None;
                     self.fw_write_unlocked = false;
+                    self.active_gyro_bias = None;
+                    if let Ok(mut live) = self.worker.live_arc().lock() {
+                        live.reset_imu_state();
+                    }
+                    ui.set_motion_bias_busy(false);
+                    self.push_motion_bias_to_ui(ui);
                     self.clear_render_caches();
                     ui.set_fw_write_unlocked(false);
                     ui.set_disconnect_reason(SharedString::default());
@@ -412,6 +432,12 @@ impl UiController {
                     self.status = None;
                     self.pending_autosave_at = None;
                     self.fw_write_unlocked = false;
+                    self.active_gyro_bias = None;
+                    if let Ok(mut live) = self.worker.live_arc().lock() {
+                        live.reset_imu_state();
+                    }
+                    ui.set_motion_bias_busy(false);
+                    self.push_motion_bias_to_ui(ui);
                     self.clear_render_caches();
                     ui.set_connected(false);
                     ui.set_fw_unverified(false);
@@ -575,6 +601,8 @@ impl UiController {
         let fleet = FleetRegistry::load_default().unwrap_or_default();
         let active_entry = fleet.find_by_controller_mac(st.device_info.mac);
         let alias = active_entry.map(|e| e.alias.clone()).unwrap_or_default();
+        self.active_gyro_bias = active_entry.and_then(|e| e.gyro_bias_mlsb);
+        self.push_motion_bias_to_ui(ui);
         ui.set_active_alias_text(SharedString::from(alias.clone()));
         let fw_str = st.device_info.firmware_string();
         let fw_compat = evaluate_fw_compat(&st.device_info);
@@ -950,30 +978,118 @@ impl UiController {
         ui.set_rgb_led3(mk_col(3));
     }
 
+    fn push_motion_bias_to_ui(&self, ui: &AppWindow) {
+        if let Some(bias) = self.active_gyro_bias {
+            ui.set_motion_bias_has_value(true);
+            ui.set_motion_bias_status_text(SharedString::from(format!(
+                "{}  ({:?} mLSB)",
+                format_bias_dps(bias),
+                bias
+            )));
+        } else {
+            ui.set_motion_bias_has_value(false);
+            ui.set_motion_bias_status_text(SharedString::from(
+                "Not calibrated — click Auto-Zero with pad flat on a table",
+            ));
+        }
+    }
+
     fn render_imu_from_live(&mut self, ui: &AppWindow) {
         // Tab-visibility guard: skip IMU plotting entirely when tab is hidden.
         if self.active_tab != Tab::Motion {
             return;
         }
-        let Ok(live) = self.worker.live_arc().lock() else {
-            return;
+        let (img, latest_raw, filtered_accel, bias_state) = {
+            let Ok(mut live) = self.worker.live_arc().lock() else {
+                return;
+            };
+            if self.imu_renderer.is_none() {
+                self.imu_renderer = ImuPlotRenderer::new(IMU_W, IMU_H);
+            }
+            let img = self
+                .imu_renderer
+                .as_mut()
+                .map(|imu| imu.render_frame_image(&live.gyro_history, &live.accel_history));
+            let st = live.bias_cal.state();
+            if matches!(st, BiasCalState::Done(_) | BiasCalState::MovedTooMuch) {
+                live.bias_cal.cancel();
+            }
+            (img, live.latest, live.latest_filtered_accel, st)
         };
-        if self.imu_renderer.is_none() {
-            self.imu_renderer = ImuPlotRenderer::new(IMU_W, IMU_H);
-        }
-        if let Some(imu) = self.imu_renderer.as_mut() {
-            let img = imu.render_frame_image(&live.gyro_history, &live.accel_history);
+        if let Some(img) = img {
             ui.set_imu_image(img);
         }
-        if let Some(s) = live.latest {
+        match bias_state {
+            BiasCalState::Idle => {
+                if ui.get_motion_bias_busy() {
+                    ui.set_motion_bias_busy(false);
+                    self.push_motion_bias_to_ui(ui);
+                }
+            }
+            BiasCalState::Sampling { collected, target } => {
+                ui.set_motion_bias_busy(true);
+                ui.set_motion_bias_status_text(SharedString::from(format!(
+                    "Sampling {collected}/{target}… keep pad flat & still"
+                )));
+            }
+            BiasCalState::MovedTooMuch => {
+                ui.set_motion_bias_busy(false);
+                self.push_motion_bias_to_ui(ui);
+                ui.set_last_op_error(true);
+                ui.set_last_op_text(SharedString::from(
+                    "Auto-zero cancelled: controller moved during sampling",
+                ));
+            }
+            BiasCalState::Done(bias) => {
+                ui.set_motion_bias_busy(false);
+                self.active_gyro_bias = Some(bias);
+                self.push_motion_bias_to_ui(ui);
+                if self.demo {
+                    ui.set_last_op_error(false);
+                    ui.set_last_op_text(SharedString::from(format!(
+                        "Demo gyro bias measured (not saved): {}",
+                        format_bias_dps(bias)
+                    )));
+                } else if let Some(ref st) = self.status {
+                    let mac = st.device_info.mac;
+                    match FleetRegistry::load_default().and_then(|mut f| {
+                        f.set_gyro_bias_for_mac(mac, Some(bias))?;
+                        f.save_default()
+                    }) {
+                        Ok(()) => {
+                            ui.set_last_op_error(false);
+                            ui.set_last_op_text(SharedString::from(format!(
+                                "Saved host-side gyro bias: {}",
+                                format_bias_dps(bias)
+                            )));
+                        }
+                        Err(err) => {
+                            ui.set_last_op_error(true);
+                            ui.set_last_op_text(SharedString::from(format!(
+                                "Failed to save gyro bias: {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(s) = latest_raw {
+            let acc = filtered_accel.unwrap_or(s.accel);
+            let acc_g = accel_raw_to_g(acc);
+            let gyr_dps = gyro_raw_to_dps(s.gyro, self.active_gyro_bias);
             ui.set_accel_text(SharedString::from(format!(
                 "{}, {}, {}",
-                s.accel[0], s.accel[1], s.accel[2]
+                acc[0], acc[1], acc[2]
             )));
             ui.set_gyro_text(SharedString::from(format!(
                 "{}, {}, {}",
                 s.gyro[0], s.gyro[1], s.gyro[2]
             )));
+            ui.set_motion_accel_g_text(SharedString::from(format!(
+                "{:+.2}, {:+.2}, {:+.2} g",
+                acc_g[0], acc_g[1], acc_g[2]
+            )));
+            ui.set_motion_gyro_dps_text(SharedString::from(format_motion_gyro_dps(gyr_dps)));
         }
     }
 
@@ -1603,6 +1719,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backup_selected_path: None,
         fleet_device_paths: Vec::new(),
         fleet_devices: Vec::new(),
+        active_gyro_bias: None,
         fw_write_unlocked: false,
         live_timer: Timer::default(),
     }));
@@ -1952,6 +2069,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .dongle_version
                     .map(|v| v.firmware_hex())
                     .or_else(|| existing.as_ref().and_then(|e| e.last_dongle_fw.clone())),
+                gyro_bias_mlsb: existing.as_ref().and_then(|e| e.gyro_bias_mlsb),
                 notes: existing.as_ref().and_then(|e| e.notes.clone()),
             };
             if let Err(err) = fleet.upsert(entry).and_then(|()| fleet.save_default()) {
@@ -3122,6 +3240,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_motion_bias_calibrate(move || {
+            let g = c.borrow();
+            enum CalAction {
+                Started,
+                Cancelled,
+                NoStream,
+            }
+            let action = {
+                let Ok(mut live) = g.worker.live_arc().lock() else {
+                    return;
+                };
+                if matches!(live.bias_cal.state(), BiasCalState::Sampling { .. }) {
+                    live.bias_cal.cancel();
+                    CalAction::Cancelled
+                } else if !live.stream_active {
+                    CalAction::NoStream
+                } else {
+                    live.bias_cal.start(DEFAULT_BIAS_SAMPLES);
+                    CalAction::Started
+                }
+            };
+            if let Some(app) = w.upgrade() {
+                match action {
+                    CalAction::Started => {
+                        app.set_motion_bias_busy(true);
+                        app.set_motion_bias_status_text(SharedString::from(format!(
+                            "Sampling 0/{DEFAULT_BIAS_SAMPLES}… keep pad flat & still"
+                        )));
+                        app.set_last_op_error(false);
+                        app.set_last_op_text(SharedString::from(
+                            "Auto-zero started — keep controller flat on a level surface",
+                        ));
+                    }
+                    CalAction::Cancelled => {
+                        app.set_motion_bias_busy(false);
+                        g.push_motion_bias_to_ui(&app);
+                        app.set_last_op_error(false);
+                        app.set_last_op_text(SharedString::from("Auto-zero cancelled"));
+                    }
+                    CalAction::NoStream => {
+                        app.set_motion_bias_busy(false);
+                        app.set_last_op_error(true);
+                        app.set_last_op_text(SharedString::from(
+                            "Auto-zero unavailable: live IMU stream is not active",
+                        ));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_motion_bias_clear(move || {
+            let mut g = c.borrow_mut();
+            g.active_gyro_bias = None;
+            let save_err = if !g.demo
+                && let Some(ref st) = g.status
+            {
+                let mac = st.device_info.mac;
+                FleetRegistry::load_default()
+                    .and_then(|mut f| {
+                        f.set_gyro_bias_for_mac(mac, None)?;
+                        f.save_default()
+                    })
+                    .err()
+            } else {
+                None
+            };
+            if let Some(app) = w.upgrade() {
+                g.push_motion_bias_to_ui(&app);
+                if let Some(err) = save_err {
+                    app.set_last_op_error(true);
+                    app.set_last_op_text(SharedString::from(format!(
+                        "Failed to clear gyro bias: {err}"
+                    )));
+                } else {
+                    app.set_last_op_error(false);
+                    app.set_last_op_text(SharedString::from("Cleared host-side gyro bias"));
+                }
+            }
+        });
+    }
 
     // ---- Tab 4: 5. Power & RGB callbacks ----
     {
@@ -3376,6 +3580,18 @@ mod tests {
         assert_eq!(format_motion_activation_key(0, 0), "None (0x00)");
         assert_eq!(format_motion_activation_key(2, 0), "B (0x00)");
         assert_eq!(format_motion_activation_key(2, 5), "LT (0x05)");
+    }
+
+    #[test]
+    fn motion_gyro_dps_normalizes_negative_zero() {
+        assert_eq!(
+            format_motion_gyro_dps([-0.0, -0.04, 0.049]),
+            "+0.0, +0.0, +0.0 °/s"
+        );
+        assert_eq!(
+            format_motion_gyro_dps([-0.05, 0.05, -12.3]),
+            "-0.1, +0.1, -12.3 °/s"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! `0o600`, `O_NOFOLLOW`, atomic temp + `fsync` + `rename`).
 
 use crate::error::CoreError;
+use crate::imu::validate_gyro_bias_mlsb;
 use crate::model::{DeviceInfo, HsvLed, WireHue, format_mac, mac_hex, reverse_mac};
 use crate::protocol::parse_device_info;
 use crate::safety::AllowedOpcode;
@@ -262,6 +263,10 @@ pub struct FleetEntry {
     pub last_fw: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_dongle_fw: Option<String>,
+    /// Per-controller resting gyroscope bias in milli-LSB (`1000 = 1.000 LSB`).
+    /// Host-side only; never written to pad hardware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gyro_bias_mlsb: Option<[i32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -476,6 +481,11 @@ impl FleetRegistry {
             });
         }
         validate_slot_assignments(&parsed.entries)?;
+        for entry in &parsed.entries {
+            if let Some(bias) = entry.gyro_bias_mlsb {
+                validate_gyro_bias_mlsb(bias)?;
+            }
+        }
         Ok(parsed)
     }
 
@@ -545,6 +555,9 @@ impl FleetRegistry {
         entry.alias = validate_alias(&entry.alias)?;
         if let Some(s) = entry.slot {
             entry.slot = Some(validate_slot(s)?);
+        }
+        if let Some(bias) = entry.gyro_bias_mlsb {
+            validate_gyro_bias_mlsb(bias)?;
         }
         entry.usb_serial = entry
             .usb_serial
@@ -622,6 +635,61 @@ impl FleetRegistry {
                 .cmp(&b.alias.to_ascii_lowercase())
         });
         Ok(())
+    }
+
+    /// Updates or clears `gyro_bias_mlsb` for `mac` while preserving all other entry fields.
+    /// Creates a minimal `pad-<last6hex>` entry only when `bias` is `Some` and `mac` is unknown.
+    pub fn set_gyro_bias_for_mac(
+        &mut self,
+        mac: [u8; 6],
+        bias: Option<[i32; 3]>,
+    ) -> Result<(), CoreError> {
+        if let Some(b) = bias {
+            validate_gyro_bias_mlsb(b)?;
+        }
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.controller_mac
+                .is_some_and(|m| m == mac || reverse_mac(m) == mac)
+        }) {
+            existing.gyro_bias_mlsb = bias;
+            return Ok(());
+        }
+        let Some(b) = bias else {
+            return Ok(());
+        };
+        if mac == [0; 6] {
+            return Err(CoreError::InvalidValue {
+                field: "controller_mac",
+                detail: "cannot persist gyro bias for all-zero MAC".to_owned(),
+            });
+        }
+        let short_alias = format!("pad-{:02x}{:02x}{:02x}", mac[3], mac[4], mac[5]);
+        let alias = if self.find_by_alias(&short_alias).is_none() {
+            short_alias
+        } else {
+            let full_alias = format!("pad-{}", mac_hex(&mac));
+            if self.find_by_alias(&full_alias).is_none() {
+                full_alias
+            } else {
+                return Err(CoreError::InvalidValue {
+                    field: "alias",
+                    detail: format!("auto-generated alias '{full_alias}' already in use"),
+                });
+            }
+        };
+        self.upsert(FleetEntry {
+            alias,
+            slot: None,
+            controller_mac: Some(mac),
+            dongle_mac: None,
+            usb_serial: None,
+            ds4_uniq: None,
+            panel_color: None,
+            last_fw: None,
+            last_dongle_fw: None,
+            gyro_bias_mlsb: Some(b),
+            notes: None,
+        })
     }
 
     /// Removes an entry matched case-insensitively by `alias`. Returns `true` if removed.
@@ -891,6 +959,7 @@ mod tests {
             panel_color: Some([0x00, 0xaa, 0xff]),
             last_fw: Some("V1.2.4".to_owned()),
             last_dongle_fw: None,
+            gyro_bias_mlsb: None,
             notes: None,
         })
         .unwrap();
@@ -904,6 +973,7 @@ mod tests {
             panel_color: Some([0x00, 0xff, 0x88]),
             last_fw: Some("V1.1.9".to_owned()),
             last_dongle_fw: Some("0250917A".to_owned()),
+            gyro_bias_mlsb: None,
             notes: None,
         })
         .unwrap();
@@ -1263,6 +1333,7 @@ mod tests {
             panel_color: None,
             last_fw: None,
             last_dongle_fw: None,
+            gyro_bias_mlsb: None,
             notes: None,
         })
         .expect("initial insert ok");
@@ -1279,6 +1350,7 @@ mod tests {
                 panel_color: None,
                 last_fw: None,
                 last_dongle_fw: None,
+                gyro_bias_mlsb: None,
                 notes: None,
             })
             .expect_err("duplicate controller_mac rejected");
@@ -1295,6 +1367,7 @@ mod tests {
                 panel_color: None,
                 last_fw: None,
                 last_dongle_fw: None,
+                gyro_bias_mlsb: None,
                 notes: None,
             })
             .expect_err("reversed controller_mac rejected");
@@ -1312,6 +1385,7 @@ mod tests {
                 panel_color: None,
                 last_fw: None,
                 last_dongle_fw: None,
+                gyro_bias_mlsb: None,
                 notes: None,
             })
             .expect_err("duplicate dongle_mac rejected");
@@ -1329,6 +1403,7 @@ mod tests {
                 panel_color: None,
                 last_fw: None,
                 last_dongle_fw: None,
+                gyro_bias_mlsb: None,
                 notes: None,
             })
             .expect_err("duplicate usb_serial rejected");
@@ -1345,6 +1420,7 @@ mod tests {
             panel_color: Some([10, 20, 30]),
             last_fw: Some("V1.2.4".to_owned()),
             last_dongle_fw: None,
+            gyro_bias_mlsb: None,
             notes: None,
         })
         .expect("in-place update allowed");
@@ -1365,6 +1441,7 @@ mod tests {
             panel_color: None,
             last_fw: None,
             last_dongle_fw: None,
+            gyro_bias_mlsb: None,
             notes: None,
         };
 
@@ -1471,5 +1548,67 @@ mod tests {
             ensure_device_fw_writable(&mut wrong_link, true),
             Err(CoreError::UnexpectedDeviceType { found: 0x02 })
         ));
+    }
+
+    #[test]
+    fn gyro_bias_mlsb_persists_per_mac_and_validates_bounds() {
+        let mut reg = mk_registry();
+        let pad_alpha_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        reg.set_gyro_bias_for_mac(reverse_mac(pad_alpha_mac), Some([-9_520, 22_800, 4_850]))
+            .expect("update existing entry via reversed MAC");
+        let entry = reg.find_by_alias("PadAlpha").expect("alpha still exists");
+        assert_eq!(entry.gyro_bias_mlsb, Some([-9_520, 22_800, 4_850]));
+        assert_eq!(entry.panel_color, Some([0x00, 0xaa, 0xff]));
+
+        // Clearing unknown MAC is a no-op (no stray entry created).
+        let unknown_mac = [0x02, 0xaa, 0xbb, 0x12, 0x34, 0x56];
+        reg.set_gyro_bias_for_mac(unknown_mac, None)
+            .expect("clear unknown no-op");
+        assert!(reg.find_by_controller_mac(unknown_mac).is_none());
+
+        // Setting bias for unknown MAC creates a minimal pad-<last6hex> entry.
+        reg.set_gyro_bias_for_mac(unknown_mac, Some([-22_130, 5_510, -5_270]))
+            .expect("create minimal entry");
+        let created = reg.find_by_alias("pad-123456").expect("created alias");
+        assert_eq!(created.gyro_bias_mlsb, Some([-22_130, 5_510, -5_270]));
+
+        // All-zero MAC is rejected; colliding last-3-byte MAC falls back to full 12-hex alias.
+        assert!(reg.set_gyro_bias_for_mac([0; 6], Some([10, 0, 0])).is_err());
+        let colliding_mac = [0x02, 0xcc, 0xdd, 0x12, 0x34, 0x56];
+        reg.set_gyro_bias_for_mac(colliding_mac, Some([1_000, 2_000, 3_000]))
+            .expect("collision falls back to full hex alias");
+        assert_eq!(
+            reg.find_by_alias("pad-123456")
+                .and_then(|e| e.gyro_bias_mlsb),
+            Some([-22_130, 5_510, -5_270])
+        );
+        assert_eq!(
+            reg.find_by_alias("pad-02ccdd123456")
+                .and_then(|e| e.gyro_bias_mlsb),
+            Some([1_000, 2_000, 3_000])
+        );
+
+        // Out-of-range bias is rejected by both setter and loader.
+        assert!(
+            reg.set_gyro_bias_for_mac(pad_alpha_mac, Some([500_001, 0, 0]))
+                .is_err()
+        );
+        let dir = std::env::temp_dir().join(format!("supernova-fleet-bias-{}", std::process::id()));
+        let path = dir.join("fleet.json");
+        reg.save_at(&path).expect("save fleet");
+        let loaded = FleetRegistry::load_at(&path).expect("load fleet");
+        assert_eq!(
+            loaded
+                .find_by_alias("PadAlpha")
+                .and_then(|e| e.gyro_bias_mlsb),
+            Some([-9_520, 22_800, 4_850])
+        );
+        let bad_json = serde_json::json!({
+            "format": FLEET_FORMAT,
+            "entries": [{ "alias": "Bad", "gyro_bias_mlsb": [600000, 0, 0] }]
+        });
+        fs::write(&path, bad_json.to_string()).expect("write bad json");
+        assert!(FleetRegistry::load_at(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

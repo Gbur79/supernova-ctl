@@ -29,7 +29,7 @@ Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super 
 - **1. Buttons:** 3-zone HUD, remapping (`0x05/0x01–02`), Turbo (`0..30 Hz`), D-pad/hardware layout (`0x09/0x01`, `ABXY ↔ BAYX`), and `L4`/`R4` macros (`0x01/0x01–02`). USB protocol mode (`Switch ↔ XInput ↔ DS4`) is hardware-only (`View (-) + Menu (+)` for `2–3 s`).
 - **2. Sticks:** 1:1 `tiny-skia` ping-pong radar, circularity KPI, deadzones (`0x02/0x01–02`), interactive curve, and advanced options.
 - **3. Triggers:** 60 Hz trigger gauges, deadzones, software hair trigger (`0x03/0x01–02`), and response curve.
-- **4. Motion:** live IMU waveform and gyroscope mapping/curve settings (`0x04/0x01–04`).
+- **4. Motion:** live IMU waveform (`°/s` & `g`, RHS `X=Right / Y=Fwd / Z=Up`, `med3` `accel_x` glitch filter), host-side per-MAC gyroscope bias auto-zero (`supernova-ctl motion bias show|measure|clear`), and gyroscope mapping/curve settings (`0x04/0x01–04`).
 - **5. Power & RGB:** grip/trigger vibration (`0x06/0x01–02`) with safe test pulse and 4-zone `WireHue` RGB (`0x07/0x01–04`).
 - **6. Tester & Backups:** live `0x0A/0x03` (`125 Hz`) frame inspector, MAC/FW identity, and JSON backup/diff/restore (`Save to Pad: 0x08/03`).
 

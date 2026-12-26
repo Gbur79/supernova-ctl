@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use supernova_core::fleet::FleetRegistry;
+use supernova_core::imu::{AccelXMedian3, GyroBiasCalibrator};
 use supernova_core::model::{
     DpadLayout, DpadParam, HsvLed, KEY_ID_RANGE, KEY_L4, KEY_R4, KeyMapping, LightColor, LightMode,
     LightParam, LightZone, LiveState, MACRO_KEYS, MacroStep, MotionCurve, MotionMapping, Percent,
@@ -402,6 +403,11 @@ pub struct SharedLiveState {
     pub stream_active: bool,
     pub latest: Option<LiveState>,
     pub prev: Option<LiveState>,
+    /// Latest accelerometer reading with 3-sample median filter applied to `accel_x`
+    /// (`report[15]` MSB glitch guard); raw `latest.accel` and `raw_frames` stay untouched.
+    pub latest_filtered_accel: Option<[i16; 3]>,
+    accel_x_filter: AccelXMedian3,
+    pub bias_cal: GyroBiasCalibrator,
     pub last_sample_at: Option<Instant>,
     pub hz_estimate: f32,
     pub total_samples: u64,
@@ -427,6 +433,9 @@ impl Default for SharedLiveState {
             stream_active: false,
             latest: None,
             prev: None,
+            latest_filtered_accel: None,
+            accel_x_filter: AccelXMedian3::default(),
+            bias_cal: GyroBiasCalibrator::default(),
             last_sample_at: None,
             hz_estimate: 0.0,
             total_samples: 0,
@@ -500,14 +509,21 @@ impl SharedLiveState {
         self.ls_stats.push(lx, ly);
         self.rs_stats.push(rx, ry);
 
+        let filtered_accel = [
+            self.accel_x_filter.filter(state.accel[0]),
+            state.accel[1],
+            state.accel[2],
+        ];
+        self.latest_filtered_accel = Some(filtered_accel);
         if self.accel_history.len() == IMU_HISTORY_CAP {
             self.accel_history.pop_front();
         }
-        self.accel_history.push_back(state.accel);
+        self.accel_history.push_back(filtered_accel);
         if self.gyro_history.len() == IMU_HISTORY_CAP {
             self.gyro_history.pop_front();
         }
         self.gyro_history.push_back(state.gyro);
+        let _ = self.bias_cal.push(state.gyro);
 
         if let Some(bytes) = raw {
             if self.raw_frames.len() == RAW_LOG_CAP {
@@ -570,11 +586,22 @@ impl SharedLiveState {
         self.rs_stats.reset();
     }
 
+    pub fn reset_imu_state(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.accel_x_filter.reset();
+        self.latest_filtered_accel = None;
+        self.accel_history.clear();
+        self.gyro_history.clear();
+        self.bias_cal.cancel();
+    }
+
     pub fn mark_stream_off(&mut self) {
         self.seq = self.seq.wrapping_add(1);
         self.stream_active = false;
         self.hz_estimate = 0.0;
         self.window_count = 0;
+        self.accel_x_filter.reset();
+        self.bias_cal.cancel();
     }
 }
 
@@ -954,5 +981,47 @@ mod tests {
         assert!(hint_wired.contains("USB-C controller"));
         assert!(diagnose_disconnect_hint_at(&base, "permission denied").is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn push_sample_filters_accel_x_glitch_preserving_raw_latest_and_feeds_bias_cal() {
+        use supernova_core::imu::BiasCalState;
+        let mut live = SharedLiveState::default();
+        let t0 = Instant::now();
+        let mk = |ax: i16, gx: i16| LiveState {
+            ls_x: 128,
+            ls_y: 128,
+            rs_x: 128,
+            rs_y: 128,
+            lt: 0,
+            rt: 0,
+            btn_b10: 0,
+            btn_b11: 0,
+            btn_b12: 0,
+            btn_b13: 0,
+            btn_b14: 0,
+            accel: [ax, 100, 3530],
+            gyro: [gx, 22, 5],
+        };
+        live.bias_cal.start(10);
+        live.push_sample(mk(-187, -10), None, t0);
+        live.push_sample(mk(-186, -10), None, t0 + Duration::from_millis(8));
+        // Single-frame MSB glitch on report[15]: filtered history & KPI stay clean, raw latest keeps wire value.
+        live.push_sample(mk(32_581, -10), None, t0 + Duration::from_millis(16));
+        assert_eq!(live.latest.expect("latest").accel[0], 32_581);
+        assert_eq!(live.latest_filtered_accel.expect("filtered")[0], -186);
+        assert_eq!(live.accel_history.back().expect("history")[0], -186);
+        assert_eq!(
+            live.bias_cal.state(),
+            BiasCalState::Sampling {
+                collected: 3,
+                target: 10
+            }
+        );
+
+        live.reset_imu_state();
+        assert!(live.accel_history.is_empty());
+        assert!(live.latest_filtered_accel.is_none());
+        assert_eq!(live.bias_cal.state(), BiasCalState::Idle);
     }
 }

@@ -404,6 +404,7 @@ fn cmd_fleet_alias_set(args: &[String]) -> Result<(), CoreError> {
         panel_color: None,
         last_fw: None,
         last_dongle_fw: None,
+        gyro_bias_mlsb: None,
         notes: None,
     });
     let mut bind_current = false;

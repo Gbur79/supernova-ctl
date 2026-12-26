@@ -761,8 +761,9 @@ impl ImuPlotRenderer {
                 .copy_from_slice(&self.bg_pixmap.data()[start..end]);
         }
 
-        // Auto-fit gyro (+/- 8000 LSB default) & accel (+/- 8192 LSB ~ 2g on T4NPro 4096 LSB/g)
-        let mut gyro_peak = 4000.0f32;
+        // Auto-fit gyro (+/- 8000 LSB ~ 488 dps default, covering ±473 dps peaks measured on hardware)
+        // & accel (+/- 6600 LSB default ~ 1.6g on T4NPro 4096 LSB/g ±8g).
+        let mut gyro_peak = 8000.0f32;
         for s in gyro_history {
             for v in s {
                 gyro_peak = gyro_peak.max(f32::from(*v).abs());
