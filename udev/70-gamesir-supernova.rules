@@ -4,5 +4,6 @@
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", ATTRS{idProduct}=="103e", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3537", ATTRS{idProduct}=="100e", MODE="0660", TAG+="uaccess"
 
-# Disable USB autosuspend for 2.4GHz dongle (prevents periodic disconnects).
+# Disable USB autosuspend for 2.4GHz dongle and wired USB-C (prevents periodic disconnects).
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="3537", ATTR{idProduct}=="103e", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="3537", ATTR{idProduct}=="100e", ATTR{power/control}="on"

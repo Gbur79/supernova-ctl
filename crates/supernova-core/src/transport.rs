@@ -235,11 +235,17 @@ pub(crate) fn read_usb_serial(device_dir: &Path) -> Option<String> {
     let mut cur = Some(device_dir);
     for _ in 0..4 {
         let dir = cur?;
+        let is_usb_device = dir.join("idVendor").is_file() && dir.join("idProduct").is_file();
         if let Ok(raw) = fs::read_to_string(dir.join("serial")) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_owned());
             }
+        }
+        // Stop at the first USB device node so we never walk up into a root hub
+        // (`usbN/serial` holds the PCI bus address such as `0000:00:14.0`).
+        if is_usb_device {
+            return None;
         }
         cur = dir.parent();
     }
@@ -590,6 +596,45 @@ mod tests {
         assert_eq!(found[1].kind, AltModeKind::SwitchPro);
         assert_eq!(found[1].hid_uniq, None);
         assert_eq!(found[1].usb_serial, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_usb_serial_stops_at_usb_device_boundary_without_root_hub_fallback() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "supernova-usb-serial-bound-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let root_hub = root.join("usb2");
+        let usb_dev = root_hub.join("2-6");
+        let iface = usb_dev.join("2-6:1.0");
+        let hid_dev = iface.join("0003:054C:09CC.0001");
+        fs::create_dir_all(&hid_dev).expect("mkdir");
+
+        // Root hub exposes PCI address in `serial`.
+        fs::write(root_hub.join("idVendor"), "1d6b\n").expect("write");
+        fs::write(root_hub.join("idProduct"), "0002\n").expect("write");
+        fs::write(root_hub.join("serial"), "0000:00:14.0\n").expect("write");
+
+        // USB device without `serial` (e.g. DS4 with iSerial=0) must return None.
+        fs::write(usb_dev.join("idVendor"), "054c\n").expect("write");
+        fs::write(usb_dev.join("idProduct"), "09cc\n").expect("write");
+        assert_eq!(read_usb_serial(&hid_dev), None);
+
+        // Whitespace-only `serial` on the USB device must also stop and return None.
+        fs::write(usb_dev.join("serial"), "   \n").expect("write");
+        assert_eq!(read_usb_serial(&hid_dev), None);
+
+        // Non-empty `serial` on the USB device is returned cleanly.
+        fs::write(usb_dev.join("serial"), "11223344\n").expect("write");
+        assert_eq!(read_usb_serial(&hid_dev).as_deref(), Some("11223344"));
+
+        // Partial marker (only `idVendor`) on a child directory must not stop the walk.
+        fs::write(iface.join("idVendor"), "054c\n").expect("write");
+        assert_eq!(read_usb_serial(&hid_dev).as_deref(), Some("11223344"));
 
         let _ = fs::remove_dir_all(&root);
     }

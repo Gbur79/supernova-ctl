@@ -709,7 +709,7 @@ pub fn format_wrong_mode_hint(presence: UsbPresence) -> Option<(String, String)>
         format!("Switch Pro ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x})")
     };
     let message = format!(
-        "Detected {mode_hint} without Super Nova XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x}). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode."
+        "Detected {mode_hint} without Super Nova XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x}). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode (re-enumerates USB; if it ignores the combo or logs error -71, use a thick shielded USB-C data cable or the 2.4 GHz dongle {VENDOR_ID:04x}:{PID_DONGLE:04x})."
     );
     Some((mode_hint, message))
 }
@@ -1492,6 +1492,10 @@ mod tests {
         assert_eq!(mode_both, "DS4 (054c:09cc) / Switch Pro (057e:2009)");
         assert!(msg_both.contains(&mode_both));
         assert!(msg_both.contains("View (-) + Menu (+)"));
+        assert!(msg_both.contains("re-enumerates USB"));
+        assert!(msg_both.contains("error -71"));
+        assert!(msg_both.contains("shielded USB-C"));
+        assert!(msg_both.contains("3537:103e"));
 
         let ds4_only = UsbPresence {
             has_ds4: true,

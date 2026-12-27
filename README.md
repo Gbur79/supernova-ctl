@@ -61,6 +61,13 @@ Preview without hardware (or skip background tray autostart):
 ./target/release/supernova-gui --no-tray
 ```
 
+## USB-C Cable & Firmware Update Warning
+
+- **Cable sensitivity:** GameSir Super Nova controllers are sensitive to marginal USB-C cables — even the bundled cable can produce `error -71` / `EPROTO` on Linux (`xhci_hcd`) or `VID_0000` / `0xc0000011` enumeration errors on Windows.
+- **Firmware updates (critical):** before updating controller firmware in the official *GameSir Connect* app (Windows), use only a proven, stable, well-shielded USB data cable to avoid dropping the link mid-flash.
+- **Verified example & why it matters:** a thick, braided **Amazon Basics USB-A → USB-C USB 3.1 Gen1 (3 m, 15W)** cable passed full re-enumeration cleanly on both Linux and Windows. Shielding, thick `VBUS`/`GND` power conductors, and a snug USB-C plug are the deciding factors — because the controller enumerates as **USB Full-Speed (`12 Mbps`)**, any solid shielded USB 2.0 or 3.x data cable has plenty of bandwidth for full 1000 Hz input polling (do not confuse input polling with the `125 Hz` `0x0A/0x03` config/telemetry stream).
+- **Mode switching:** holding `View (-) + Menu (+)` for `2–3 s` forces a USB re-enumeration. If a wired cable drops or ignores the combo, try a better shielded cable or switch modes via the 2.4 GHz dongle (`3537:103e`).
+
 ## Self-Update
 
 Check, configure, or install verified GitHub Release updates from the CLI:
