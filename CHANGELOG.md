@@ -5,6 +5,22 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-27
+
+USB-C reliability fix, `read_usb_serial` boundary hardening, and wired autosuspend parity.
+
+### Fixed
+- Stopped `read_usb_serial()` at the first sysfs directory containing both `idVendor` and `idProduct` so devices without `iSerialNumber` (such as DS4 `054c:09cc`) return `None` instead of leaking the parent root hub's PCI bus address from `usbN/serial` (`crates/supernova-core/src/transport.rs`).
+
+### Added
+- Unit test `read_usb_serial_stops_at_usb_device_boundary_without_root_hub_fallback` covering missing serial, whitespace-only serial, valid serial, and partial `idVendor`-only child marker.
+- `USB-C Cable & Firmware Update Warning` section in `README.md` covering cable sensitivity, critical *GameSir Connect* firmware update guidance, USB Full-Speed (`12 Mbps`) bandwidth vs shielding/power notes, and `View (-) + Menu (+)` re-enumeration fallback.
+
+### Changed
+- Extended `format_wrong_mode_hint()` (`crates/supernova-core/src/ipc.rs`) to explain that `View (-) + Menu (+)` re-enumerates USB and to suggest a thick shielded USB-C data cable or the 2.4 GHz dongle (`3537:103e`) on `error -71` / no response.
+- Added `ATTR{power/control}="on"` for wired USB-C (`3537:100e`) in `udev/70-gamesir-supernova.rules` for parity with the 2.4 GHz dongle (`3537:103e`).
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.3.1`.
+
 ## [0.3.0] - 2026-12-27
 
 Self-update engine, GUI update UX, and automated GitHub release workflow.
