@@ -39,6 +39,7 @@ use supernova_core::snapshot::{
 use supernova_core::transport::{
     DEFAULT_TIMEOUT, DiscoveredDevice, HidrawTransport, Link, discover_devices,
 };
+use supernova_core::update::{check_for_updates, execute_update};
 
 use crate::state::{
     EditableConfig, SharedLiveState, WorkerCmd, WorkerEvent, diagnose_disconnect_hint_at,
@@ -342,6 +343,7 @@ impl WorkerHandle {
                     lease: StreamLease::new(),
                     session_backup_done: false,
                     device_cache: DeviceStateCache::default(),
+                    update_busy: Arc::new(AtomicBool::new(false)),
                     pulse_deadline: None,
                     demo_start: Instant::now(),
                     last_demo_tick: Instant::now(),
@@ -450,6 +452,7 @@ struct WorkerRunner {
     lease: StreamLease,
     session_backup_done: bool,
     device_cache: DeviceStateCache,
+    update_busy: Arc<AtomicBool>,
     pulse_deadline: Option<Instant>,
     demo_start: Instant,
     last_demo_tick: Instant,
@@ -1529,8 +1532,90 @@ impl WorkerRunner {
                     });
                 }
             }
+            WorkerCmd::CheckUpdate { force } => self.spawn_update_check(force),
+            WorkerCmd::InstallUpdate { running_version } => {
+                self.spawn_update_install(running_version);
+            }
             WorkerCmd::HotplugChanged => self.handle_hotplug_changed(),
             WorkerCmd::Shutdown => {}
+        }
+    }
+
+    fn spawn_update_check(&self, force: bool) {
+        if self
+            .update_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let busy = Arc::clone(&self.update_busy);
+        let evt_tx = self.evt_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        let res = thread::Builder::new()
+            .name("supernova-update-check".to_owned())
+            .spawn(move || {
+                struct ResetBusy(Arc<AtomicBool>);
+                impl Drop for ResetBusy {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetBusy(busy);
+                let (report, _) = check_for_updates(env!("CARGO_PKG_VERSION"), force);
+                let _ = evt_tx.send(WorkerEvent::UpdateChecked {
+                    report: Box::new(report),
+                    silent: !force,
+                });
+                (wake)();
+            });
+        if let Err(err) = res {
+            self.update_busy.store(false, Ordering::Release);
+            if force {
+                self.emit(WorkerEvent::UpdateCheckFailed {
+                    message: format!("Failed to start update check: {err}"),
+                });
+            }
+        }
+    }
+
+    fn spawn_update_install(&self, running_version: String) {
+        if self
+            .update_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.emit(WorkerEvent::UpdateInstallFinished(Err(
+                "Another update operation is already in progress.".to_owned(),
+            )));
+            return;
+        }
+        let busy = Arc::clone(&self.update_busy);
+        let evt_tx = self.evt_tx.clone();
+        let wake = Arc::clone(&self.wake_ui);
+        let res = thread::Builder::new()
+            .name("supernova-update-install".to_owned())
+            .spawn(move || {
+                struct ResetBusy(Arc<AtomicBool>);
+                impl Drop for ResetBusy {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetBusy(busy);
+                let _ = evt_tx.send(WorkerEvent::UpdatePhase {
+                    message: "Downloading, verifying SHA-256 & ZERO-GL, installing…".to_owned(),
+                });
+                (wake)();
+                let outcome = execute_update(&running_version, false).map_err(|e| e.to_string());
+                let _ = evt_tx.send(WorkerEvent::UpdateInstallFinished(outcome));
+                (wake)();
+            });
+        if let Err(err) = res {
+            self.update_busy.store(false, Ordering::Release);
+            self.emit(WorkerEvent::UpdateInstallFinished(Err(format!(
+                "Failed to start update installer: {err}"
+            ))));
         }
     }
 

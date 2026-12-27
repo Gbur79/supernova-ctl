@@ -244,6 +244,7 @@ impl PollPort for LivePollPort<'_> {
                                 last_seen_saved_ms: 0,
                                 access_hint: None,
                                 last_error: None,
+                                available_update: None,
                                 updated_at_epoch_ms: now_epoch_ms(),
                                 pad_mac: Some(pad_mac),
                                 alias,

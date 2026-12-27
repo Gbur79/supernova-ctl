@@ -61,6 +61,22 @@ Preview without hardware (or skip background tray autostart):
 ./target/release/supernova-gui --no-tray
 ```
 
+## Self-Update
+
+Check, configure, or install verified GitHub Release updates from the CLI:
+
+```bash
+supernova-ctl update check [--json] [--refresh]
+supernova-ctl update install [--dry-run] [--json]
+supernova-ctl update auto-check on|off [--json]
+```
+
+- **GUI & tray:** the GUI header shows `App vX.Y.Z` (or `▲ vX.Y.Z` when an update is available) with a dismissible `34px` banner and an Update Modal; `supernova-tray` adds an `Update available: vX.Y.Z` menu entry that opens or raises `supernova-gui` without blocking the SNI thread. Both share the 6-hour cache and `auto_check` preference from `supernova-core::update`.
+- **Opt-out:** set `SUPERNOVA_NO_UPDATE_CHECK=1` (also accepts `true`/`yes`) or run `supernova-ctl update auto-check off`.
+- **Safety & preserved state:** downloads are restricted to allowlisted GitHub release endpoints, verified against `SHA256SUMS`, validated for flat GNU tar layout, `ldd` `ZERO-GL` linkage, and `--version` parity across all 3 binaries, then swapped atomically with rollback on failure. User data is preserved:
+  - `$XDG_CONFIG_HOME/supernova-ctl/fleet.json`
+  - `$XDG_STATE_HOME/supernova-ctl/backups/`
+
 ## License
 
 Project source code is licensed under the [MIT License](LICENSE). GUI/tray binaries link [Slint](https://slint.dev/), which is dual/triple-licensed under `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`.

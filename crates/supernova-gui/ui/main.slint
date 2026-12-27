@@ -397,8 +397,33 @@ export component AppWindow inherits Window {
     in property <bool> backup-preview-ready: false;
     in-out property <bool> backup-confirm-restore: false;
 
+    // App version & self-update UI (distinct from controller hardware FW pill in header)
+    in property <string> app-version-pill-text: "App v0.3.0";
+    in property <bool> update-pill-available: false;
+    in property <bool> update-banner-visible: false;
+    in property <string> update-banner-text: "";
+    in-out property <bool> update-modal-open: false;
+    in property <bool> update-preview-mode: false;
+    in property <bool> update-busy: false;
+    in property <string> update-current-version: "v0.3.0";
+    in property <string> update-latest-version: "Not checked yet";
+    in property <string> update-origin-label: "Unknown";
+    in property <[string]> update-preserved-paths: [];
+    in-out property <bool> update-auto-check: true;
+    in property <string> update-status-text: "";
+    in property <bool> update-status-error: false;
+    in property <bool> update-install-allowed: false;
+    in property <string> update-install-btn-text: "Install Update & Restart";
+    in property <bool> update-release-url-allowed: false;
+
     // Global callbacks
     callback tab-changed(int);
+    callback open-update-modal();
+    callback update-dismiss-clicked();
+    callback update-auto-check-toggled(bool);
+    callback update-check-now-clicked();
+    callback update-release-notes-clicked();
+    callback update-install-clicked();
     callback set-stream-mode(int);
     callback reconnect-clicked();
     callback reload-clicked();
@@ -622,7 +647,7 @@ export component AppWindow inherits Window {
                 }
                 VerticalLayout {
                     alignment: center;
-                    ActionButton {
+                    header-save-btn := ActionButton {
                         text: root.unsaved-changes ? "Save to Pad (0x08/03) *" : "Save to Pad (0x08/03)";
                         primary: root.unsaved-changes && root.connected;
                         active: !root.unsaved-changes && root.connected;
@@ -685,7 +710,7 @@ export component AppWindow inherits Window {
         }
 
         // 2. Navigation Tab Bar (34px, vertical-stretch: 0)
-        Rectangle {
+        nav-tab-bar := Rectangle {
             height: 34px;
             vertical-stretch: 0;
             background: Theme.bg-header.darker(0.15);
@@ -701,17 +726,54 @@ export component AppWindow inherits Window {
                 TabButton { label: "3. Triggers"; active: root.active-tab == 2; clicked => { root.active-tab = 2; root.tab-changed(2); } }
                 TabButton { label: "4. Motion"; active: root.active-tab == 3; clicked => { root.active-tab = 3; root.tab-changed(3); } }
                 TabButton { label: "5. Power & RGB"; active: root.active-tab == 4; clicked => { root.active-tab = 4; root.tab-changed(4); } }
-                TabButton { label: "6. Tester"; active: root.active-tab == 5; clicked => { root.active-tab = 5; root.tab-changed(5); } }
+                tab-tester-btn := TabButton { label: "6. Tester"; active: root.active-tab == 5; clicked => { root.active-tab = 5; root.tab-changed(5); } }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 if root.unsaved-changes: VerticalLayout {
                     alignment: center;
-                    StatusPill {
+                    ram-unsaved-pill := StatusPill {
                         text: "RAM unsaved";
                         fg: Theme.amber;
                         bg: Theme.amber-soft;
                         border-col: Theme.amber.with-alpha(0.6);
+                    }
+                }
+
+                // Software version pill — clearly separated from hardware FW pill in header.
+                VerticalLayout {
+                    alignment: center;
+                    app-version-pill := Rectangle {
+                        height: 24px;
+                        vertical-stretch: 0;
+                        horizontal-stretch: 0;
+                        border-radius: Theme.radius-pill;
+                        border-width: 1px;
+                        border-color: root.update-pill-available
+                            ? Theme.amber.with-alpha(0.8)
+                            : (ver-ta.has-hover ? Theme.border-strong : Theme.border);
+                        background: root.update-pill-available
+                            ? (ver-ta.has-hover ? Theme.amber.with-alpha(0.26) : Theme.amber-soft)
+                            : (ver-ta.has-hover ? Theme.bg-control-hover : Theme.bg-control);
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            alignment: center;
+                            Text {
+                                text: root.app-version-pill-text;
+                                font-size: Theme.fs-meta;
+                                font-family: Theme.font-mono;
+                                font-weight: root.update-pill-available ? 700 : 600;
+                                color: root.update-pill-available ? Theme.amber : Theme.text-label;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        ver-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-update-modal(); }
+                        }
                     }
                 }
             }
@@ -721,6 +783,64 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: 1px;
                 background: Theme.border;
+            }
+        }
+
+        // 2b. Conditional Update Alert Banner (34px when visible, 0px when hidden/dismissed; sits above !connected)
+        if root.update-banner-visible: update-banner := Rectangle {
+            height: 34px;
+            vertical-stretch: 0;
+            background: Theme.amber-soft;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: stretch;
+
+                Text {
+                    text: root.update-banner-text;
+                    font-size: Theme.fs-body;
+                    font-weight: 600;
+                    color: Theme.amber;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    update-banner-details-btn := ActionButton {
+                        text: "Details";
+                        btn-height: 24px;
+                        clicked => { root.open-update-modal(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    update-banner-install-btn := ActionButton {
+                        text: root.update-preview-mode ? "Install (Preview)" : "Install Update";
+                        primary: root.update-install-allowed && !root.update-busy;
+                        enabled: root.update-install-allowed && !root.update-busy;
+                        btn-height: 24px;
+                        clicked => { root.update-install-clicked(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    update-banner-dismiss-btn := ActionButton {
+                        text: "Dismiss";
+                        btn-height: 24px;
+                        clicked => { root.update-dismiss-clicked(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.amber.with-alpha(0.55);
             }
         }
 
@@ -1227,6 +1347,192 @@ export component AppWindow inherits Window {
                                     clicked => { root.backup-confirm-restore = false; }
                                 }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Software Update modal overlay (works both connected and disconnected)
+            if root.update-modal-open: update-modal-backdrop := Rectangle {
+                x: 0; y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: #00000088;
+
+                TouchArea {
+                    clicked => {
+                        if !root.update-busy {
+                            root.update-modal-open = false;
+                        }
+                    }
+                }
+
+                update-modal := Rectangle {
+                    x: max(16px, (parent.width - 560px) / 2);
+                    y: max(16px, (parent.height - 404px) / 2);
+                    width: min(560px, parent.width - 32px);
+                    height: min(404px, parent.height - 32px);
+
+                    TouchArea {}
+
+                    Card {
+                        x: 0; y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        inner-padding: 12px;
+
+                        HorizontalLayout {
+                            height: 28px;
+                            vertical-stretch: 0;
+                            spacing: 8px;
+                            Text {
+                                text: "SOFTWARE UPDATE";
+                                font-size: Theme.fs-title;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if root.update-preview-mode: VerticalLayout {
+                                alignment: center;
+                                StatusPill {
+                                    text: "PREVIEW";
+                                    fg: Theme.purple;
+                                    bg: Theme.purple-soft;
+                                    border-col: Theme.purple.with-alpha(0.6);
+                                }
+                            }
+                            ActionButton {
+                                text: "Close";
+                                btn-height: 26px;
+                                enabled: !root.update-busy;
+                                clicked => { root.update-modal-open = false; }
+                            }
+                        }
+
+                        // Version & install origin block
+                        Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: Theme.radius-control;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: Theme.bg-well;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    height: 20px;
+                                    spacing: 8px;
+                                    Text { text: "Current version"; width: 130px; font-size: Theme.fs-body; color: Theme.text-label; vertical-alignment: center; }
+                                    Text { text: root.update-current-version; font-size: Theme.fs-body; font-family: Theme.font-mono; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    height: 20px;
+                                    spacing: 8px;
+                                    Text { text: "Latest release"; width: 130px; font-size: Theme.fs-body; color: Theme.text-label; vertical-alignment: center; }
+                                    Text {
+                                        text: root.update-latest-version;
+                                        font-size: Theme.fs-body;
+                                        font-family: Theme.font-mono;
+                                        font-weight: 700;
+                                        color: root.update-pill-available ? Theme.amber : Theme.text-muted;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    height: 20px;
+                                    spacing: 8px;
+                                    Text { text: "Install origin"; width: 130px; font-size: Theme.fs-body; color: Theme.text-label; vertical-alignment: center; }
+                                    Text {
+                                        text: root.update-origin-label;
+                                        font-size: Theme.fs-body;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Preserved user data paths
+                        Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: Theme.radius-control;
+                            border-width: 1px;
+                            border-color: Theme.green.with-alpha(0.35);
+                            background: Theme.green-soft.with-alpha(0.16);
+
+                            VerticalLayout {
+                                padding: 9px;
+                                spacing: 3px;
+                                Text {
+                                    text: "PRESERVED ACROSS UPDATES";
+                                    font-size: Theme.fs-meta;
+                                    font-weight: 700;
+                                    color: Theme.green;
+                                }
+                                for path in root.update-preserved-paths: Text {
+                                    text: "• " + path;
+                                    font-size: Theme.fs-meta;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        ToggleSwitch {
+                            label: "Check for updates automatically on startup";
+                            checked: root.update-auto-check;
+                            enabled: !root.update-busy;
+                            toggled(b) => {
+                                root.update-auto-check = b;
+                                root.update-auto-check-toggled(b);
+                            }
+                        }
+
+                        if root.update-status-text != "": Text {
+                            text: root.update-status-text;
+                            font-size: Theme.fs-meta;
+                            font-family: Theme.font-mono;
+                            color: root.update-status-error
+                                ? Theme.red
+                                : (root.update-busy ? Theme.accent : (root.update-preview-mode ? Theme.amber : Theme.text-label));
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle { vertical-stretch: 1; background: transparent; }
+
+                        HorizontalLayout {
+                            height: 30px;
+                            vertical-stretch: 0;
+                            spacing: 8px;
+
+                            ActionButton {
+                                text: "Check now";
+                                btn-height: 28px;
+                                enabled: !root.update-busy && !root.update-preview-mode;
+                                clicked => { root.update-check-now-clicked(); }
+                            }
+                            ActionButton {
+                                text: "Release notes";
+                                btn-height: 28px;
+                                enabled: root.update-release-url-allowed;
+                                clicked => { root.update-release-notes-clicked(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            ActionButton {
+                                text: root.update-install-btn-text;
+                                primary: root.update-install-allowed && !root.update-busy;
+                                enabled: root.update-install-allowed && !root.update-busy;
+                                btn-height: 28px;
+                                clicked => { root.update-install-clicked(); }
                             }
                         }
                     }

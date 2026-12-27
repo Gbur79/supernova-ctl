@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Build, verify (strip, ZERO-GL), and publish x86_64-linux release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag matches workspace version and CI env is clean
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -n "${SLINT_EMIT_DEBUG_INFO+x}" ]]; then
+            echo "FAIL: SLINT_EMIT_DEBUG_INFO must not be set in release builds"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "FAIL: invalid SemVer tag '$RELEASE_TAG'"
+            exit 1
+          fi
+          ws_version=$(awk '
+            /^\[workspace\.package\]$/ { in_sec = 1; next }
+            /^\[/ { in_sec = 0 }
+            in_sec && /^version[[:space:]]*=/ {
+              gsub(/"/, "", $3)
+              print $3
+              exit
+            }
+          ' Cargo.toml)
+          if [[ -z "$ws_version" || "v$ws_version" != "$RELEASE_TAG" ]]; then
+            echo "FAIL: tag '$RELEASE_TAG' does not match Cargo.toml workspace version '$ws_version'"
+            exit 1
+          fi
+          echo "Verified tag $RELEASE_TAG == workspace version $ws_version"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            shellcheck \
+            desktop-file-utils \
+            udev \
+            file
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Run strict verification gate
+        run: ./dev-tools/verify-rust.sh --strict-tools --zero-gl --deny
+
+      - name: Build stripped release binaries
+        run: cargo build --release --locked --offline -p supernova-cli -p supernova-gui -p supernova-tray
+
+      - name: Verify stripped binaries, ZERO-GL linkage, and --version output
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -n "${SLINT_EMIT_DEBUG_INFO+x}" ]]; then
+            echo "FAIL: SLINT_EMIT_DEBUG_INFO must not be set during release verification"
+            exit 1
+          fi
+          expected_ver="${RELEASE_TAG#v}"
+          gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so|libdrm\.so'
+          for bin in supernova-ctl supernova-gui supernova-tray; do
+            path="target/release/$bin"
+            [[ -f "$path" && -x "$path" ]] || { echo "MISSING: $path"; exit 1; }
+            info=$(LC_ALL=C file --brief -- "$path")
+            [[ "$info" != *"not stripped"* && "$info" == *"stripped"* ]] || {
+              echo "UNSTRIPPED: $path ($info)"
+              exit 1
+            }
+            ldd_out=$(LC_ALL=C ldd -- "$path")
+            if grep -qE "$gl_re" <<< "$ldd_out"; then
+              echo "ZERO-GL FAIL: $path"
+              grep -E "$gl_re" <<< "$ldd_out"
+              exit 1
+            fi
+            ver_out=$("$path" --version)
+            [[ "$ver_out" == "$bin $expected_ver" ]] || {
+              echo "VERSION MISMATCH: expected '$bin $expected_ver', got '$ver_out'"
+              exit 1
+            }
+            echo "OK: $bin ($expected_ver, stripped, ZERO-GL)"
+          done
+
+      - name: Package release archive and SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -Eeuo pipefail
+          archive="supernova-ctl-${RELEASE_TAG}-x86_64-linux.tar.gz"
+          rm -rf dist
+          mkdir -p dist
+          tar -C target/release --numeric-owner --owner=0 --group=0 \
+            -czf "dist/$archive" \
+            supernova-ctl supernova-gui supernova-tray
+          tar -tvzf "dist/$archive" --numeric-owner
+          (
+            cd dist
+            sha256sum -- "$archive" > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -Eeuo pipefail
+          archive="supernova-ctl-${RELEASE_TAG}-x86_64-linux.tar.gz"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --clobber "dist/$archive" "dist/SHA256SUMS"
+          else
+            create_args=(
+              --title "supernova-ctl $RELEASE_TAG"
+              --generate-notes
+              --verify-tag
+            )
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "dist/$archive" "dist/SHA256SUMS" "${create_args[@]}"
+          fi

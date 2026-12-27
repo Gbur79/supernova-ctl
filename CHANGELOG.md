@@ -5,6 +5,24 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+Self-update engine, GUI update UX, and automated GitHub release workflow.
+
+### Added
+- `supernova-core::exec` and `supernova-core::update` providing strict SemVer comparison, allowlisted GitHub Releases checking, `SHA256SUMS` verification, flat GNU tar manifest validation, `ldd` ZERO-GL checks, `--version` smoke checks across all 3 managed binaries, and atomic swap with rollback.
+- CLI subcommand `supernova-ctl update [check|install|auto-check]` with `--json`, `--refresh`, and `--dry-run` flags plus unit tests for argument parsing and JSON/text formatting (`crates/supernova-cli/src/update_cmd.rs`).
+- GUI self-update pill (`App vX.Y.Z` / `▲ vX.Y.Z`), dismissible `34px` update banner, Update Modal with preserved-path summary, `-V`/`--version`, `--demo --preview-update` offline preview mode, and headless geometry regression tests (`crates/supernova-gui/src/update_ui.rs`, `ui/main.slint`).
+- System tray `Update available: vX.Y.Z` menu entry in `supernova-tray` reusing `supernova-core::update` (non-blocking background check respecting `auto_check`, `SUPERNOVA_NO_UPDATE_CHECK`, and the 6-hour cache TTL) to open or raise `supernova-gui`.
+- `.github/workflows/release.yml` publishing `supernova-ctl-<tag>-x86_64-linux.tar.gz` and `SHA256SUMS` on `v*` tags using SHA-pinned actions, verifying tag/version parity, `stripped` binaries, `ZERO-GL` linkage (including `libdrm.so`), `--version` output, and clean CI environment (`SLINT_EMIT_DEBUG_INFO` unset).
+
+### Changed
+- Bumped workspace version and Arch Linux packaging (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.3.0`.
+- Enabled Slint debug info in `crates/supernova-gui/build.rs` exclusively for `PROFILE == "debug"` builds so headless `ElementHandle` geometry tests run without adding overhead to release builds.
+- Preserved `--no-tray` alongside `--device` across GUI self-update restarts (`build_restart_args` / `spawn_restart_gui`).
+- Narrowed `.github/workflows/release.yml` workflow-level permissions to `permissions: {}` with `contents: write` scoped strictly to the `publish` job.
+- Documented Self-Update CLI/GUI/tray usage, flags, opt-out environment variable, preserved paths, and `SHA256SUMS` + `ZERO-GL` verification in `README.md`.
+
 ## [0.2.0] - 2026-12-26
 
 First feature and hardening update after the initial GitHub release.

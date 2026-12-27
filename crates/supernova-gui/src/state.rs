@@ -20,6 +20,7 @@ use supernova_core::protocol::{
 };
 use supernova_core::snapshot::{BackupFile, BlockDiff, FullStatus, from_hex, to_hex};
 use supernova_core::transport::DiscoveredDevice;
+use supernova_core::update::{UpdateCheckReport, UpdateInstallReport};
 
 pub const TRAIL_CAP: usize = 128;
 pub const TRAIL_MAX_AGE: Duration = Duration::from_millis(850);
@@ -753,6 +754,12 @@ pub enum WorkerCmd {
     PreviewRestore(PathBuf),
     RestoreBackup(PathBuf),
     SetAllowUnverifiedFw(bool),
+    CheckUpdate {
+        force: bool,
+    },
+    InstallUpdate {
+        running_version: String,
+    },
     HotplugChanged,
     Shutdown,
 }
@@ -788,6 +795,17 @@ pub enum WorkerEvent {
         message: String,
         config: Box<EditableConfig>,
     },
+    UpdateChecked {
+        report: Box<UpdateCheckReport>,
+        silent: bool,
+    },
+    UpdateCheckFailed {
+        message: String,
+    },
+    UpdatePhase {
+        message: String,
+    },
+    UpdateInstallFinished(Result<UpdateInstallReport, String>),
     Error {
         message: String,
     },

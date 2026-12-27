@@ -1,6 +1,7 @@
 //! Core library for configuring the GameSir Super Nova (`T4NPro`) on Linux.
 
 pub mod error;
+pub mod exec;
 pub mod fleet;
 pub mod hotplug;
 pub mod imu;
@@ -12,6 +13,7 @@ pub mod safety;
 pub mod snapshot;
 pub mod sync;
 pub mod transport;
+pub mod update;
 
 pub use imu::{ACCEL_FULL_SCALE_G, ACCEL_LSB_PER_G, GYRO_FULL_SCALE_DPS, GYRO_LSB_PER_DPS};
 pub use model::{POLLING_HZ, TURBO_MAX_HZ};

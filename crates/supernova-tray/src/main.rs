@@ -25,6 +25,10 @@ use supernova_core::hotplug::{
 };
 use supernova_core::ipc::{current_euid, gui_socket_path, now_epoch_ms, tray_lock_path};
 use supernova_core::ops::{install_interrupt_handler, open_owner_lock_file};
+use supernova_core::update::{
+    check_for_updates, default_prefs_path, is_update_disabled_by_env, now_epoch_secs,
+    read_update_prefs_at,
+};
 
 use crate::backend::{
     ActionOutcome, LivePollPort, PollOutcome, apply_brightness_ram, apply_layout_ram,
@@ -33,8 +37,9 @@ use crate::backend::{
 };
 use crate::state::{
     FleetAlertTracker, MenuAction, TraySnapshot, build_assigned_pads,
-    carry_forward_busy_device_telemetry, collect_pad_meta, format_battery_alert, is_busy_mode,
-    next_poll_interval, watcher_backoff_delay,
+    carry_forward_busy_device_telemetry, collect_pad_meta, extract_available_update,
+    format_battery_alert, is_busy_mode, next_poll_interval, should_poll_update_cache,
+    watcher_backoff_delay,
 };
 use crate::tray::{IdleTray, PadTray};
 
@@ -49,6 +54,7 @@ struct IdleHandle {
     last_busy: bool,
     last_access_hint: Option<String>,
     last_error: Option<String>,
+    last_available_update: Option<String>,
 }
 
 struct PadHandle {
@@ -57,6 +63,7 @@ struct PadHandle {
     last_pad: crate::state::AssignedPad,
     last_demo: bool,
     last_error: Option<String>,
+    last_available_update: Option<String>,
 }
 
 struct TrayManager {
@@ -144,10 +151,12 @@ impl TrayManager {
                 if entry.last_busy != snapshot.busy
                     || entry.last_access_hint != snapshot.access_hint
                     || entry.last_error != snapshot.last_error
+                    || entry.last_available_update != snapshot.available_update
                 {
                     entry.last_busy = snapshot.busy;
                     entry.last_access_hint = snapshot.access_hint.clone();
                     entry.last_error = snapshot.last_error.clone();
+                    entry.last_available_update = snapshot.available_update.clone();
                     let next = snapshot.clone();
                     let _ = entry.handle.update(move |t| t.state = next);
                 }
@@ -161,6 +170,7 @@ impl TrayManager {
                             last_busy: snapshot.busy,
                             last_access_hint: snapshot.access_hint.clone(),
                             last_error: snapshot.last_error.clone(),
+                            last_available_update: snapshot.available_update.clone(),
                         });
                         self.retry_after = None;
                     }
@@ -194,6 +204,7 @@ impl TrayManager {
         }
 
         let demo = snapshot.demo;
+        let available_update = snapshot.available_update.clone();
         for pad in assigned {
             let slot = pad.slot;
             let last_error = snapshot.last_error.clone();
@@ -201,19 +212,23 @@ impl TrayManager {
                 if entry.last_pad != pad
                     || entry.last_demo != demo
                     || entry.last_error != last_error
+                    || entry.last_available_update != available_update
                 {
                     entry.last_pad = pad.clone();
                     entry.last_demo = demo;
                     entry.last_error = last_error.clone();
+                    entry.last_available_update = available_update.clone();
+                    let upd = available_update.clone();
                     let _ = entry
                         .handle
-                        .update(move |t| t.apply_update(pad, demo, last_error));
+                        .update(move |t| t.apply_update(pad, demo, last_error, upd));
                 }
             } else if self.can_spawn() {
                 let item = PadTray::new(
                     pad.clone(),
                     demo,
                     last_error.clone(),
+                    available_update.clone(),
                     self.action_tx.clone(),
                 );
                 match item.assume_sni_available(true).spawn() {
@@ -226,6 +241,7 @@ impl TrayManager {
                                 last_pad: pad,
                                 last_demo: demo,
                                 last_error,
+                                last_available_update: available_update.clone(),
                             },
                         );
                         self.retry_after = None;
@@ -458,6 +474,37 @@ fn spawn_hotplug_thread(
     }
 }
 
+fn maybe_spawn_update_check(
+    last_check: &mut Option<u64>,
+    now_secs: u64,
+    state: &mut TraySnapshot,
+    action_tx: &mpsc::Sender<MenuAction>,
+    shared_state: &SharedSnapshot,
+) {
+    if !should_poll_update_cache(*last_check, now_secs) {
+        return;
+    }
+    *last_check = Some(now_secs);
+    if is_update_disabled_by_env() || !read_update_prefs_at(&default_prefs_path()).auto_check {
+        if state.available_update.take().is_some() {
+            push_snapshot(shared_state, state);
+        }
+        return;
+    }
+    let tx = action_tx.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("tray-update-check".to_owned())
+        .spawn(move || {
+            let (report, _) = check_for_updates(env!("CARGO_PKG_VERSION"), false);
+            let _ = tx.send(MenuAction::UpdateCheckResult {
+                version: extract_available_update(&report),
+            });
+        })
+    {
+        eprintln!("supernova-tray: failed to spawn update check thread: {err}");
+    }
+}
+
 fn run_worker(
     sock_path: PathBuf,
     hotplug_action_tx: mpsc::Sender<MenuAction>,
@@ -470,12 +517,21 @@ fn run_worker(
     let mut state = TraySnapshot::default();
     let mut alerts = FleetAlertTracker::default();
     let mut consecutive_misses: u32 = 0;
+    let mut last_update_check_epoch: Option<u64> = None;
 
+    let update_action_tx = hotplug_action_tx.clone();
     let hotplug_stop = Arc::new(AtomicBool::new(false));
     let hotplug = spawn_hotplug_thread(hotplug_action_tx, Arc::clone(&hotplug_stop));
 
     do_poll(&port, &mut state, &mut alerts, &mut consecutive_misses);
     push_snapshot(&shared_state, &state);
+    maybe_spawn_update_check(
+        &mut last_update_check_epoch,
+        now_epoch_secs(),
+        &mut state,
+        &update_action_tx,
+        &shared_state,
+    );
 
     let mut next_poll_at = Instant::now() + next_poll_interval(&state, consecutive_misses);
 
@@ -523,6 +579,12 @@ fn run_worker(
                 do_poll(&port, &mut state, &mut alerts, &mut consecutive_misses);
                 push_snapshot(&shared_state, &state);
                 next_poll_at = Instant::now() + next_poll_interval(&state, consecutive_misses);
+            }
+            Ok(MenuAction::UpdateCheckResult { version }) => {
+                if state.available_update != version {
+                    state.available_update = version;
+                    push_snapshot(&shared_state, &state);
+                }
             }
             Ok(MenuAction::SetLayout { device_id, layout }) => {
                 let target = resolve_pad_write_target(&state, &device_id);
@@ -580,6 +642,13 @@ fn run_worker(
                 if Instant::now() >= next_poll_at {
                     do_poll(&port, &mut state, &mut alerts, &mut consecutive_misses);
                     push_snapshot(&shared_state, &state);
+                    maybe_spawn_update_check(
+                        &mut last_update_check_epoch,
+                        now_epoch_secs(),
+                        &mut state,
+                        &update_action_tx,
+                        &shared_state,
+                    );
                     next_poll_at = Instant::now() + next_poll_interval(&state, consecutive_misses);
                 }
             }
@@ -605,11 +674,13 @@ fn do_poll(
     let prev_saved_ms = state.last_seen_saved_ms;
     let prev_per_pad = state.per_pad_state.clone();
     let prev_devices = state.devices.clone();
+    let prev_available_update = state.available_update.clone();
     match poll_with_fallback(port) {
         PollOutcome::DirectHardware(mut snap) => {
             snap.dirty_ram = prev_dirty;
             snap.local_dirty_since_ms = prev_dirty_since;
             snap.last_seen_saved_ms = prev_saved_ms;
+            snap.available_update = prev_available_update;
             carry_forward_busy_device_telemetry(&mut snap.devices, &prev_devices);
             let busy_ids: BTreeSet<String> = snap
                 .devices

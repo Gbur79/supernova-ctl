@@ -11,6 +11,7 @@ mod render;
 mod single_instance;
 mod state;
 mod ui_helpers;
+mod update_ui;
 mod worker;
 
 use std::cell::RefCell;
@@ -34,9 +35,7 @@ use supernova_core::fleet::{
 use supernova_core::imu::{
     BiasCalState, DEFAULT_BIAS_SAMPLES, accel_raw_to_g, format_bias_dps, gyro_raw_to_dps,
 };
-use supernova_core::ipc::{
-    StatusSnapshot, now_epoch_ms, spawn_sibling_detached, validate_device_selector,
-};
+use supernova_core::ipc::{StatusSnapshot, now_epoch_ms, spawn_sibling_detached};
 use supernova_core::model::{
     ConnectionKind, DpadLayout, DpadMode, DpadType, KEY_L4, KEY_R4, LightMode, LiveState,
     MacroStep, MacroTick, MappingType, Percent, StateReportMode, StickShape, TURBO_MAX_HZ, WireHue,
@@ -47,6 +46,10 @@ use supernova_core::ops::{
 };
 use supernova_core::snapshot::FullStatus;
 use supernova_core::transport::DiscoveredDevice;
+use supernova_core::update::{
+    UpdateCheckReport, UpdatePrefs, default_prefs_path, is_update_disabled_by_env,
+    read_update_prefs_at, write_update_prefs_at,
+};
 use supernova_core::{PID_DONGLE, PID_WIRED, POLLING_HZ};
 
 use crate::pad_stage::{PadStageFrame, PadStageRenderer};
@@ -62,6 +65,11 @@ use crate::state::{
 use crate::ui_helpers::{
     BUTTON_ANCHORS, QUICK_DOCK_IDS, face_label, format_macro_step, format_mapping_target,
     is_button_pressed, key_overlay_kind, step_gamepad_id, step_mapping_target,
+};
+use crate::update_ui::{
+    APP_VERSION, UpdatePhase, build_preview_update_report, derive_update_ui_view,
+    format_version_line, open_release_notes_url, parse_cli_args, resolve_restart_binary_path,
+    should_auto_check_on_start, spawn_restart_gui, update_install_block_reason,
 };
 use crate::worker::WorkerHandle;
 
@@ -315,6 +323,14 @@ struct UiController {
     fleet_devices: Vec<DiscoveredDevice>,
     active_gyro_bias: Option<[i32; 3]>,
     fw_write_unlocked: bool,
+    preview_update: bool,
+    update_report: Option<UpdateCheckReport>,
+    update_dismissed_version: Option<String>,
+    update_phase: UpdatePhase,
+    update_phase_msg: String,
+    update_auto_check: bool,
+    update_timer: Timer,
+    restart_target: Option<std::path::PathBuf>,
     live_timer: Timer,
 }
 
@@ -539,6 +555,68 @@ impl UiController {
                     ui.set_last_op_text(SharedString::from(message));
                     self.push_all_configs_to_ui(ui);
                 }
+                WorkerEvent::UpdateChecked { report, silent } => {
+                    self.update_auto_check = report.auto_check_enabled;
+                    self.update_report = Some(*report);
+                    self.update_phase = UpdatePhase::Idle;
+                    if silent {
+                        // Quiet degradation offline/rate-limit: never spam the bottom status bar.
+                        self.update_phase_msg.clear();
+                    } else {
+                        self.update_phase_msg = self
+                            .update_report
+                            .as_ref()
+                            .and_then(|r| r.status_note.clone())
+                            .unwrap_or_default();
+                    }
+                    self.push_update_ui(ui);
+                }
+                WorkerEvent::UpdateCheckFailed { message } => {
+                    self.update_phase = UpdatePhase::Failed;
+                    self.update_phase_msg = message;
+                    self.push_update_ui(ui);
+                }
+                WorkerEvent::UpdatePhase { message } => {
+                    self.update_phase = UpdatePhase::Installing;
+                    self.update_phase_msg = message;
+                    self.push_update_ui(ui);
+                }
+                WorkerEvent::UpdateInstallFinished(res) => match res {
+                    Ok(report) if report.installed => {
+                        self.update_phase = UpdatePhase::Restarting;
+                        self.update_phase_msg =
+                            format!("Updated to v{} — restarting GUI…", report.target_version);
+                        let cur_exe = std::env::current_exe().ok();
+                        let target = resolve_restart_binary_path(
+                            report.install_dir.as_deref().map(std::path::Path::new),
+                            cur_exe.as_deref(),
+                        );
+                        self.push_update_ui(ui);
+                        if let Some(bin) = target {
+                            self.restart_target = Some(bin);
+                            self.live_timer.stop();
+                            self.update_timer.stop();
+                            let _ = slint::quit_event_loop();
+                        } else {
+                            self.update_phase = UpdatePhase::Succeeded;
+                            self.update_phase_msg = format!(
+                                "Updated to v{} — please restart supernova-gui manually.",
+                                report.target_version
+                            );
+                            self.push_update_ui(ui);
+                        }
+                    }
+                    Ok(report) => {
+                        self.update_phase = UpdatePhase::Succeeded;
+                        self.update_phase_msg = report.message;
+                        self.push_update_ui(ui);
+                    }
+                    Err(err) => {
+                        self.update_phase = UpdatePhase::Failed;
+                        self.update_phase_msg = err;
+                        self.push_update_ui(ui);
+                    }
+                },
                 WorkerEvent::Error { message } => {
                     ui.set_last_op_error(true);
                     ui.set_last_op_text(SharedString::from(message));
@@ -546,6 +624,38 @@ impl UiController {
             }
         }
         lease_changed
+    }
+
+    fn push_update_ui(&self, ui: &AppWindow) {
+        let view = derive_update_ui_view(
+            APP_VERSION,
+            self.update_report.as_ref(),
+            self.update_dismissed_version.as_deref(),
+            self.preview_update,
+            self.update_phase,
+            &self.update_phase_msg,
+        );
+        ui.set_app_version_pill_text(SharedString::from(view.pill_text));
+        ui.set_update_pill_available(view.pill_update_available);
+        ui.set_update_banner_visible(view.banner_visible);
+        ui.set_update_banner_text(SharedString::from(view.banner_text));
+        ui.set_update_preview_mode(self.preview_update);
+        ui.set_update_busy(self.update_phase.is_busy());
+        ui.set_update_current_version(SharedString::from(view.current_label));
+        ui.set_update_latest_version(SharedString::from(view.latest_label));
+        ui.set_update_origin_label(SharedString::from(view.origin_label));
+        ui.set_update_auto_check(self.update_auto_check);
+        ui.set_update_status_text(SharedString::from(view.status_text));
+        ui.set_update_status_error(view.status_is_error);
+        ui.set_update_install_allowed(view.install_allowed);
+        ui.set_update_install_btn_text(SharedString::from(view.install_btn_text));
+        ui.set_update_release_url_allowed(view.release_url_allowed);
+        let paths: Vec<SharedString> = view
+            .preserved_paths
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        ui.set_update_preserved_paths(ModelRc::new(VecModel::from(paths)));
     }
 
     fn push_status_to_ui(&mut self, ui: &AppWindow) {
@@ -1557,40 +1667,31 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            --demo                      Run with synthetic {POLLING_HZ} Hz telemetry (no controller required)\n\
+           --preview-update            Simulate v0.4.0 update UI (requires --demo; install blocked)\n\
            --device <selector>         Select target controller (alias, MAC, serial, or /dev/hidrawN)\n\
            --dump-hud-preview <path>   Render a headless PadStageRenderer PNG preview and exit\n\
            --no-tray                   Do not auto-start supernova-tray in the background\n\
+           -V, --version               Print version and exit\n\
            -h, --help                  Print this help and exit"
     );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut demo = false;
-    let mut no_tray = false;
-    let mut device_selector: Option<String> = None;
-    let mut dump_preview: Option<std::path::PathBuf> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--demo" => demo = true,
-            "--no-tray" => no_tray = true,
-            "--device" => {
-                let raw = args.next().ok_or("missing selector after --device")?;
-                device_selector = Some(validate_device_selector(&raw)?);
-            }
-            "--dump-hud-preview" => {
-                let p = args.next().ok_or("missing path after --dump-hud-preview")?;
-                dump_preview = Some(std::path::PathBuf::from(p));
-            }
-            "-h" | "--help" => {
-                print_help();
-                return Ok(());
-            }
-            other => {
-                return Err(format!("unknown argument '{other}' (try --help)").into());
-            }
-        }
+    let cli = parse_cli_args(std::env::args().skip(1))?;
+    if cli.show_help {
+        print_help();
+        return Ok(());
     }
+    if cli.show_version {
+        println!("{}", format_version_line());
+        return Ok(());
+    }
+    let demo = cli.demo;
+    let preview_update = cli.preview_update;
+    let no_tray = cli.no_tray;
+    let device_selector = cli.device_selector;
+    let device_selector_for_restart = device_selector.clone();
+    let dump_preview = cli.dump_preview;
 
     if let Some(out_path) = dump_preview {
         let ovr = pad_base_override_path();
@@ -1721,12 +1822,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fleet_devices: Vec::new(),
         active_gyro_bias: None,
         fw_write_unlocked: false,
+        preview_update,
+        update_report: preview_update.then(|| build_preview_update_report(APP_VERSION)),
+        update_dismissed_version: None,
+        update_phase: UpdatePhase::Idle,
+        update_phase_msg: String::new(),
+        update_auto_check: read_update_prefs_at(&default_prefs_path()).auto_check,
+        update_timer: Timer::default(),
+        restart_target: None,
         live_timer: Timer::default(),
     }));
     {
         let g = ctrl.borrow();
         ui.set_btn_overlays(ModelRc::from(Rc::clone(&g.btn_overlays_model)));
         ui.set_btn_quick_dock(ModelRc::from(Rc::clone(&g.btn_dock_model)));
+        g.push_update_ui(&ui);
     }
 
     // Event-driven discrete wakeup handler (zero polling timer on static tabs!).
@@ -3505,6 +3615,158 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // ---- Software Update callbacks ----
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_open_update_modal(move || {
+            if let Some(app) = w.upgrade() {
+                c.borrow().push_update_ui(&app);
+                app.set_update_modal_open(true);
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_update_dismiss_clicked(move || {
+            let mut g = c.borrow_mut();
+            g.update_dismissed_version = g
+                .update_report
+                .as_ref()
+                .and_then(|r| r.latest_version.clone());
+            if let Some(app) = w.upgrade() {
+                g.push_update_ui(&app);
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_update_auto_check_toggled(move |enabled| {
+            let mut g = c.borrow_mut();
+            if g.preview_update {
+                g.update_auto_check = enabled;
+                g.update_phase = UpdatePhase::Idle;
+                g.update_phase_msg =
+                    "Preview mode: auto-check toggle is not saved to disk.".to_owned();
+                if let Some(app) = w.upgrade() {
+                    g.push_update_ui(&app);
+                }
+                return;
+            }
+            let res = write_update_prefs_at(
+                &default_prefs_path(),
+                &UpdatePrefs {
+                    auto_check: enabled,
+                },
+            );
+            match res {
+                Ok(()) => {
+                    g.update_auto_check = enabled;
+                    g.update_phase = UpdatePhase::Idle;
+                    g.update_phase_msg = if enabled {
+                        "Automatic startup update checks enabled.".to_owned()
+                    } else {
+                        "Automatic startup update checks disabled.".to_owned()
+                    };
+                }
+                Err(err) => {
+                    g.update_phase = UpdatePhase::Failed;
+                    g.update_phase_msg = format!("Failed to save auto-check preference: {err}");
+                }
+            }
+            if let Some(app) = w.upgrade() {
+                g.push_update_ui(&app);
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_update_check_now_clicked(move || {
+            let mut g = c.borrow_mut();
+            if g.preview_update || g.update_phase.is_busy() {
+                return;
+            }
+            g.update_dismissed_version = None;
+            g.update_phase = UpdatePhase::Checking;
+            g.update_phase_msg = "Checking GitHub Releases…".to_owned();
+            if let Some(app) = w.upgrade() {
+                g.push_update_ui(&app);
+            }
+            g.worker.send(WorkerCmd::CheckUpdate { force: true });
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_update_release_notes_clicked(move || {
+            let url_opt = c
+                .borrow()
+                .update_report
+                .as_ref()
+                .and_then(|r| r.release_url.clone());
+            if let Some(url) = url_opt
+                && let Err(err) = open_release_notes_url(&url)
+            {
+                let mut g = c.borrow_mut();
+                g.update_phase = UpdatePhase::Failed;
+                g.update_phase_msg = err;
+                if let Some(app) = w.upgrade() {
+                    g.push_update_ui(&app);
+                }
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_update_install_clicked(move || {
+            let mut g = c.borrow_mut();
+            if let Some(reason) = update_install_block_reason(
+                g.update_report.as_ref(),
+                g.preview_update,
+                g.update_phase,
+            ) {
+                g.update_phase_msg = reason.to_owned();
+                if let Some(app) = w.upgrade() {
+                    g.push_update_ui(&app);
+                }
+                return;
+            }
+            g.update_phase = UpdatePhase::Installing;
+            g.update_phase_msg = "Preparing verified update…".to_owned();
+            if let Some(app) = w.upgrade() {
+                g.push_update_ui(&app);
+                app.set_update_modal_open(true);
+            }
+            g.worker.send(WorkerCmd::InstallUpdate {
+                running_version: APP_VERSION.to_owned(),
+            });
+        });
+    }
+
+    // Schedule silent async update check ~2 s after window startup (0 ms startup overhead).
+    if should_auto_check_on_start(
+        demo,
+        preview_update,
+        ctrl.borrow().update_auto_check,
+        is_update_disabled_by_env(),
+    ) {
+        let c = Rc::clone(&ctrl);
+        ctrl.borrow().update_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_secs(2),
+            move || {
+                let g = c.borrow();
+                if !g.update_phase.is_busy() {
+                    g.worker.send(WorkerCmd::CheckUpdate { force: false });
+                }
+            },
+        );
+    }
+
     // Drain any events emitted while constructing the window, then start the event loop.
     if ctrl.borrow_mut().drain_events(&ui) {
         UiController::sync_live_timer(&ctrl, &weak_for_wake);
@@ -3516,8 +3778,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         *slot.borrow_mut() = None;
     });
     ctrl.borrow().pad_resize_timer.stop();
+    ctrl.borrow().update_timer.stop();
     ctrl.borrow().live_timer.stop();
     ctrl.borrow_mut().worker.shutdown();
+    let restart_bin = ctrl.borrow_mut().restart_target.take();
+    // Release single-instance lock & socket BEFORE spawning the updated GUI instance.
+    drop(_instance_guard);
+    if let Some(bin) = restart_bin
+        && let Err(err) = spawn_restart_gui(&bin, device_selector_for_restart.as_deref(), no_tray)
+    {
+        eprintln!("supernova-gui: failed to restart after update: {err}");
+    }
     Ok(())
 }
 
@@ -3714,5 +3985,167 @@ mod tests {
             assert!(w >= 920.0 && h >= 620.0, "{tab:?} below min window size");
         }
         assert_eq!(ideal_window_size(Tab::Sticks), (1280.0, 830.0));
+    }
+
+    fn apply_view_to_ui(ui: &AppWindow, view: &update_ui::UpdateUiView, preview: bool) {
+        ui.set_app_version_pill_text(SharedString::from(view.pill_text.clone()));
+        ui.set_update_pill_available(view.pill_update_available);
+        ui.set_update_banner_visible(view.banner_visible);
+        ui.set_update_banner_text(SharedString::from(view.banner_text.clone()));
+        ui.set_update_preview_mode(preview);
+        ui.set_update_current_version(SharedString::from(view.current_label.clone()));
+        ui.set_update_latest_version(SharedString::from(view.latest_label.clone()));
+        ui.set_update_origin_label(SharedString::from(view.origin_label.clone()));
+        ui.set_update_status_text(SharedString::from(view.status_text.clone()));
+        ui.set_update_status_error(view.status_is_error);
+        ui.set_update_install_allowed(view.install_allowed);
+        ui.set_update_install_btn_text(SharedString::from(view.install_btn_text.clone()));
+        ui.set_update_release_url_allowed(view.release_url_allowed);
+        let paths: Vec<SharedString> = view
+            .preserved_paths
+            .iter()
+            .cloned()
+            .map(SharedString::from)
+            .collect();
+        ui.set_update_preserved_paths(ModelRc::new(VecModel::from(paths)));
+    }
+
+    fn find_elem(ui: &AppWindow, id: &str) -> i_slint_backend_testing::ElementHandle {
+        i_slint_backend_testing::ElementHandle::find_by_element_id(ui, &format!("AppWindow::{id}"))
+            .next()
+            .unwrap_or_else(|| panic!("missing element AppWindow::{id}"))
+    }
+
+    #[test]
+    fn headless_update_geometry_at_min_and_default_sizes() {
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        let preview_report = build_preview_update_report(APP_VERSION);
+
+        for (w, h) in [(920.0_f32, 620.0_f32), (1280.0_f32, 830.0_f32)] {
+            ui.window().set_size(slint::LogicalSize::new(w, h));
+            ui.set_connected(true);
+            ui.set_unsaved_changes(true);
+
+            // State A: no update available -> App v0.2.0 pill fits, banner absent.
+            let idle = derive_update_ui_view(APP_VERSION, None, None, false, UpdatePhase::Idle, "");
+            apply_view_to_ui(&ui, &idle, false);
+            ui.set_update_modal_open(false);
+            let pill = find_elem(&ui, "app-version-pill");
+            let tab6 = find_elem(&ui, "tab-tester-btn");
+            let unsaved = find_elem(&ui, "ram-unsaved-pill");
+            let pill_pos = pill.absolute_position();
+            let pill_sz = pill.size();
+            let tab6_right = tab6.absolute_position().x + tab6.size().width;
+            let unsaved_pos = unsaved.absolute_position();
+            let unsaved_sz = unsaved.size();
+            assert!(pill_sz.width > 0.0 && pill_sz.height > 0.0);
+            assert!(
+                pill_pos.x + pill_sz.width <= w + 0.5,
+                "App version pill clips right edge at {w}x{h}: {} + {} > {w}",
+                pill_pos.x,
+                pill_sz.width
+            );
+            assert!(
+                tab6_right <= unsaved_pos.x + 0.5,
+                "6. Tester overlaps RAM unsaved pill at {w}x{h}: {tab6_right} > {}",
+                unsaved_pos.x
+            );
+            assert!(
+                unsaved_pos.x + unsaved_sz.width <= pill_pos.x + 0.5,
+                "RAM unsaved pill overlaps App version pill at {w}x{h}"
+            );
+            assert!(
+                i_slint_backend_testing::ElementHandle::find_by_element_id(
+                    &ui,
+                    "AppWindow::update-banner"
+                )
+                .next()
+                .is_none(),
+                "banner must not be mounted when no update is available"
+            );
+
+            // State B: preview update available -> ▲ v0.4.0 pill + 34px banner + controls fit.
+            let view = derive_update_ui_view(
+                APP_VERSION,
+                Some(&preview_report),
+                None,
+                true,
+                UpdatePhase::Idle,
+                "",
+            );
+            apply_view_to_ui(&ui, &view, true);
+            let pill = find_elem(&ui, "app-version-pill");
+            let banner = find_elem(&ui, "update-banner");
+            let dismiss_btn = find_elem(&ui, "update-banner-dismiss-btn");
+            let details_btn = find_elem(&ui, "update-banner-details-btn");
+            let install_btn = find_elem(&ui, "update-banner-install-btn");
+            assert!(
+                pill.absolute_position().x + pill.size().width <= w + 0.5,
+                "update pill clips right edge at {w}x{h}"
+            );
+            assert!(
+                (banner.size().height - 34.0).abs() < 0.5,
+                "banner height must be 34px, got {}",
+                banner.size().height
+            );
+            for (name, el) in [
+                ("details", &details_btn),
+                ("install", &install_btn),
+                ("dismiss", &dismiss_btn),
+            ] {
+                let p = el.absolute_position();
+                let s = el.size();
+                assert!(
+                    s.width > 0.0 && s.height > 0.0,
+                    "{name} zero-sized at {w}x{h}"
+                );
+                assert!(
+                    p.x + s.width <= w + 0.5,
+                    "{name} clips right edge at {w}x{h}: {} + {} > {w}",
+                    p.x,
+                    s.width
+                );
+            }
+            assert!(
+                details_btn.absolute_position().x + details_btn.size().width
+                    <= install_btn.absolute_position().x + 0.5,
+                "details overlaps install at {w}x{h}"
+            );
+            assert!(
+                install_btn.absolute_position().x + install_btn.size().width
+                    <= dismiss_btn.absolute_position().x + 0.5,
+                "install overlaps dismiss at {w}x{h}"
+            );
+
+            // State C: disconnected + update available -> banner stays visible & in-bounds.
+            ui.set_connected(false);
+            ui.set_disconnect_reason(SharedString::from("No controller"));
+            let banner_disc = find_elem(&ui, "update-banner");
+            assert!(banner_disc.size().height >= 33.5);
+
+            // State D: Update modal fits completely inside the window.
+            ui.set_update_modal_open(true);
+            let modal = find_elem(&ui, "update-modal");
+            let mp = modal.absolute_position();
+            let ms = modal.size();
+            assert!(ms.width > 0.0 && ms.height > 0.0);
+            assert!(mp.x >= 0.0 && mp.y >= 0.0);
+            assert!(
+                mp.x + ms.width <= w + 0.5 && mp.y + ms.height <= h + 0.5,
+                "update modal overflows {w}x{h}: ({}, {}) + ({}, {})",
+                mp.x,
+                mp.y,
+                ms.width,
+                ms.height
+            );
+            if w >= 1280.0 {
+                let save_btn = find_elem(&ui, "header-save-btn");
+                assert!(
+                    save_btn.absolute_position().x + save_btn.size().width <= w + 0.5,
+                    "header Save button clips right edge at {w}x{h}"
+                );
+            }
+        }
     }
 }

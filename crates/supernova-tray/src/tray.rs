@@ -11,8 +11,9 @@ use crate::icon::{PadIconKind, render_pad_icon};
 use crate::state::{
     AssignedPad, BRIGHTNESS_PRESETS, MenuAction, PadIconCacheKey, TraySnapshot, VIBRATION_PRESETS,
     brightness_index, build_idle_tooltip_text, build_pad_tooltip_text, format_pad_header_label,
-    format_save_label, icon_state_needs_rerender, layout_index, pad_icon_cache_key,
-    pad_icon_kind_from_key, pad_is_low_battery, pad_read_only_note, vibration_index,
+    format_save_label, format_update_menu_label, icon_state_needs_rerender, layout_index,
+    pad_icon_cache_key, pad_icon_kind_from_key, pad_is_low_battery, pad_read_only_note,
+    vibration_index,
 };
 
 /// Single dimmed StatusNotifierItem shown when zero controllers are connected.
@@ -111,6 +112,18 @@ impl Tray for IdleTray {
                 ..Default::default()
             }
             .into(),
+        ]);
+        if let Some(ref version) = self.state.available_update {
+            items.push(
+                StandardItem {
+                    label: format_update_menu_label(version),
+                    activate: Box::new(|this: &mut Self| this.emit(MenuAction::OpenGui)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             MenuItem::Separator,
             StandardItem {
                 label: "Refresh Now".to_owned(),
@@ -134,6 +147,7 @@ pub struct PadTray {
     pub pad: AssignedPad,
     pub demo: bool,
     pub last_error: Option<String>,
+    pub available_update: Option<String>,
     cached_key: PadIconCacheKey,
     cached_icon: Icon,
     action_tx: Sender<MenuAction>,
@@ -145,6 +159,7 @@ impl PadTray {
         pad: AssignedPad,
         demo: bool,
         last_error: Option<String>,
+        available_update: Option<String>,
         action_tx: Sender<MenuAction>,
     ) -> Self {
         let cached_key = pad_icon_cache_key(&pad);
@@ -153,6 +168,7 @@ impl PadTray {
             pad,
             demo,
             last_error,
+            available_update,
             cached_key,
             cached_icon,
             action_tx,
@@ -160,7 +176,13 @@ impl PadTray {
     }
 
     /// Updates state and re-renders the `48×48` SDF icon strictly when a meaningful delta occurred.
-    pub fn apply_update(&mut self, pad: AssignedPad, demo: bool, last_error: Option<String>) {
+    pub fn apply_update(
+        &mut self,
+        pad: AssignedPad,
+        demo: bool,
+        last_error: Option<String>,
+        available_update: Option<String>,
+    ) {
         let next_key = pad_icon_cache_key(&pad);
         if icon_state_needs_rerender(Some(&self.cached_key), &next_key) {
             self.cached_icon = render_pad_icon(pad_icon_kind_from_key(&next_key));
@@ -169,6 +191,7 @@ impl PadTray {
         self.pad = pad;
         self.demo = demo;
         self.last_error = last_error;
+        self.available_update = available_update;
     }
 
     fn emit(&self, action: MenuAction) {
@@ -282,6 +305,18 @@ impl Tray for PadTray {
                 ..Default::default()
             }
             .into(),
+        ]);
+        if let Some(ref version) = self.available_update {
+            items.push(
+                StandardItem {
+                    label: format_update_menu_label(version),
+                    activate: Box::new(|this: &mut Self| this.emit(MenuAction::OpenGui)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             StandardItem {
                 label: "Identify Pad".to_owned(),
                 enabled: can_write,

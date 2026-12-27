@@ -3,6 +3,7 @@
 
 mod commands;
 mod fleet_cmd;
+mod update_cmd;
 
 use std::env;
 use std::path::Path;
@@ -67,6 +68,7 @@ fn format_cli_error(err: &CoreError, json: bool) -> String {
             CoreError::DeviceNotFound => "device_not_found",
             CoreError::AmbiguousDevice { .. } => "ambiguous_device",
             CoreError::UnverifiedFirmware { .. } => "unverified_firmware",
+            CoreError::Update(_) => "update_error",
             _ => "error",
         };
         serde_json::json!({
@@ -146,6 +148,11 @@ fn run() -> Result<(), CoreError> {
             print_help();
             Ok(())
         }
+        "-V" | "--version" => {
+            println!("supernova-ctl {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "update" => update_cmd::cmd_update(&args[1..]),
         "fleet" => fleet_cmd::cmd_fleet(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
         "info" => cmd_info(&args[1..]),
@@ -207,6 +214,10 @@ fn print_help() {
          \t                                     | mouse <act> | media <act> | toggle <on|off> | turbo <0..30>\n\
          \tsupernova-ctl macro <l4|r4> get [idx|--all] [--json] | clear [--leave-vacant]\n\
          \t                                     | set <idx> --target <btn> --start-ms MS --end-ms MS\n\
+         \tsupernova-ctl --version                Print CLI version\n\
+         \tsupernova-ctl update check [--refresh] [--json]\n\
+         \tsupernova-ctl update install [--dry-run] [--json]\n\
+         \tsupernova-ctl update auto-check <on|off> [--json]\n\
          \tsupernova-ctl motion get [--json] | set [flags] | curve [--pts x1,y1:x2,y2:x3,y3 ...]\n\
          \t                                     | bias [show|measure [--samples N]|clear] [--json]"
     );

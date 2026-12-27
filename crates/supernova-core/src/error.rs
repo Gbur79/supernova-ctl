@@ -88,4 +88,7 @@ pub enum CoreError {
 
     #[error("invalid backup format: {0}")]
     InvalidBackup(String),
+
+    #[error("update error: {0}")]
+    Update(String),
 }

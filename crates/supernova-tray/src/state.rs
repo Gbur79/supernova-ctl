@@ -7,6 +7,9 @@ use std::time::Duration;
 use supernova_core::fleet::{FleetRegistry, MAX_FLEET_SLOT, MIN_FLEET_SLOT};
 use supernova_core::ipc::{DeviceSummary, StatusSnapshot, validate_device_selector};
 use supernova_core::model::{ConnectionKind, DpadLayout};
+use supernova_core::update::{
+    RELEASE_CACHE_TTL_SECS, UpdateCheckReport, is_cache_fresh, normalize_version_str,
+};
 
 use crate::icon::{PadIconKind, slot_accent_rgb};
 
@@ -142,6 +145,9 @@ pub enum MenuAction {
         device_id: String,
     },
     RefreshNow,
+    UpdateCheckResult {
+        version: Option<String>,
+    },
     Quit,
 }
 
@@ -164,6 +170,7 @@ pub struct TraySnapshot {
     pub last_seen_saved_ms: u64,
     pub access_hint: Option<String>,
     pub last_error: Option<String>,
+    pub available_update: Option<String>,
     pub updated_at_epoch_ms: u64,
     pub pad_mac: Option<String>,
     pub alias: Option<String>,
@@ -1054,6 +1061,30 @@ pub fn format_save_label(dirty_ram: bool) -> String {
     } else {
         "Save to Pad (0x08/03)".to_owned()
     }
+}
+
+/// Formats the tray menu entry for an available update (`Update available: vX.Y.Z`).
+#[must_use]
+pub fn format_update_menu_label(version: &str) -> String {
+    format!("Update available: v{}", normalize_version_str(version))
+}
+
+/// Returns `true` when the tray should re-run its background update check (never attempted yet or
+/// older than `RELEASE_CACHE_TTL_SECS`, including clock skew where `now < prev`).
+#[must_use]
+pub fn should_poll_update_cache(last_check_epoch_secs: Option<u64>, now_epoch_secs: u64) -> bool {
+    last_check_epoch_secs
+        .is_none_or(|prev| !is_cache_fresh(prev, now_epoch_secs, RELEASE_CACHE_TTL_SECS))
+}
+
+/// Extracts a normalized version string from an [`UpdateCheckReport`] only when an update is
+/// available and automatic checks are enabled (neither disabled by preference nor environment).
+#[must_use]
+pub fn extract_available_update(report: &UpdateCheckReport) -> Option<String> {
+    if !report.update_available || report.disabled_by_env || !report.auto_check_enabled {
+        return None;
+    }
+    report.latest_version.as_deref().map(normalize_version_str)
 }
 
 /// Returns `(title, xml_escaped_description)` for the SNI tray tooltip.
@@ -2357,5 +2388,75 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(snap.devices[0].mode.as_deref(), Some("xinput"));
+    }
+
+    #[test]
+    fn update_menu_label_normalizes_version_prefix() {
+        assert_eq!(
+            format_update_menu_label("0.4.0"),
+            "Update available: v0.4.0"
+        );
+        assert_eq!(
+            format_update_menu_label("v0.4.1"),
+            "Update available: v0.4.1"
+        );
+        assert_eq!(
+            format_update_menu_label("V0.5.0-rc.1"),
+            "Update available: v0.5.0-rc.1"
+        );
+    }
+
+    #[test]
+    fn should_poll_update_cache_respects_ttl_and_clock_skew() {
+        assert!(should_poll_update_cache(None, 1_000));
+        assert!(!should_poll_update_cache(Some(1_000), 1_000));
+        assert!(!should_poll_update_cache(
+            Some(1_000),
+            1_000 + RELEASE_CACHE_TTL_SECS - 1
+        ));
+        assert!(should_poll_update_cache(
+            Some(1_000),
+            1_000 + RELEASE_CACHE_TTL_SECS
+        ));
+        assert!(should_poll_update_cache(Some(2_000), 1_000));
+    }
+
+    #[test]
+    fn extract_available_update_requires_enabled_and_available_report() {
+        use supernova_core::update::{InstallOrigin, UPDATE_CHECK_FORMAT};
+        let base = UpdateCheckReport {
+            format: UPDATE_CHECK_FORMAT.to_owned(),
+            repo: "Gbur79/supernova-ctl".to_owned(),
+            current_version: "0.3.0".to_owned(),
+            origin: InstallOrigin::StandaloneUser,
+            auto_check_enabled: true,
+            disabled_by_env: false,
+            update_available: true,
+            latest_version: Some("v0.4.0".to_owned()),
+            release_url: None,
+            asset_ready: true,
+            asset_name: None,
+            from_cache: false,
+            checked_at_epoch_secs: Some(100),
+            status_note: None,
+            preserved_paths: vec![],
+        };
+        assert_eq!(extract_available_update(&base).as_deref(), Some("0.4.0"));
+
+        let mut not_available = base.clone();
+        not_available.update_available = false;
+        assert_eq!(extract_available_update(&not_available), None);
+
+        let mut env_disabled = base.clone();
+        env_disabled.disabled_by_env = true;
+        assert_eq!(extract_available_update(&env_disabled), None);
+
+        let mut pref_disabled = base.clone();
+        pref_disabled.auto_check_enabled = false;
+        assert_eq!(extract_available_update(&pref_disabled), None);
+
+        let mut no_latest = base;
+        no_latest.latest_version = None;
+        assert_eq!(extract_available_update(&no_latest), None);
     }
 }
