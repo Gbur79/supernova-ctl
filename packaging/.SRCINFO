@@ -15,6 +15,6 @@ pkgbase = supernova-ctl
 	optdepends = libx11: X11 display server support
 	optdepends = systemd: udev uaccess non-root hidraw permissions
 	source = supernova-ctl-0.3.1.tar.gz::https://github.com/Gbur79/supernova-ctl/archive/v0.3.1.tar.gz
-	sha256sums = be25276d9768cae9a24c3ebd1e817b74f03995117836deba2985be5874a5078b
+	sha256sums = da819fc4eb38a180607832b2c37c5eb2071701ad43972009f55b3821ce427a30
 
 pkgname = supernova-ctl
