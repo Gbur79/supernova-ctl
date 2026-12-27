@@ -253,6 +253,7 @@ if (( ! mutants_only )); then
     run_step "udev-rules" check_udev_rules
     run_step "fmt" cargo fmt --all -- --check
     run_step "clippy" cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+    run_step "test-build" cargo test --workspace --no-run --locked --offline
     run_step "test" timeout -k 10 "$test_timeout_secs" cargo test --workspace --locked --offline
     (( run_deny )) && run_step "deny" cargo deny --offline check licenses bans sources
     if (( run_zero_gl )); then
