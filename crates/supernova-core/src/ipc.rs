@@ -7,13 +7,12 @@
 use crate::error::CoreError;
 use crate::model::{ConnectionKind, DpadLayout};
 use crate::ops::open_owner_lock_file;
-use crate::safety::{
-    PID_DONGLE, PID_WIRED, VENDOR_ID, descriptor_matches_config_channel, is_allowed_usb_interface,
-};
-use crate::transport::{parse_hid_id, read_usb_interface_num};
+use crate::safety::{PID_DONGLE, PID_WIRED, VENDOR_ID, is_allowed_usb_interface};
+use crate::transport::{parse_hid_id, probe_hidraw_config_descriptor, read_usb_interface_num};
 use crate::usb_env::{
-    DS4_PID, DS4_VID, ForeignPersonality, ModuleState, SWITCH_PRO_PID, SWITCH_PRO_VID, UsbcEnv,
-    X360_GENERIC_PID, X360_GENERIC_VID, classify_foreign_usb, probe_usbc_env,
+    DS4_PID, DS4_VID, ForeignPersonality, SWITCH_PRO_PID, SWITCH_PRO_VID, UsbcEnv,
+    X360_GENERIC_PID, X360_GENERIC_VID, classify_foreign_usb, format_ds4_recovery_hint,
+    format_x360_recovery_hint, probe_usbc_env, switch_pro_lock_summary,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -30,7 +29,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const GUI_SOCKET_NAME: &str = "supernova-gui.sock";
 pub const GUI_LOCK_NAME: &str = "supernova-gui.sock.lock";
 pub const TRAY_LOCK_NAME: &str = "supernova-tray.lock";
-pub const HIDRAW_LOCK_NAME: &str = "supernova-hidraw.lock";
 
 pub const CMD_SHOW: &[u8] = b"SHOW\n";
 pub const CMD_STATUS: &[u8] = b"STATUS\n";
@@ -141,11 +139,6 @@ pub fn tray_lock_path() -> Result<PathBuf, CoreError> {
     Ok(runtime_dir()?.join(TRAY_LOCK_NAME))
 }
 
-/// Returns `$XDG_RUNTIME_DIR/supernova-hidraw.lock` after validating `$XDG_RUNTIME_DIR`.
-pub fn hidraw_lock_path() -> Result<PathBuf, CoreError> {
-    Ok(runtime_dir()?.join(HIDRAW_LOCK_NAME))
-}
-
 /// Returns `<dir>/supernova-gui.sock` after validating `dir`.
 pub fn gui_socket_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
     Ok(validate_runtime_dir(dir)?.join(GUI_SOCKET_NAME))
@@ -184,11 +177,6 @@ pub fn hidraw_lock_path_for_in_dir(dir: &Path, dev_key: &str) -> Result<PathBuf,
     Ok(validate_runtime_dir(dir)?.join(format!("supernova-hidraw-{clean}.lock")))
 }
 
-/// Returns `<dir>/supernova-hidraw.lock` after validating `dir`.
-pub fn hidraw_lock_path_in_dir(dir: &Path) -> Result<PathBuf, CoreError> {
-    Ok(validate_runtime_dir(dir)?.join(HIDRAW_LOCK_NAME))
-}
-
 /// Derives `<sock_path>.lock` for a given Unix socket path.
 #[must_use]
 pub fn lock_path_for(sock_path: &Path) -> PathBuf {
@@ -204,12 +192,6 @@ pub struct HidLock {
 }
 
 impl HidLock {
-    /// Non-blocking exclusive lock acquisition on `$XDG_RUNTIME_DIR/supernova-hidraw.lock`.
-    pub fn try_acquire() -> Result<Self, CoreError> {
-        let path = hidraw_lock_path()?;
-        Self::try_acquire_at(&path)
-    }
-
     /// Non-blocking exclusive lock acquisition on an explicit owner-only lock path.
     pub fn try_acquire_at(path: &Path) -> Result<Self, CoreError> {
         let file = open_owner_lock_file(path)?;
@@ -218,12 +200,6 @@ impl HidLock {
         } else {
             Err(CoreError::DeviceBusy { waited_ms: 0 })
         }
-    }
-
-    /// Bounded-timeout exclusive lock acquisition on `$XDG_RUNTIME_DIR/supernova-hidraw.lock`.
-    pub fn acquire_timeout(timeout: Duration) -> Result<Self, CoreError> {
-        let path = hidraw_lock_path()?;
-        Self::acquire_timeout_at(&path, timeout)
     }
 
     /// Bounded-timeout exclusive lock acquisition on an explicit owner-only lock path.
@@ -396,8 +372,109 @@ pub struct StatusSnapshot {
     pub pad_mac: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hidraw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_usb_phys: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dongle_mac: Option<String>,
+    #[serde(default)]
+    pub fw_unverified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceSummary>,
+}
+
+/// Normalizes a MAC address string to lowercase ASCII hex digits without separators.
+#[must_use]
+pub fn normalize_mac_key(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_hexdigit)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Target identity fields used to match a busy device entry against a `StatusSnapshot`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BusyMatchTarget<'a> {
+    pub pad_mac: Option<&'a str>,
+    pub hidraw_path: Option<&'a str>,
+    pub usb_phys: Option<&'a str>,
+}
+
+/// Returns `true` when a connected, non-demo `StatusSnapshot` unambiguously matches `target`:
+/// 1. Normalized 12-hex `pad_mac` equality (if both sides have a 12-hex MAC, this is decisive
+///    and a mismatch NEVER falls through to `active_hidraw`), OR
+/// 2. Exact `active_hidraw` equality (guarded by `active_usb_phys` equality when both are `Some`).
+#[must_use]
+pub fn status_matches_busy_target(ipc: &StatusSnapshot, target: &BusyMatchTarget<'_>) -> bool {
+    if !ipc.connected || ipc.demo {
+        return false;
+    }
+    let ipc_mac = ipc
+        .pad_mac
+        .as_deref()
+        .map(normalize_mac_key)
+        .filter(|m| m.len() == 12);
+    let tgt_mac = target
+        .pad_mac
+        .map(normalize_mac_key)
+        .filter(|m| m.len() == 12);
+    if let (Some(im), Some(tm)) = (ipc_mac.as_deref(), tgt_mac.as_deref()) {
+        return im == tm;
+    }
+    if let (Some(ipc_path), Some(tgt_path)) = (ipc.active_hidraw.as_deref(), target.hidraw_path)
+        && ipc_path == tgt_path
+    {
+        if let (Some(ipc_phys), Some(tgt_phys)) = (ipc.active_usb_phys.as_deref(), target.usb_phys)
+        {
+            return ipc_phys == tgt_phys;
+        }
+        return true;
+    }
+    false
+}
+
+/// Merges cached read-only telemetry from `ipc` into a matching `DeviceSummary`
+/// using `dev.pad_mac` plus optional `(hidraw_path, usb_phys)` metadata.
+/// Returns `true` when `ipc` matched and updated `dev`.
+pub fn merge_status_into_device_summary(
+    dev: &mut DeviceSummary,
+    ipc: &StatusSnapshot,
+    hidraw_path: Option<&str>,
+    usb_phys: Option<&str>,
+) -> bool {
+    let target = BusyMatchTarget {
+        pad_mac: dev.pad_mac.as_deref(),
+        hidraw_path,
+        usb_phys,
+    };
+    if !status_matches_busy_target(ipc, &target) {
+        return false;
+    }
+    if ipc.alias.is_some() {
+        dev.alias = ipc.alias.clone();
+    }
+    if ipc.pad_mac.is_some() {
+        dev.pad_mac = ipc.pad_mac.clone();
+    }
+    if ipc.pad_fw.is_some() {
+        dev.pad_fw = ipc.pad_fw.clone();
+    }
+    if ipc.dongle_fw.is_some() {
+        dev.dongle_fw = ipc.dongle_fw.clone();
+    }
+    if ipc.connection.is_some() {
+        dev.connection = ipc.connection;
+    }
+    if ipc.battery_percent.is_some() {
+        dev.battery_percent = ipc.battery_percent;
+    }
+    dev.charging = ipc.charging;
+    dev.fw_unverified = ipc.fw_unverified;
+    if ipc.busy {
+        dev.mode = Some("gui_busy".to_owned());
+    }
+    true
 }
 
 /// Reads a single newline-delimited (or EOF-terminated) frame up to `max_bytes`
@@ -757,40 +834,21 @@ pub fn format_wrong_mode_hint_with_context(
                 format!("Registered controller '{alias}' is in generic Xbox 360 mode (045e:028e):")
             },
         );
-        parts.push(format!(
-            "{prefix} hold M + Home (3 s) to switch back to GameSir composite mode ({VENDOR_ID:04x}:{PID_DONGLE:04x}/{PID_WIRED:04x})."
-        ));
+        parts.push(format_x360_recovery_hint(&prefix));
     }
     if presence.has_ds4 {
         let prefix = matched_alias.map_or_else(
             || "If this is your GameSir Super Nova in DS4 mode (054c:09cc):".to_owned(),
             |alias| format!("Registered controller '{alias}' is in DS4 mode (054c:09cc):"),
         );
-        if env.quirk_057e_2009_i == Some(true) {
-            parts.push(format!(
-                "{prefix} hold View (-) + Menu (+) (2–3 s) to switch back to XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x})."
-            ));
-        } else {
-            parts.push(format!(
-                "{prefix} on Linux wired USB-C without usbcore.quirks=057e:2009:i, the controller falls back to DS4 during enumeration. Run `supernova-ctl doctor usb` (or see README.md) for the kernel cmdline workaround — the 2.4 GHz dongle ({VENDOR_ID:04x}:{PID_DONGLE:04x}) works out-of-the-box."
-            ));
-        }
+        parts.push(format_ds4_recovery_hint(
+            &prefix,
+            env.quirk_057e_2009_i == Some(true),
+            "Run `supernova-ctl doctor usb` (or see README.md)",
+        ));
     }
     if presence.has_switch {
-        let lock_reason = match env.hid_nintendo {
-            ModuleState::Loaded => {
-                "hid_nintendo is loaded and may lock boot-probe mode via Switch Pro handshake"
-            }
-            ModuleState::Builtin => {
-                "hid_nintendo is built into the kernel and may lock boot-probe mode via Switch Pro handshake"
-            }
-            ModuleState::NotLoaded => {
-                "hid_nintendo is not loaded — check userspace apps such as Steam Input (60-steam-input.rules grants uaccess on 057e:2009)"
-            }
-            ModuleState::Unknown => {
-                "hid_nintendo or userspace Steam Input may be sending a Switch Pro handshake"
-            }
-        };
+        let lock_reason = switch_pro_lock_summary(env.hid_nintendo);
         parts.push(format!(
             "Detected Switch Pro boot-probe ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x}, bcdDevice=0020): {lock_reason}. Run `supernova-ctl doctor usb` or see README.md."
         ));
@@ -907,9 +965,7 @@ pub fn diagnose_device_access_probe_with_env(
             if !is_allowed_usb_interface(vid, pid, iface_num) {
                 continue;
             }
-            if let Ok(desc) = fs::read(device_link.join("report_descriptor"))
-                && !descriptor_matches_config_channel(&desc)
-            {
+            if !probe_hidraw_config_descriptor(&device_link) {
                 continue;
             }
             let dev_path = dev_root.join(name);
@@ -1161,8 +1217,8 @@ mod tests {
             dir.join(TRAY_LOCK_NAME)
         );
         assert_eq!(
-            hidraw_lock_path_in_dir(&dir).expect("hidraw lock"),
-            dir.join(HIDRAW_LOCK_NAME)
+            hidraw_lock_path_for_in_dir(&dir, "hidraw0").expect("per-device lock"),
+            dir.join("supernova-hidraw-hidraw0.lock")
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -1171,7 +1227,7 @@ mod tests {
     #[test]
     fn hid_lock_contention_timeout_and_release() {
         let dir = temp_dir("flock");
-        let lock_path = dir.join(HIDRAW_LOCK_NAME);
+        let lock_path = dir.join("supernova-hidraw-hidraw0.lock");
 
         let first = HidLock::try_acquire_at(&lock_path).expect("first lock");
         let err_nb = HidLock::try_acquire_at(&lock_path)
@@ -1397,6 +1453,19 @@ mod tests {
             format!("DRIVER=hid-generic\nHID_ID=0003:{vid:08X}:{pid:08X}\n"),
         )
         .expect("uevent");
+        fs::write(
+            hid_dev.join("report_descriptor"),
+            [
+                0x06,
+                0xA0,
+                0xFF,
+                0x85,
+                crate::safety::REPORT_ID_IN,
+                0x85,
+                crate::safety::REPORT_ID_OUT,
+            ],
+        )
+        .expect("report_descriptor");
         let entry = hidraw_sysfs.join(name);
         fs::create_dir_all(&entry).expect("mkdir entry");
         std::os::unix::fs::symlink(&hid_dev, entry.join("device")).expect("symlink device");
@@ -1535,6 +1604,21 @@ mod tests {
         );
         assert!(!d_vanished.hint.contains("udev rule needed"));
 
+        // Unreadable / missing report_descriptor must fail closed (NotFound), matching probe_hidraw_sysfs.
+        let hid_no_desc = dir.join("hid_no_desc");
+        let usb_empty = dir.join("usb_empty");
+        fs::create_dir_all(&hid_no_desc).expect("mkdir hid_no_desc");
+        fs::create_dir_all(&usb_empty).expect("mkdir usb_empty");
+        write_hidraw_fixture(&hid_no_desc, "hidraw9", VENDOR_ID, PID_DONGLE, 1);
+        let missing_desc = fs::canonicalize(hid_no_desc.join("hidraw9/device"))
+            .expect("canon")
+            .join("report_descriptor");
+        fs::remove_file(&missing_desc).expect("remove descriptor");
+        let d_no_desc = diagnose_device_access_probe(&hid_no_desc, &usb_empty, &dev_root, |_| {
+            HidrawAccess::Ready
+        });
+        assert_eq!(d_no_desc.state, DeviceAccessState::NotFound);
+
         // Direct unit test for scan_usb_presence_at and format_wrong_mode_hint (including decoys, bcdDevice, and all alt modes).
         let usb_mix = dir.join("usb_mix");
         fs::create_dir_all(&usb_mix).expect("mkdir usb_mix");
@@ -1629,7 +1713,7 @@ mod tests {
         };
         let env_quirk_ok = UsbcEnv {
             quirk_057e_2009_i: Some(true),
-            hid_nintendo: ModuleState::Loaded,
+            hid_nintendo: crate::usb_env::ModuleState::Loaded,
             kernel_release: Some("7.0.0".to_owned()),
         };
         let (mode_ds4, msg_ds4_q) =
@@ -1651,10 +1735,19 @@ mod tests {
             ..UsbPresence::default()
         };
         for (st, needle) in [
-            (ModuleState::Loaded, "hid_nintendo is loaded"),
-            (ModuleState::Builtin, "built into the kernel"),
-            (ModuleState::NotLoaded, "Steam Input"),
-            (ModuleState::Unknown, "hid_nintendo or userspace"),
+            (
+                crate::usb_env::ModuleState::Loaded,
+                "hid_nintendo is loaded",
+            ),
+            (
+                crate::usb_env::ModuleState::Builtin,
+                "built into the kernel",
+            ),
+            (crate::usb_env::ModuleState::NotLoaded, "Steam Input"),
+            (
+                crate::usb_env::ModuleState::Unknown,
+                "hid_nintendo or userspace",
+            ),
         ] {
             let env = UsbcEnv {
                 quirk_057e_2009_i: Some(true),
@@ -1811,5 +1904,125 @@ mod tests {
         assert_eq!(p, dir.join("supernova-hidraw-hidraw7.lock"));
         assert!(hidraw_lock_path_for_in_dir(&dir, "../evil").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_matches_and_merges_busy_targets_strictly() {
+        let ipc = StatusSnapshot {
+            connected: true,
+            demo: false,
+            busy: true,
+            connection: Some(ConnectionKind::Dongle24Ghz),
+            battery_percent: Some(82),
+            charging: true,
+            pad_fw: Some("V1.2.4".to_owned()),
+            dongle_fw: Some("0250917A".to_owned()),
+            pad_mac: Some("AA:BB:CC:DD:EE:FF".to_owned()),
+            alias: Some("PadAlpha".to_owned()),
+            active_hidraw: Some("/dev/hidraw7".to_owned()),
+            active_usb_phys: Some("usb-0000:00:14.0-3/input1".to_owned()),
+            dongle_mac: Some("10:20:30:40:50:60".to_owned()),
+            fw_unverified: true,
+            ..StatusSnapshot::default()
+        };
+        let encoded = encode_status_reply(&ipc).expect("encode enriched status");
+        assert!(encoded.len() < MAX_STATUS_BYTES);
+        assert_eq!(decode_status_reply(&encoded).expect("roundtrip"), ipc);
+
+        assert_eq!(normalize_mac_key("AA:bb-CC:11:22:33"), "aabbcc112233");
+
+        // MAC match succeeds even if hidraw path changed.
+        assert!(status_matches_busy_target(
+            &ipc,
+            &BusyMatchTarget {
+                pad_mac: Some("aa-bb-cc-dd-ee-ff"),
+                hidraw_path: Some("/dev/hidraw9"),
+                usb_phys: None,
+            }
+        ));
+        // Decisive MAC mismatch MUST NOT fall through to matching hidraw_path.
+        assert!(!status_matches_busy_target(
+            &ipc,
+            &BusyMatchTarget {
+                pad_mac: Some("11:22:33:44:55:66"),
+                hidraw_path: Some("/dev/hidraw7"),
+                usb_phys: Some("usb-0000:00:14.0-3/input1"),
+            }
+        ));
+        // Unregistered pad matches via hidraw_path + usb_phys.
+        let unregistered = BusyMatchTarget {
+            pad_mac: None,
+            hidraw_path: Some("/dev/hidraw7"),
+            usb_phys: Some("usb-0000:00:14.0-3/input1"),
+        };
+        assert!(status_matches_busy_target(&ipc, &unregistered));
+        // Unregistered pad rejected on usb_phys mismatch.
+        assert!(!status_matches_busy_target(
+            &ipc,
+            &BusyMatchTarget {
+                pad_mac: None,
+                hidraw_path: Some("/dev/hidraw7"),
+                usb_phys: Some("usb-other/input1"),
+            }
+        ));
+        // Unregistered pad matches when target usb_phys is absent.
+        assert!(status_matches_busy_target(
+            &ipc,
+            &BusyMatchTarget {
+                pad_mac: None,
+                hidraw_path: Some("/dev/hidraw7"),
+                usb_phys: None,
+            }
+        ));
+        // Demo or disconnected snapshot never matches.
+        assert!(!status_matches_busy_target(
+            &StatusSnapshot {
+                demo: true,
+                ..ipc.clone()
+            },
+            &unregistered
+        ));
+        assert!(!status_matches_busy_target(
+            &StatusSnapshot {
+                connected: false,
+                ..ipc.clone()
+            },
+            &unregistered
+        ));
+
+        let mut dev = DeviceSummary {
+            id: "hidraw7".to_owned(),
+            mode: Some("busy".to_owned()),
+            ..DeviceSummary::default()
+        };
+        assert!(merge_status_into_device_summary(
+            &mut dev,
+            &ipc,
+            unregistered.hidraw_path,
+            unregistered.usb_phys
+        ));
+        assert_eq!(dev.alias.as_deref(), Some("PadAlpha"));
+        assert_eq!(dev.pad_mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(dev.pad_fw.as_deref(), Some("V1.2.4"));
+        assert_eq!(dev.dongle_fw.as_deref(), Some("0250917A"));
+        assert_eq!(dev.connection, Some(ConnectionKind::Dongle24Ghz));
+        assert_eq!(dev.battery_percent, Some(82));
+        assert!(dev.charging);
+        assert!(dev.fw_unverified);
+        assert_eq!(dev.mode.as_deref(), Some("gui_busy"));
+
+        let mut untouched = DeviceSummary {
+            id: "hidraw8".to_owned(),
+            mode: Some("busy".to_owned()),
+            ..DeviceSummary::default()
+        };
+        assert!(!merge_status_into_device_summary(
+            &mut untouched,
+            &ipc,
+            Some("/dev/hidraw8"),
+            None
+        ));
+        assert_eq!(untouched.mode.as_deref(), Some("busy"));
+        assert_eq!(untouched.battery_percent, None);
     }
 }

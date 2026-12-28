@@ -796,6 +796,10 @@ pub enum WorkerEvent {
         devices: Vec<DiscoveredDevice>,
         fleet: Box<FleetRegistry>,
     },
+    BatteryUpdated {
+        battery_percent: Option<u8>,
+        charging: bool,
+    },
     ConfigReloaded(Box<EditableConfig>),
     OpOk {
         message: String,

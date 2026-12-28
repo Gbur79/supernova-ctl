@@ -28,6 +28,7 @@ use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel,
     SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
+use supernova_core::error::CoreError;
 use supernova_core::fleet::{
     FleetEntry, FleetRegistry, MAX_FLEET_SLOT, MIN_FLEET_SLOT, evaluate_fw_compat,
     is_fw_string_full_verified, validate_alias, validate_slot,
@@ -474,6 +475,25 @@ impl UiController {
                     let active_mac = self.status.as_ref().map(|s| s.device_info.mac);
                     self.refresh_fleet_switcher_with_devices(ui, &fleet, active_mac, &devices);
                     self.fleet_devices = devices;
+                }
+                WorkerEvent::BatteryUpdated {
+                    battery_percent,
+                    charging,
+                } => {
+                    if let Some(ref mut st) = self.status {
+                        st.device_info.battery_percent = battery_percent;
+                        st.device_info.charging = charging;
+                    }
+                    if charging {
+                        ui.set_battery_charging(true);
+                        ui.set_battery_pill(SharedString::from("Charging"));
+                    } else if let Some(pct) = battery_percent {
+                        ui.set_battery_charging(false);
+                        ui.set_battery_pill(SharedString::from(format!("{pct}%")));
+                    } else {
+                        ui.set_battery_charging(false);
+                        ui.set_battery_pill(SharedString::from("Batt —"));
+                    }
                 }
                 WorkerEvent::ConfigReloaded(cfg) => {
                     self.config = Some(*cfg);
@@ -1162,9 +1182,8 @@ impl UiController {
                     )));
                 } else if let Some(ref st) = self.status {
                     let mac = st.device_info.mac;
-                    match FleetRegistry::load_default().and_then(|mut f| {
-                        f.set_gyro_bias_for_mac(mac, Some(bias))?;
-                        f.save_default()
+                    match FleetRegistry::modify_default(|f| {
+                        f.set_gyro_bias_for_mac(mac, Some(bias))
                     }) {
                         Ok(()) => {
                             ui.set_last_op_error(false);
@@ -2141,50 +2160,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.set_rename_error_text(SharedString::from("No connected controller."));
                 return;
             };
-            let mut fleet = match FleetRegistry::load_default() {
-                Ok(f) => f,
-                Err(err) => {
-                    app.set_rename_error_text(SharedString::from(format!(
-                        "Failed to load fleet registry: {err}"
-                    )));
-                    return;
+            let mac = st.device_info.mac;
+            let st_dongle_mac = st.dongle_mac;
+            let last_fw = st.device_info.firmware_string();
+            let st_dongle_fw = st.dongle_version.map(|v| v.firmware_hex());
+            if let Err(err) = FleetRegistry::modify_default(|fleet| {
+                let existing = fleet.find_by_controller_mac(mac).cloned();
+                if let Some(other) = fleet.find_by_alias(&clean_alias)
+                    && other.controller_mac != Some(mac)
+                {
+                    return Err(CoreError::InvalidValue {
+                        field: "alias",
+                        detail: format!(
+                            "alias '{clean_alias}' is already used by another controller"
+                        ),
+                    });
                 }
-            };
-            let existing = fleet.find_by_controller_mac(st.device_info.mac).cloned();
-            if let Some(other) = fleet.find_by_alias(&clean_alias)
-                && other.controller_mac != Some(st.device_info.mac)
-            {
-                app.set_rename_error_text(SharedString::from(format!(
-                    "Name '{clean_alias}' is already used by another controller."
-                )));
-                return;
-            }
-            if let Some(ref prev) = existing
-                && !prev.alias.eq_ignore_ascii_case(&clean_alias)
-            {
-                fleet.remove(&prev.alias);
-            }
-            let entry = FleetEntry {
-                alias: clean_alias.clone(),
-                slot,
-                controller_mac: Some(st.device_info.mac),
-                dongle_mac: st
-                    .dongle_mac
-                    .or_else(|| existing.as_ref().and_then(|e| e.dongle_mac)),
-                usb_serial: existing.as_ref().and_then(|e| e.usb_serial.clone()),
-                ds4_uniq: existing.as_ref().and_then(|e| e.ds4_uniq.clone()),
-                panel_color: Some(rgb),
-                last_fw: Some(st.device_info.firmware_string()),
-                last_dongle_fw: st
-                    .dongle_version
-                    .map(|v| v.firmware_hex())
-                    .or_else(|| existing.as_ref().and_then(|e| e.last_dongle_fw.clone())),
-                gyro_bias_mlsb: existing.as_ref().and_then(|e| e.gyro_bias_mlsb),
-                notes: existing.as_ref().and_then(|e| e.notes.clone()),
-            };
-            if let Err(err) = fleet.upsert(entry).and_then(|()| fleet.save_default()) {
+                if let Some(ref prev) = existing
+                    && !prev.alias.eq_ignore_ascii_case(&clean_alias)
+                {
+                    fleet.remove(&prev.alias);
+                }
+                let entry = FleetEntry {
+                    alias: clean_alias.clone(),
+                    slot,
+                    controller_mac: Some(mac),
+                    dongle_mac: st_dongle_mac
+                        .or_else(|| existing.as_ref().and_then(|e| e.dongle_mac)),
+                    usb_serial: existing.as_ref().and_then(|e| e.usb_serial.clone()),
+                    ds4_uniq: existing.as_ref().and_then(|e| e.ds4_uniq.clone()),
+                    panel_color: Some(rgb),
+                    last_fw: Some(last_fw),
+                    last_dongle_fw: st_dongle_fw
+                        .or_else(|| existing.as_ref().and_then(|e| e.last_dongle_fw.clone())),
+                    gyro_bias_mlsb: existing.as_ref().and_then(|e| e.gyro_bias_mlsb),
+                    notes: existing.as_ref().and_then(|e| e.notes.clone()),
+                };
+                fleet.upsert(entry)
+            }) {
                 app.set_rename_error_text(SharedString::from(err.to_string()));
                 return;
+            }
+            {
+                let mut snap = g.status_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                if snap.connected && !snap.demo {
+                    snap.alias = Some(clean_alias.clone());
+                    snap.updated_at_epoch_ms = now_epoch_ms();
+                }
             }
             app.set_rename_error_text(SharedString::from(""));
             app.set_rename_modal_open(false);
@@ -3408,20 +3430,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let w = weak_for_wake.clone();
         ui.on_motion_bias_clear(move || {
             let mut g = c.borrow_mut();
-            g.active_gyro_bias = None;
             let save_err = if !g.demo
                 && let Some(ref st) = g.status
             {
                 let mac = st.device_info.mac;
-                FleetRegistry::load_default()
-                    .and_then(|mut f| {
-                        f.set_gyro_bias_for_mac(mac, None)?;
-                        f.save_default()
-                    })
-                    .err()
+                FleetRegistry::modify_default(|f| f.set_gyro_bias_for_mac(mac, None)).err()
             } else {
                 None
             };
+            if save_err.is_none() {
+                g.active_gyro_bias = None;
+            }
             if let Some(app) = w.upgrade() {
                 g.push_motion_bias_to_ui(&app);
                 if let Some(err) = save_err {

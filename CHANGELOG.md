@@ -5,6 +5,30 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-28
+
+Cross-process IPC coexistence, confidence-gated alt-mode tray slots, serialized `fleet.json` RMW, and cleanup hardening.
+
+### Added
+- `StatusSnapshot` extended with `active_hidraw`, `active_usb_phys`, `dongle_mac`, and `fw_unverified`; shared `normalize_mac_key`, `status_matches_busy_target`, and `merge_status_into_device_summary` helpers in `supernova-core::ipc`.
+- `60 s` live-stream battery heartbeat (`WorkerEvent::BatteryUpdated` with `StreamLease` pause/restore) and alias sync into `status_snapshot` after rename in `supernova-gui`.
+- `supernova-ctl info [--json] [--allow-cached]` opt-in fallback returning cached telemetry from `supernova-gui.sock` when the controller is busy (default `info` keeps returning `DeviceBusy` with a hint).
+- `FleetRegistry::modify_at` / `modify_default` in `supernova-core::fleet` serializing RMW updates under sibling `.<filename>.lock` (`O_NOFOLLOW | O_CLOEXEC`, `0o600`, `0o700` parent, `2 s` timeout, lockfile never unlinked).
+- Shared foreign USB helpers in `supernova-core::usb_env`: `filter_unmatched_foreign_usb`, `ForeignPersonality::canonical_mode_key()` (`switch_pro`/`ds4`/`x360_generic`), `is_tray_slot_eligible`, `USB_QUIRK_CMDLINE`, `switch_pro_lock_summary`, `format_x360_recovery_hint`, and `format_ds4_recovery_hint`.
+- Unit tests covering `discover_devices_at` / `probe_hidraw_sysfs` (`supernova-core::transport`), `should_hint_allow_cached` / `format_cli_error` (`supernova-cli`), `select_primary_pad_id` (`supernova-tray`), and `dongle_fw` propagation in `eligible_alt_summaries_exclude_unmatched_ds4_and_x360`.
+
+### Changed
+- `supernova-ctl fleet list` / `fleet status` fall back lazily to `supernova-gui.sock` when a device is busy, marking cached rows with `"busy": true`, `"cached": true`, `fw_unverified`, and `connection`.
+- `supernova-tray` polls battery state in a single op using a self-healing `warm_ids` set, merges unregistered busy pads by `active_hidraw` + `active_usb_phys`, gates alt-mode / hidraw-less SNI slots via `collect_eligible_alt_device_summaries` (preventing unmatched `045e:028e` / `054c:09cc` devices from hijacking a tray slot), renders `x360_generic` (`M + Home 3 s`) guidance, and extracts `select_primary_pad_id`.
+- Migrated all 6 `fleet.json` RMW sites across `supernova-cli` (`fleet alias set/remove`, `motion bias clear/measure`) and `supernova-gui` (`BiasCalState::Done`, `on_save_pad_profile`, `on_motion_bias_clear`) to `FleetRegistry::modify_default`, releasing any `HidLock` before entering the registry lock.
+- Unified fail-closed `probe_hidraw_config_descriptor` across `transport` and `ipc` and removed dead global `HIDRAW_LOCK_NAME` / `hidraw_lock_path*` / `HidLock::{try_acquire,acquire_timeout}` APIs.
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.3.3`.
+
+### Fixed
+- `format_cli_error` in `supernova-cli` no longer scans raw `env::args()`, so `--device info dump` / `--device=info dump` never prints the `--allow-cached` hint.
+- `select_primary_pad_id` in `supernova-tray` skips MAC matching when `snap.pad_mac` is `None` instead of matching `None == None` ahead of an `xinput` device with a known MAC.
+- `on_motion_bias_clear` in `supernova-gui` clears in-memory `active_gyro_bias` only after `FleetRegistry::modify_default(...)` returns `Ok(())`, preventing UI/disk divergence on lock or IO failure.
+
 ## [0.3.2] - 2026-12-28
 
 USB-C enumeration diagnostics, `doctor usb`, conditional wrong-mode hints, and split USB-C documentation.

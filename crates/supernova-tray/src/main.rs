@@ -33,7 +33,7 @@ use supernova_core::update::{
 use crate::backend::{
     ActionOutcome, LivePollPort, PollOutcome, apply_brightness_ram, apply_layout_ram,
     apply_vibration_ram, commit_save_to_pad, identify_pad, open_or_spawn_gui_for_device,
-    poll_with_fallback, send_notification,
+    poll_with_fallback_mode, send_notification,
 };
 use crate::state::{
     FleetAlertTracker, MenuAction, TraySnapshot, build_assigned_pads,
@@ -523,7 +523,13 @@ fn run_worker(
     let hotplug_stop = Arc::new(AtomicBool::new(false));
     let hotplug = spawn_hotplug_thread(hotplug_action_tx, Arc::clone(&hotplug_stop));
 
-    do_poll(&port, &mut state, &mut alerts, &mut consecutive_misses);
+    do_poll(
+        &port,
+        &mut state,
+        &mut alerts,
+        &mut consecutive_misses,
+        true,
+    );
     push_snapshot(&shared_state, &state);
     maybe_spawn_update_check(
         &mut last_update_check_epoch,
@@ -576,7 +582,13 @@ fn run_worker(
                 next_poll_at = Instant::now() + next_poll_interval(&state, consecutive_misses);
             }
             Ok(MenuAction::RefreshNow) => {
-                do_poll(&port, &mut state, &mut alerts, &mut consecutive_misses);
+                do_poll(
+                    &port,
+                    &mut state,
+                    &mut alerts,
+                    &mut consecutive_misses,
+                    true,
+                );
                 push_snapshot(&shared_state, &state);
                 next_poll_at = Instant::now() + next_poll_interval(&state, consecutive_misses);
             }
@@ -640,7 +652,13 @@ fn run_worker(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if Instant::now() >= next_poll_at {
-                    do_poll(&port, &mut state, &mut alerts, &mut consecutive_misses);
+                    do_poll(
+                        &port,
+                        &mut state,
+                        &mut alerts,
+                        &mut consecutive_misses,
+                        false,
+                    );
                     push_snapshot(&shared_state, &state);
                     maybe_spawn_update_check(
                         &mut last_update_check_epoch,
@@ -663,11 +681,26 @@ fn run_worker(
     }
 }
 
+fn select_primary_pad_id(snap: &TraySnapshot) -> Option<&str> {
+    if let Some(target_mac) = snap.pad_mac.as_deref()
+        && let Some(dev) = snap.devices.iter().find(|d| {
+            d.mode.as_deref() == Some("xinput") && d.pad_mac.as_deref() == Some(target_mac)
+        })
+    {
+        return Some(dev.id.as_str());
+    }
+    snap.devices
+        .iter()
+        .find(|d| d.mode.as_deref() == Some("xinput"))
+        .map(|d| d.id.as_str())
+}
+
 fn do_poll(
     port: &LivePollPort<'_>,
     state: &mut TraySnapshot,
     alerts: &mut FleetAlertTracker,
     consecutive_misses: &mut u32,
+    force_full: bool,
 ) {
     let prev_dirty = state.dirty_ram;
     let prev_dirty_since = state.local_dirty_since_ms;
@@ -675,7 +708,18 @@ fn do_poll(
     let prev_per_pad = state.per_pad_state.clone();
     let prev_devices = state.devices.clone();
     let prev_available_update = state.available_update.clone();
-    match poll_with_fallback(port) {
+    let warm_ids: BTreeSet<String> = state
+        .devices
+        .iter()
+        .filter(|d| {
+            d.mode.as_deref() == Some("xinput")
+                && state.per_pad_state.get(&d.id).is_some_and(|st| {
+                    st.layout.is_some() && st.brightness.is_some() && st.vibration_level.is_some()
+                })
+        })
+        .map(|d| d.id.clone())
+        .collect();
+    match poll_with_fallback_mode(port, force_full, &warm_ids) {
         PollOutcome::DirectHardware(mut snap) => {
             snap.dirty_ram = prev_dirty;
             snap.local_dirty_since_ms = prev_dirty_since;
@@ -690,10 +734,10 @@ fn do_poll(
                 .collect();
             for (id, pad_st) in &mut snap.per_pad_state {
                 if let Some(prev) = prev_per_pad.get(id) {
+                    pad_st.layout = pad_st.layout.or(prev.layout);
+                    pad_st.brightness = pad_st.brightness.or(prev.brightness);
+                    pad_st.vibration_level = pad_st.vibration_level.or(prev.vibration_level);
                     if busy_ids.contains(id) {
-                        pad_st.layout = pad_st.layout.or(prev.layout);
-                        pad_st.brightness = pad_st.brightness.or(prev.brightness);
-                        pad_st.vibration_level = pad_st.vibration_level.or(prev.vibration_level);
                         pad_st.dirty_ram |= prev.local_dirty_since_ms.is_some();
                     } else {
                         pad_st.dirty_ram = prev.dirty_ram;
@@ -701,6 +745,13 @@ fn do_poll(
                     pad_st.local_dirty_since_ms = prev.local_dirty_since_ms;
                     pad_st.last_seen_saved_ms = prev.last_seen_saved_ms;
                 }
+            }
+            if let Some(primary_id) = select_primary_pad_id(&snap)
+                && let Some(first_st) = snap.per_pad_state.get(primary_id)
+            {
+                snap.layout = snap.layout.or(first_st.layout);
+                snap.brightness = snap.brightness.or(first_st.brightness);
+                snap.vibration_level = snap.vibration_level.or(first_st.vibration_level);
             }
             for dev in &snap.devices {
                 if busy_ids.contains(&dev.id)
@@ -839,7 +890,7 @@ fn handle_action(
                 state.mark_local_dirty(now);
             }
             state.last_error = None;
-            do_poll(port, state, alerts, consecutive_misses);
+            do_poll(port, state, alerts, consecutive_misses, true);
             eprintln!("supernova-tray: {message}");
         }
         ActionOutcome::Saved { message } => {
@@ -853,7 +904,7 @@ fn handle_action(
             }
             state.mark_saved(now);
             state.last_error = None;
-            do_poll(port, state, alerts, consecutive_misses);
+            do_poll(port, state, alerts, consecutive_misses, true);
             send_notification("SuperNova Saved", &message, false);
         }
         ActionOutcome::Busy(msg) => {
@@ -864,5 +915,56 @@ fn handle_action(
             state.last_error = Some(err.clone());
             send_notification("SuperNova Action Failed", &err, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use supernova_core::ipc::DeviceSummary;
+
+    fn mk_dev(id: &str, mode: Option<&str>, pad_mac: Option<&str>) -> DeviceSummary {
+        DeviceSummary {
+            id: id.to_owned(),
+            alias: None,
+            pad_mac: pad_mac.map(str::to_owned),
+            pad_fw: None,
+            dongle_fw: None,
+            connection: None,
+            mode: mode.map(str::to_owned),
+            battery_percent: None,
+            charging: false,
+            fw_unverified: false,
+        }
+    }
+
+    #[test]
+    fn select_primary_pad_id_prefers_matching_xinput_then_first_xinput() {
+        let mut snap = TraySnapshot::default();
+        assert_eq!(select_primary_pad_id(&snap), None);
+
+        snap.pad_mac = Some("aa:bb:cc:dd:ee:02".to_owned());
+        snap.devices = vec![
+            mk_dev("hidraw0", Some("ds4"), Some("aa:bb:cc:dd:ee:02")),
+            mk_dev("hidraw1", Some("switch_pro"), Some("aa:bb:cc:dd:ee:02")),
+        ];
+        assert_eq!(select_primary_pad_id(&snap), None);
+
+        snap.devices = vec![
+            mk_dev("hidraw0", Some("ds4"), Some("aa:bb:cc:dd:ee:02")),
+            mk_dev("hidraw1", Some("xinput"), Some("aa:bb:cc:dd:ee:01")),
+            mk_dev("hidraw2", Some("xinput"), Some("aa:bb:cc:dd:ee:02")),
+        ];
+        assert_eq!(select_primary_pad_id(&snap), Some("hidraw2"));
+
+        snap.pad_mac = Some("aa:bb:cc:dd:ee:99".to_owned());
+        assert_eq!(select_primary_pad_id(&snap), Some("hidraw1"));
+
+        snap.pad_mac = None;
+        snap.devices = vec![
+            mk_dev("hidraw1", Some("xinput"), Some("aa:bb:cc:dd:ee:01")),
+            mk_dev("hidraw2", Some("xinput"), None),
+        ];
+        assert_eq!(select_primary_pad_id(&snap), Some("hidraw1"));
     }
 }

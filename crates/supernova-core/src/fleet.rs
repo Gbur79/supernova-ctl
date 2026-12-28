@@ -6,6 +6,7 @@
 
 use crate::error::CoreError;
 use crate::imu::validate_gyro_bias_mlsb;
+use crate::ipc::HidLock;
 use crate::model::{DeviceInfo, HsvLed, WireHue, format_mac, mac_hex, reverse_mac};
 use crate::protocol::parse_device_info;
 use crate::safety::AllowedOpcode;
@@ -16,6 +17,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const FLEET_FORMAT: &str = "supernova-fleet/1";
 pub const PLACEHOLDER_SERIAL: &str = "000000000001";
@@ -25,7 +27,41 @@ pub const MIN_FLEET_SLOT: u8 = 1;
 pub const MAX_FLEET_SLOT: u8 = 3;
 
 const MAX_FLEET_BYTES: usize = 65_536;
+const FLEET_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the parent directory of `path`, creating it recursively with mode `0o700` if absent.
+fn ensure_private_parent(path: &Path) -> Result<&Path, CoreError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|source| CoreError::Io {
+                context: parent.display().to_string(),
+                source,
+            })?;
+    }
+    Ok(parent)
+}
+
+/// Returns `<parent>/.<file_name>.lock` (never unlinked while in use).
+#[must_use]
+fn fleet_lock_path(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("fleet.json");
+    parent.join(format!(".{fname}.lock"))
+}
 
 /// Firmware verification tier derived from live testing on `T4NPro` hardware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,26 +525,40 @@ impl FleetRegistry {
         Ok(parsed)
     }
 
+    /// Atomically performs `load_at` -> `f(&mut reg)` -> `save_at` under an exclusive
+    /// cross-process `flock(LOCK_EX)` on sibling `.<filename>.lock` (`O_NOFOLLOW | O_CLOEXEC`, `0o600`).
+    /// Creates the `0o700` parent directory BEFORE opening the lockfile.
+    /// NEVER unlinks the lockfile (preserves inode identity across concurrent processes).
+    /// Skips `save_at` if `f` returns `Err(_)`.
+    pub fn modify_at<R>(
+        path: &Path,
+        f: impl FnOnce(&mut Self) -> Result<R, CoreError>,
+    ) -> Result<R, CoreError> {
+        let _ = ensure_private_parent(path)?;
+        let lock_path = fleet_lock_path(path);
+        // INVARIANT: lock ordering — callers must release any hardware `HidLock` before
+        // entering `modify_at`/`modify_default`. Never unlink `lock_path`.
+        let _lock = HidLock::acquire_timeout_at(&lock_path, FLEET_LOCK_TIMEOUT)?;
+        let mut reg = Self::load_at(path)?;
+        let out = f(&mut reg)?;
+        reg.save_at(path)?;
+        Ok(out)
+    }
+
+    /// Convenience wrapper around [`Self::modify_at`] targeting [`Self::default_path`].
+    pub fn modify_default<R>(
+        f: impl FnOnce(&mut Self) -> Result<R, CoreError>,
+    ) -> Result<R, CoreError> {
+        Self::modify_at(&Self::default_path(), f)
+    }
+
     pub fn save_default(&self) -> Result<(), CoreError> {
         self.save_at(&Self::default_path())
     }
 
     /// Atomically persists `fleet.json` (`0o600`, `O_NOFOLLOW | O_CLOEXEC`, temp + `fsync` + `rename`).
     pub fn save_at(&self, path: &Path) -> Result<(), CoreError> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if !parent.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|source| CoreError::Io {
-                    context: parent.display().to_string(),
-                    source,
-                })?;
-        }
+        let parent = ensure_private_parent(path)?;
         let json = serde_json::to_string_pretty(self)?;
         let fname = path
             .file_name()
@@ -1609,6 +1659,230 @@ mod tests {
         });
         fs::write(&path, bad_json.to_string()).expect("write bad json");
         assert!(FleetRegistry::load_at(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_fleet_test_dir(label: &str) -> PathBuf {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "supernova-fleet-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn fleet_lock_path_uses_hidden_sibling_dotfile() {
+        assert_eq!(
+            fleet_lock_path(Path::new("/tmp/cfg/custom.json")),
+            PathBuf::from("/tmp/cfg/.custom.json.lock")
+        );
+        assert_eq!(
+            fleet_lock_path(Path::new("fleet.json")),
+            PathBuf::from("./.fleet.json.lock")
+        );
+        assert_eq!(
+            fleet_lock_path(Path::new("/tmp/cfg/fleet.json")),
+            PathBuf::from("/tmp/cfg/.fleet.json.lock")
+        );
+    }
+
+    #[test]
+    fn modify_at_creates_private_parent_dir_and_0600_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_fleet_test_dir("mkdir");
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("sub").join("cfg");
+        let path = nested.join("fleet.json");
+        let lock_path = fleet_lock_path(&path);
+
+        let returned = FleetRegistry::modify_at(&path, |reg| {
+            reg.upsert(FleetEntry {
+                alias: "FreshPad".to_owned(),
+                slot: Some(1),
+                controller_mac: Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),
+                dongle_mac: None,
+                usb_serial: None,
+                ds4_uniq: None,
+                panel_color: None,
+                last_fw: None,
+                last_dongle_fw: None,
+                gyro_bias_mlsb: None,
+                notes: None,
+            })?;
+            Ok("FreshPad".to_owned())
+        })
+        .expect("modify_at on fresh missing dir");
+        assert_eq!(returned, "FreshPad");
+        assert_eq!(
+            fs::metadata(&nested)
+                .expect("nested meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).expect("json meta").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&lock_path)
+                .expect("lock meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            FleetRegistry::load_at(&path)
+                .expect("load")
+                .find_by_alias("FreshPad")
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modify_at_skips_save_on_closure_error() {
+        let dir = temp_fleet_test_dir("skip-save");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("fleet.json");
+
+        FleetRegistry::modify_at(&path, |reg| {
+            reg.upsert(FleetEntry {
+                alias: "Original".to_owned(),
+                slot: Some(1),
+                controller_mac: Some([0x02, 0x10, 0x20, 0x30, 0x40, 0x01]),
+                dongle_mac: None,
+                usb_serial: None,
+                ds4_uniq: None,
+                panel_color: None,
+                last_fw: None,
+                last_dongle_fw: None,
+                gyro_bias_mlsb: None,
+                notes: Some("keep".to_owned()),
+            })
+        })
+        .expect("seed fleet");
+
+        let orig_bytes = fs::read(&path).expect("read original bytes");
+        let orig_mtime = fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        std::thread::sleep(Duration::from_millis(25));
+
+        let err = FleetRegistry::modify_at(&path, |reg| {
+            reg.remove("Original");
+            Err::<(), _>(CoreError::InvalidValue {
+                field: "test",
+                detail: "abort".to_owned(),
+            })
+        })
+        .expect_err("closure error must propagate");
+        assert!(matches!(err, CoreError::InvalidValue { field: "test", .. }));
+        assert_eq!(fs::read(&path).expect("read after err"), orig_bytes);
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("meta after err")
+                .modified()
+                .expect("mtime after err"),
+            orig_mtime
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modify_at_serializes_concurrent_threads_and_keeps_lock_inode() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, Barrier};
+
+        let dir = temp_fleet_test_dir("contention");
+        let _ = fs::remove_dir_all(&dir);
+        let path = Arc::new(dir.join("fleet.json"));
+        let lock_path = fleet_lock_path(&path);
+
+        // Seed so lockfile exists before threads start and its inode can be tracked.
+        FleetRegistry::modify_at(&path, |_| Ok(())).expect("seed");
+        let initial_ino = fs::metadata(&lock_path).expect("lock meta").ino();
+
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0u8..8)
+            .map(|i| {
+                let path = Arc::clone(&path);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if i < 4 {
+                        let alias = format!("Pad-{i}");
+                        let mac = [0x02, 0xaa, 0x00, 0x00, 0x01, i];
+                        FleetRegistry::modify_at(&path, |reg| {
+                            reg.upsert(FleetEntry {
+                                alias,
+                                slot: None,
+                                controller_mac: Some(mac),
+                                dongle_mac: None,
+                                usb_serial: None,
+                                ds4_uniq: None,
+                                panel_color: None,
+                                last_fw: None,
+                                last_dongle_fw: None,
+                                gyro_bias_mlsb: None,
+                                notes: Some(format!("note-{i}")),
+                            })
+                        })
+                        .expect("concurrent upsert");
+                    } else {
+                        let mac = [0x02, 0xbb, 0x00, 0x00, 0x02, i];
+                        let bias = [i32::from(i) * 100, -i32::from(i) * 50, i32::from(i) * 10];
+                        FleetRegistry::modify_at(&path, |reg| {
+                            reg.set_gyro_bias_for_mac(mac, Some(bias))
+                        })
+                        .expect("concurrent bias");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let final_ino = fs::metadata(&lock_path).expect("lock meta after").ino();
+        assert_eq!(initial_ino, final_ino, "lockfile must never be unlinked");
+
+        let loaded = FleetRegistry::load_at(&path).expect("load final fleet");
+        assert_eq!(loaded.entries.len(), 8);
+        for i in 0u8..4 {
+            let entry = loaded
+                .find_by_alias(&format!("Pad-{i}"))
+                .expect("upsert preserved");
+            assert_eq!(entry.notes.as_deref(), Some(format!("note-{i}").as_str()));
+        }
+        for i in 4u8..8 {
+            let mac = [0x02, 0xbb, 0x00, 0x00, 0x02, i];
+            let bias = [i32::from(i) * 100, -i32::from(i) * 50, i32::from(i) * 10];
+            let entry = loaded.find_by_controller_mac(mac).expect("bias preserved");
+            assert_eq!(entry.gyro_bias_mlsb, Some(bias));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modify_at_times_out_with_device_busy() {
+        let dir = temp_fleet_test_dir("timeout");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("fleet.json");
+        let _ = ensure_private_parent(&path).expect("create parent");
+        let lock_path = fleet_lock_path(&path);
+        let held = HidLock::try_acquire_at(&lock_path).expect("hold fleet lock");
+
+        let err = FleetRegistry::modify_at(&path, |_| Ok(())).expect_err("must time out");
+        assert!(
+            matches!(err, CoreError::DeviceBusy { waited_ms } if waited_ms >= 1_500),
+            "expected DeviceBusy after timeout, got {err:?}"
+        );
+        drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,10 @@ use supernova_core::error::CoreError;
 use supernova_core::fleet::{
     FleetRegistry, ensure_device_fw_writable, evaluate_fw_compat, resolve_target,
 };
-use supernova_core::ipc::CLI_LOCK_TIMEOUT;
+use supernova_core::ipc::{
+    BusyMatchTarget, CLI_LOCK_TIMEOUT, StatusSnapshot, gui_socket_path, normalize_mac_key,
+    query_status, status_matches_busy_target,
+};
 use supernova_core::model::{
     KEY_ID_RANGE, LightZone, MACRO_KEYS, StateReportMode, button_name, format_mac,
 };
@@ -62,7 +65,14 @@ pub(crate) fn open_device_for_write() -> Result<HidrawTransport, CoreError> {
     Ok(link)
 }
 
-fn format_cli_error(err: &CoreError, json: bool) -> String {
+fn should_hint_allow_cached(parsed_args: &[String]) -> bool {
+    let Some(cmd) = parsed_args.first().map(String::as_str) else {
+        return false;
+    };
+    cmd == "info" && !parsed_args[1..].iter().any(|a| a == "--allow-cached")
+}
+
+fn format_cli_error(err: &CoreError, json: bool, hint_allow_cached: bool) -> String {
     if json {
         let code = match err {
             CoreError::DeviceBusy { .. } => "device_busy",
@@ -72,22 +82,37 @@ fn format_cli_error(err: &CoreError, json: bool) -> String {
             CoreError::Update(_) => "update_error",
             _ => "error",
         };
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "error": code,
             "message": err.to_string(),
-        })
-        .to_string()
+        });
+        if matches!(err, CoreError::DeviceBusy { .. })
+            && hint_allow_cached
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "hint".to_owned(),
+                "Re-run with `supernova-ctl info --allow-cached` to read cached telemetry from supernova-gui IPC.".into(),
+            );
+        }
+        obj.to_string()
+    } else if matches!(err, CoreError::DeviceBusy { .. }) && hint_allow_cached {
+        format!(
+            "error: {err}\nhint: re-run with `supernova-ctl info --allow-cached` to read cached telemetry from supernova-gui IPC"
+        )
     } else {
         format!("error: {err}")
     }
 }
 
 fn main() -> ExitCode {
-    let json = env::args().any(|a| a == "--json");
-    match run() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let json = raw_args.iter().any(|a| a == "--json");
+    let mut hint_allow_cached = false;
+    match run(raw_args, &mut hint_allow_cached) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("{}", format_cli_error(&err, json));
+            eprintln!("{}", format_cli_error(&err, json, hint_allow_cached));
             ExitCode::FAILURE
         }
     }
@@ -135,9 +160,9 @@ fn strip_global_flags(raw: Vec<String>) -> Result<(Option<String>, bool, Vec<Str
     Ok((selected, force_unverified, out))
 }
 
-fn run() -> Result<(), CoreError> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
+fn run(raw_args: Vec<String>, hint_allow_cached: &mut bool) -> Result<(), CoreError> {
     let (device_sel, force_unverified, args) = strip_global_flags(raw_args)?;
+    *hint_allow_cached = should_hint_allow_cached(&args);
     let _ = SELECTED_DEVICE.set(device_sel);
     let _ = FORCE_UNVERIFIED_FW.set(force_unverified);
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -192,7 +217,7 @@ fn print_help() {
          \tsupernova-ctl fleet alias <list|set|remove> ...\n\
          \tsupernova-ctl fleet sync --from <src|backup.json> --to <d1,d2|all> --sections <list> [--dry-run] [--no-save] [--force-unverified-fw] [--json]\n\
          \tsupernova-ctl scan [--json]            List matching 0xFFA0 if=1 hidraw nodes\n\
-         \tsupernova-ctl info [--json]            Show identity, FW, MAC, battery, cal status\n\
+         \tsupernova-ctl info [--json] [--allow-cached]  Show identity, FW, MAC, battery, cal status\n\
          \tsupernova-ctl dump [--json]            Decode and print current pad configuration\n\
          \tsupernova-ctl backup <file.json> [--with-macros]\n\
          \tsupernova-ctl diff <backup.json> [--json]  Compare live pad against a JSON backup\n\
@@ -254,15 +279,137 @@ fn cmd_scan(args: &[String]) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn cached_info_matches_selector(ipc: &StatusSnapshot, selector: Option<&str>) -> bool {
+    if !ipc.connected || ipc.demo {
+        return false;
+    }
+    let Some(sel) = selector else {
+        return true;
+    };
+    if ipc
+        .alias
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(sel))
+    {
+        return true;
+    }
+    let sel_mac = normalize_mac_key(sel);
+    if sel_mac.len() == 12
+        && status_matches_busy_target(
+            ipc,
+            &BusyMatchTarget {
+                pad_mac: Some(sel),
+                hidraw_path: None,
+                usb_phys: None,
+            },
+        )
+    {
+        return true;
+    }
+    sel.starts_with("/dev/hidraw")
+        && status_matches_busy_target(
+            ipc,
+            &BusyMatchTarget {
+                pad_mac: None,
+                hidraw_path: Some(sel),
+                usb_phys: None,
+            },
+        )
+}
+
+fn format_cached_info_json(ipc: &StatusSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "path": ipc.active_hidraw,
+        "alias": ipc.alias,
+        "connection": ipc.connection,
+        "pad_fw": ipc.pad_fw,
+        "pad_mac": ipc.pad_mac,
+        "dongle_fw": ipc.dongle_fw,
+        "dongle_mac": ipc.dongle_mac,
+        "battery_percent": ipc.battery_percent,
+        "charging": ipc.charging,
+        "fw_unverified": ipc.fw_unverified,
+        "busy": ipc.busy,
+        "cached": true,
+        "updated_at_epoch_ms": ipc.updated_at_epoch_ms,
+    })
+}
+
+fn format_cached_info_text(ipc: &StatusSnapshot) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "source:      cached via supernova-gui IPC");
+    if let Some(ref p) = ipc.active_hidraw {
+        let _ = writeln!(out, "path:        {p}");
+    }
+    if let Some(ref a) = ipc.alias {
+        let _ = writeln!(out, "alias:       {a}");
+    }
+    if let Some(conn) = ipc.connection {
+        let _ = writeln!(out, "connection:  {conn}");
+    }
+    if let Some(ref fw) = ipc.pad_fw {
+        let tag = if ipc.fw_unverified {
+            " (unverified_older)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "pad_fw:      {fw}{tag}");
+    }
+    if let Some(ref mac) = ipc.pad_mac {
+        let _ = writeln!(out, "pad_mac:     {mac}");
+    }
+    if ipc.charging {
+        let _ = writeln!(out, "battery:     charging (0xFF)");
+    } else if let Some(pct) = ipc.battery_percent {
+        let _ = writeln!(out, "battery:     {pct}%");
+    } else {
+        let _ = writeln!(out, "battery:     unknown");
+    }
+    if let Some(ref dfw) = ipc.dongle_fw {
+        let _ = writeln!(out, "dongle_fw:   {dfw}");
+    }
+    if let Some(ref dmac) = ipc.dongle_mac {
+        let _ = writeln!(out, "dongle_mac:  {dmac}");
+    }
+    out
+}
+
 fn cmd_info(args: &[String]) -> Result<(), CoreError> {
     let (json, rest) = strip_json_flag(args);
-    if let Some(extra) = rest.first() {
-        return Err(CoreError::InvalidValue {
-            field: "info",
-            detail: format!("unexpected argument '{extra}'"),
-        });
+    let mut allow_cached = false;
+    for arg in rest {
+        if arg == "--allow-cached" {
+            allow_cached = true;
+        } else {
+            return Err(CoreError::InvalidValue {
+                field: "info",
+                detail: format!("unexpected argument '{arg}'"),
+            });
+        }
     }
-    let mut link = open_device()?;
+    let mut link = match open_device() {
+        Ok(l) => l,
+        Err(CoreError::DeviceBusy { waited_ms }) => {
+            if allow_cached
+                && let Ok(sock) = gui_socket_path()
+                && let Ok(ipc) = query_status(&sock)
+                && cached_info_matches_selector(&ipc, selected_device())
+            {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&format_cached_info_json(&ipc))?
+                    );
+                } else {
+                    print!("{}", format_cached_info_text(&ipc));
+                }
+                return Ok(());
+            }
+            return Err(CoreError::DeviceBusy { waited_ms });
+        }
+        Err(err) => return Err(err),
+    };
     let st = read_status(&mut link)?;
     let fleet = FleetRegistry::load_default().unwrap_or_default();
     let alias = fleet
@@ -904,28 +1051,47 @@ mod tests {
     #[test]
     fn format_cli_error_renders_device_busy_for_stderr_and_json() {
         let err = CoreError::DeviceBusy { waited_ms: 2000 };
-        let plain = format_cli_error(&err, false);
+        let plain = format_cli_error(&err, false, false);
         assert!(plain.contains("error: device is busy"), "got: {plain}");
         assert!(plain.contains("2000 ms"), "got: {plain}");
+        assert!(!plain.contains("--allow-cached"), "got: {plain}");
 
-        let json_str = format_cli_error(&err, true);
+        let plain_hint = format_cli_error(&err, false, true);
+        assert!(
+            plain_hint.contains("supernova-ctl info --allow-cached"),
+            "got: {plain_hint}"
+        );
+
+        let json_str = format_cli_error(&err, true, false);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
         assert_eq!(parsed["error"], "device_busy");
+        assert!(parsed.get("hint").is_none(), "unexpected hint: {parsed}");
         assert!(
             parsed["message"]
                 .as_str()
                 .is_some_and(|m| m.contains("device is busy"))
         );
 
-        let nf = format_cli_error(&CoreError::DeviceNotFound, true);
+        let json_hint = format_cli_error(&err, true, true);
+        let parsed_hint: serde_json::Value = serde_json::from_str(&json_hint).expect("valid json");
+        assert!(
+            parsed_hint["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("--allow-cached")),
+            "got: {parsed_hint}"
+        );
+
+        let nf = format_cli_error(&CoreError::DeviceNotFound, true, true);
         let nf_v: serde_json::Value = serde_json::from_str(&nf).expect("valid json");
         assert_eq!(nf_v["error"], "device_not_found");
+        assert!(nf_v.get("hint").is_none());
 
         let other = format_cli_error(
             &CoreError::InvalidValue {
                 field: "k",
                 detail: "bad".to_owned(),
             },
+            true,
             true,
         );
         let other_v: serde_json::Value = serde_json::from_str(&other).expect("valid json");
@@ -936,6 +1102,7 @@ mod tests {
                 detail: "/dev/hidraw5, /dev/hidraw7".to_owned(),
             },
             true,
+            false,
         );
         let amb_v: serde_json::Value = serde_json::from_str(&amb).expect("valid json");
         assert_eq!(amb_v["error"], "ambiguous_device");
@@ -945,6 +1112,7 @@ mod tests {
                 fw: "V1.1.8".to_owned(),
             },
             true,
+            false,
         );
         let ufw_v: serde_json::Value = serde_json::from_str(&ufw).expect("valid json");
         assert_eq!(ufw_v["error"], "unverified_firmware");
@@ -953,6 +1121,24 @@ mod tests {
                 .as_str()
                 .is_some_and(|m| m.contains("--force-unverified-fw"))
         );
+    }
+
+    #[test]
+    fn should_hint_allow_cached_ignores_device_alias_named_info() {
+        let eval = |raw: &[&str]| {
+            let owned: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+            let (_, _, stripped) = strip_global_flags(owned).expect("valid flags");
+            should_hint_allow_cached(&stripped)
+        };
+        assert!(!eval(&[]));
+        assert!(!eval(&["--device", "info", "dump"]));
+        assert!(!eval(&["--device=info", "dump"]));
+        assert!(!eval(&["dump"]));
+        assert!(!eval(&["info", "--allow-cached"]));
+        assert!(!eval(&["info", "--json", "--allow-cached"]));
+        assert!(eval(&["info"]));
+        assert!(eval(&["info", "--json"]));
+        assert!(eval(&["--device", "info", "info"]));
     }
 
     #[test]
@@ -1136,5 +1322,60 @@ mod tests {
         assert_eq!(parsed["diffs"][0]["offset"], 4);
         assert_eq!(parsed["diffs"][0]["prev"], 0x80);
         assert_eq!(parsed["diffs"][0]["curr"], 0x81);
+    }
+
+    #[test]
+    fn cached_info_selector_and_formatters() {
+        use supernova_core::model::ConnectionKind;
+        let ipc = StatusSnapshot {
+            connected: true,
+            demo: false,
+            busy: true,
+            connection: Some(ConnectionKind::Dongle24Ghz),
+            battery_percent: Some(61),
+            charging: false,
+            pad_fw: Some("V1.2.4".to_owned()),
+            dongle_fw: Some("0250917A".to_owned()),
+            pad_mac: Some("AA:BB:CC:DD:EE:FF".to_owned()),
+            alias: Some("PadAlpha".to_owned()),
+            active_hidraw: Some("/dev/hidraw7".to_owned()),
+            dongle_mac: Some("10:20:30:40:50:60".to_owned()),
+            fw_unverified: true,
+            updated_at_epoch_ms: 42_000,
+            ..StatusSnapshot::default()
+        };
+        assert!(cached_info_matches_selector(&ipc, None));
+        assert!(cached_info_matches_selector(&ipc, Some("padalpha")));
+        assert!(cached_info_matches_selector(
+            &ipc,
+            Some("aa-bb-cc-dd-ee-ff")
+        ));
+        assert!(cached_info_matches_selector(&ipc, Some("/dev/hidraw7")));
+        assert!(!cached_info_matches_selector(&ipc, Some("OtherPad")));
+        assert!(!cached_info_matches_selector(
+            &ipc,
+            Some("11:22:33:44:55:66")
+        ));
+        assert!(!cached_info_matches_selector(&ipc, Some("/dev/hidraw8")));
+        assert!(!cached_info_matches_selector(
+            &StatusSnapshot {
+                demo: true,
+                ..ipc.clone()
+            },
+            None
+        ));
+
+        let j = format_cached_info_json(&ipc);
+        assert_eq!(j["cached"], true);
+        assert_eq!(j["busy"], true);
+        assert_eq!(j["battery_percent"], 61);
+        assert_eq!(j["dongle_mac"], "10:20:30:40:50:60");
+        assert_eq!(j["fw_unverified"], true);
+
+        let text = format_cached_info_text(&ipc);
+        assert!(text.contains("cached via supernova-gui IPC"));
+        assert!(text.contains("61%"));
+        assert!(text.contains("unverified_older"));
+        assert!(text.contains("10:20:30:40:50:60"));
     }
 }

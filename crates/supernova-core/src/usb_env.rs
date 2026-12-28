@@ -8,7 +8,7 @@
 use crate::fleet::FleetRegistry;
 use crate::model::ConnectionKind;
 use crate::safety::{PID_DONGLE, PID_WIRED, VENDOR_ID};
-use crate::transport::{normalize_device_id_hint, parse_uevent_field};
+use crate::transport::{AltModeDevice, normalize_device_id_hint, parse_uevent_field};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::CStr;
@@ -46,6 +46,16 @@ impl ForeignPersonality {
             Self::SwitchProBootProbe => "switch_pro_boot_probe",
             Self::Ds4Compat => "ds4_compat",
             Self::GenericX360Compat => "generic_x360_compat",
+        }
+    }
+
+    /// Canonical short mode key shared by CLI, tray, and `DeviceSummary.mode`.
+    #[must_use]
+    pub const fn canonical_mode_key(self) -> &'static str {
+        match self {
+            Self::SwitchProBootProbe => "switch_pro",
+            Self::Ds4Compat => "ds4",
+            Self::GenericX360Compat => "x360_generic",
         }
     }
 
@@ -460,6 +470,84 @@ pub fn scan_usb_devices_at(
     (native, foreign)
 }
 
+/// Returns `true` ONLY for foreign USB devices safe to allocate a dedicated
+/// `supernova-pad-N` SNI tray icon:
+/// - `SwitchProBootProbe` (`057e:2009` with `bcdDevice == 0020`, genuine Switch Pro excluded), OR
+/// - Any foreign VID/PID whose read-only `HID_UNIQ` / `serial` matched `fleet.json`.
+///
+/// Unmatched `045e:028e` (8BitDo/Xbox) and `054c:09cc` (Sony DS4) MUST return `false`.
+#[must_use]
+pub const fn is_tray_slot_eligible(dev: &ForeignUsbDevice) -> bool {
+    matches!(dev.personality, ForeignPersonality::SwitchProBootProbe)
+        || matches!(dev.confidence, IdentityConfidence::MatchedFleet)
+}
+
+/// Returns foreign USB devices from sysfs that are not already represented in `alt`.
+/// Preserves hidraw-less devices (e.g. `hid-playstation` `-71` or `057e:2009` boot-probe).
+#[must_use]
+pub fn filter_unmatched_foreign_usb<'a>(
+    alt: &[AltModeDevice],
+    foreign: &'a [ForeignUsbDevice],
+) -> Vec<&'a ForeignUsbDevice> {
+    let mut consumed = vec![false; alt.len()];
+    let mut out = Vec::new();
+    for dev in foreign {
+        let hit = alt.iter().enumerate().position(|(idx, a)| {
+            !consumed[idx]
+                && a.vid == dev.vid
+                && a.pid == dev.pid
+                && a.hid_uniq == dev.hid_uniq
+                && a.usb_serial == dev.usb_serial
+        });
+        if let Some(idx) = hit {
+            consumed[idx] = true;
+        } else {
+            out.push(dev);
+        }
+    }
+    out
+}
+
+pub(crate) const USB_QUIRK_CMDLINE: &str = "usbcore.quirks=057e:2009:i";
+const X360_SWITCH_COMBO: &str = "M + Home (3 s)";
+const DS4_SWITCH_COMBO: &str = "View (-) + Menu (+) (2–3 s)";
+const STEAM_UACCESS_NOTE: &str = "60-steam-input.rules grants uaccess on 057e:2009";
+
+pub(crate) fn switch_pro_lock_summary(state: ModuleState) -> &'static str {
+    match state {
+        ModuleState::Loaded => {
+            "hid_nintendo is loaded and may lock boot-probe mode via Switch Pro handshake"
+        }
+        ModuleState::Builtin => {
+            "hid_nintendo is built into the kernel and may lock boot-probe mode via Switch Pro handshake"
+        }
+        ModuleState::NotLoaded => {
+            "hid_nintendo is not loaded — check userspace apps such as Steam Input (60-steam-input.rules grants uaccess on 057e:2009)"
+        }
+        ModuleState::Unknown => {
+            "hid_nintendo or userspace Steam Input may be sending a Switch Pro handshake"
+        }
+    }
+}
+
+pub(crate) fn format_x360_recovery_hint(prefix: &str) -> String {
+    format!(
+        "{prefix} Hold {X360_SWITCH_COMBO} to switch back to the GameSir composite mode ({VENDOR_ID:04x}:{PID_DONGLE:04x} / {PID_WIRED:04x})."
+    )
+}
+
+pub(crate) fn format_ds4_recovery_hint(prefix: &str, quirk_ok: bool, remedy_note: &str) -> String {
+    if quirk_ok {
+        format!(
+            "{prefix} Hold {DS4_SWITCH_COMBO} to switch back to XInput ({VENDOR_ID:04x}:{PID_WIRED:04x} / {PID_DONGLE:04x})."
+        )
+    } else {
+        format!(
+            "{prefix} On wired USB-C without `{USB_QUIRK_CMDLINE}`, the controller falls back to DS4 during enumeration. {remedy_note} or use the 2.4 GHz dongle ({VENDOR_ID:04x}:{PID_DONGLE:04x})."
+        )
+    }
+}
+
 /// Builds copyable, non-destructive remediation hints for `supernova-ctl doctor usb`.
 ///
 /// Always recommends kernel cmdline persistence (NEVER `tmpfiles.d` writing to
@@ -482,26 +570,22 @@ pub fn build_usb_remediation_hints(
         .any(|d| d.personality == ForeignPersonality::GenericX360Compat);
 
     if env.quirk_057e_2009_i != Some(true) {
-        hints.push(
-            "Wired USB-C quirk missing (`usbcore.quirks=057e:2009:i`): add `usbcore.quirks=057e:2009:i` to your kernel cmdline (e.g. `/etc/kernel/cmdline` + `sudo reinstall-kernels`, or `GRUB_CMDLINE_LINUX_DEFAULT` + `sudo grub-mkconfig -o /boot/grub/grub.cfg`). The 2.4 GHz dongle (`3537:103e`) works out-of-the-box with zero kernel changes."
-                .to_owned(),
-        );
+        hints.push(format!(
+            "Wired USB-C quirk missing (`{USB_QUIRK_CMDLINE}`): add `{USB_QUIRK_CMDLINE}` to your kernel cmdline (e.g. `/etc/kernel/cmdline` + `sudo reinstall-kernels`, or `GRUB_CMDLINE_LINUX_DEFAULT` + `sudo grub-mkconfig -o /boot/grub/grub.cfg`). The 2.4 GHz dongle (`{VENDOR_ID:04x}:{PID_DONGLE:04x}`) works out-of-the-box with zero kernel changes."
+        ));
     }
 
     if has_switch_probe || matches!(env.hid_nintendo, ModuleState::Loaded | ModuleState::Builtin) {
         match env.hid_nintendo {
-            ModuleState::Loaded => hints.push(
-                "`hid_nintendo` is currently loaded and can lock the Super Nova USB-C boot-probe (`057e:2009`, `bcdDevice=0020`) in Switch Pro mode. Optional workaround: add `blacklist hid_nintendo` (or `install hid_nintendo /bin/true` if udev still auto-loads it) in `/etc/modprobe.d/99-gamesir-no-nintendo.conf` and run `sudo modprobe -r hid_nintendo`. Trade-off: disables auto-loading for genuine Nintendo Switch Pro controllers. If Steam is running, `60-steam-input.rules` also grants `uaccess` on `057e:2009` and may trigger a userspace handshake."
-                    .to_owned(),
-            ),
-            ModuleState::Builtin => hints.push(
-                "`hid_nintendo` is built into this kernel and cannot be blocked with `/etc/modprobe.d/`. Use the 2.4 GHz dongle (`3537:103e`) for zero-config XInput + `0xFFA0`, or unbind the driver / guard userspace access (`60-steam-input.rules` grants `uaccess` on `057e:2009`)."
-                    .to_owned(),
-            ),
-            ModuleState::NotLoaded => hints.push(
-                "`hid_nintendo` is not loaded, yet `057e:2009` (`bcdDevice=0020`) is present. Userspace apps (for example Steam Input / SDL HIDAPI via `60-steam-input.rules` `uaccess`) may be completing the Switch Pro handshake and locking boot-probe mode; see `README.md` for details."
-                    .to_owned(),
-            ),
+            ModuleState::Loaded => hints.push(format!(
+                "`hid_nintendo` is currently loaded and can lock the Super Nova USB-C boot-probe (`057e:2009`, `bcdDevice=0020`) in Switch Pro mode. Optional workaround: add `blacklist hid_nintendo` (or `install hid_nintendo /bin/true` if udev still auto-loads it) in `/etc/modprobe.d/99-gamesir-no-nintendo.conf` and run `sudo modprobe -r hid_nintendo`. Trade-off: disables auto-loading for genuine Nintendo Switch Pro controllers. If Steam is running, `{STEAM_UACCESS_NOTE}` and may trigger a userspace handshake."
+            )),
+            ModuleState::Builtin => hints.push(format!(
+                "`hid_nintendo` is built into this kernel and cannot be blocked with `/etc/modprobe.d/`. Use the 2.4 GHz dongle (`{VENDOR_ID:04x}:{PID_DONGLE:04x}`) for zero-config XInput + `0xFFA0`, or unbind the driver / guard userspace access (`{STEAM_UACCESS_NOTE}`)."
+            )),
+            ModuleState::NotLoaded => hints.push(format!(
+                "`hid_nintendo` is not loaded, yet `057e:2009` (`bcdDevice=0020`) is present. Userspace apps (for example Steam Input / SDL HIDAPI via `{STEAM_UACCESS_NOTE}`) may be completing the Switch Pro handshake and locking boot-probe mode; see `README.md` for details."
+            )),
             ModuleState::Unknown => hints.push(
                 "`hid_nintendo` state could not be determined (`modules.builtin` unavailable). Check `/sys/module/hid_nintendo` and `README.md` (Linux Wired USB-C Mode Fallback) if wired USB-C stays on `057e:2009`."
                     .to_owned(),
@@ -518,9 +602,7 @@ pub fn build_usb_remediation_hints(
         } else {
             "If this `045e:028e` device is your GameSir Super Nova in generic Xbox 360 mode:"
         };
-        hints.push(format!(
-            "{prefix} Hold `M + Home` for `3 s` to switch back to the GameSir composite mode (`3537:103e` / `3537:100e`)."
-        ));
+        hints.push(format_x360_recovery_hint(prefix));
     }
 
     if has_ds4 && native.is_empty() {
@@ -532,15 +614,11 @@ pub fn build_usb_remediation_hints(
         } else {
             "If this `054c:09cc` device is your GameSir Super Nova in DS4 mode:"
         };
-        if env.quirk_057e_2009_i == Some(true) {
-            hints.push(format!(
-                "{prefix} Hold `View (-) + Menu (+)` for `2–3 s` to switch back to XInput (`3537:100e` / `3537:103e`)."
-            ));
-        } else {
-            hints.push(format!(
-                "{prefix} On wired USB-C without `usbcore.quirks=057e:2009:i`, the controller falls back to DS4 during enumeration. Apply the kernel cmdline workaround from `README.md` or use the 2.4 GHz dongle (`3537:103e`)."
-            ));
-        }
+        hints.push(format_ds4_recovery_hint(
+            prefix,
+            env.quirk_057e_2009_i == Some(true),
+            "Apply the kernel cmdline workaround from `README.md`",
+        ));
     }
 
     hints
@@ -1017,5 +1095,168 @@ mod tests {
 
         // Clean state: quirk enabled + NotLoaded + no foreign devices -> zero hints.
         assert!(build_usb_remediation_hints(&[], &[], &env_ok).is_empty());
+    }
+
+    #[test]
+    fn foreign_mode_canonical_keys_and_tray_eligibility() {
+        assert_eq!(
+            ForeignPersonality::SwitchProBootProbe.as_str(),
+            "switch_pro_boot_probe"
+        );
+        assert_eq!(ForeignPersonality::Ds4Compat.as_str(), "ds4_compat");
+        assert_eq!(
+            ForeignPersonality::GenericX360Compat.as_str(),
+            "generic_x360_compat"
+        );
+        assert_eq!(
+            ForeignPersonality::SwitchProBootProbe.canonical_mode_key(),
+            "switch_pro"
+        );
+        assert_eq!(ForeignPersonality::Ds4Compat.canonical_mode_key(), "ds4");
+        assert_eq!(
+            ForeignPersonality::GenericX360Compat.canonical_mode_key(),
+            "x360_generic"
+        );
+
+        let mk = |personality, confidence| ForeignUsbDevice {
+            sysfs_name: "2-3".to_owned(),
+            vid: 0,
+            pid: 0,
+            bcd_device: None,
+            personality,
+            confidence,
+            matched_alias: None,
+            hid_uniq: None,
+            usb_serial: None,
+        };
+        assert!(is_tray_slot_eligible(&mk(
+            ForeignPersonality::SwitchProBootProbe,
+            IdentityConfidence::CompatDeclaredPersonality
+        )));
+        assert!(is_tray_slot_eligible(&mk(
+            ForeignPersonality::Ds4Compat,
+            IdentityConfidence::MatchedFleet
+        )));
+        assert!(is_tray_slot_eligible(&mk(
+            ForeignPersonality::GenericX360Compat,
+            IdentityConfidence::MatchedFleet
+        )));
+        assert!(!is_tray_slot_eligible(&mk(
+            ForeignPersonality::Ds4Compat,
+            IdentityConfidence::CompatDeclaredPersonality
+        )));
+        assert!(!is_tray_slot_eligible(&mk(
+            ForeignPersonality::GenericX360Compat,
+            IdentityConfidence::CompatDeclaredPersonality
+        )));
+    }
+
+    #[test]
+    fn filter_unmatched_foreign_usb_dedups_and_keeps_hidrawless_devices() {
+        use crate::transport::AltModeKind;
+        use std::path::PathBuf;
+
+        let alt = vec![AltModeDevice {
+            hidraw_path: PathBuf::from("/dev/hidraw7"),
+            vid: 0x054c,
+            pid: 0x09cc,
+            kind: AltModeKind::Ds4,
+            hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+            usb_serial: Some("11223344".to_owned()),
+        }];
+        let foreign = vec![
+            // Exact match -> deduped (consumed)
+            ForeignUsbDevice {
+                sysfs_name: "2-3".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::MatchedFleet,
+                matched_alias: Some("Alpha".to_owned()),
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Second identical match after alt[0] is already consumed -> MUST be kept!
+            ForeignUsbDevice {
+                sysfs_name: "2-3b".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::MatchedFleet,
+                matched_alias: Some("Alpha".to_owned()),
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Different vid -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4a".to_owned(),
+                vid: 0x057e,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Different pid -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4b".to_owned(),
+                vid: 0x054c,
+                pid: 0x2009,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Different usb_serial -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4c".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("99999999".to_owned()),
+            },
+            // Different hid_uniq -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4d".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:ff:ee:dd:cc:99".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Hidraw-less Switch Pro boot-probe -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-5".to_owned(),
+                vid: 0x057e,
+                pid: 0x2009,
+                bcd_device: Some("0020".to_owned()),
+                personality: ForeignPersonality::SwitchProBootProbe,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: None,
+                usb_serial: None,
+            },
+        ];
+        let kept = filter_unmatched_foreign_usb(&alt, &foreign);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept[0].sysfs_name, "2-3b");
+        assert_eq!(kept[1].sysfs_name, "2-4a");
+        assert_eq!(kept[2].sysfs_name, "2-4b");
+        assert_eq!(kept[3].sysfs_name, "2-4c");
+        assert_eq!(kept[4].sysfs_name, "2-4d");
+        assert_eq!(kept[5].sysfs_name, "2-5");
     }
 }

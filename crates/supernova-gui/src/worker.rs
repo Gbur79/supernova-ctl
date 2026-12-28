@@ -24,7 +24,7 @@ use supernova_core::hotplug::{
     DEFAULT_HOTPLUG_DEBOUNCE, HidrawWatcher, HotplugWaitOutcome, HotplugWaker,
 };
 use supernova_core::ipc::{GUI_LOCK_TIMEOUT, StatusSnapshot, is_disconnect_error, now_epoch_ms};
-use supernova_core::model::{ConnectionKind, DeviceInfo, LiveState, StateReportMode};
+use supernova_core::model::{ConnectionKind, DeviceInfo, LiveState, StateReportMode, format_mac};
 use supernova_core::ops::{
     WriteOptions, clear_macro, default_backup_dir, default_backup_dir_for_mac, replace_macro,
     restore_backup, save_config_page, test_vibrate, update_dpad_param, update_key_mapping,
@@ -48,6 +48,7 @@ use crate::state::{
 const STREAM_POLL_TIMEOUT: Duration = Duration::from_millis(16);
 const DEMO_TICK: Duration = Duration::from_millis(1000 / POLLING_HZ as u64); // 8 ms = 125 Hz
 const TEST_PULSE_DURATION: Duration = Duration::from_millis(300);
+const BATTERY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
@@ -186,7 +187,23 @@ fn clear_status_disconnected(s: &mut StatusSnapshot) {
     s.dirty_ram = false;
     s.pad_mac = None;
     s.alias = None;
+    s.active_hidraw = None;
+    s.active_usb_phys = None;
+    s.dongle_mac = None;
+    s.fw_unverified = false;
     s.devices.clear();
+}
+
+/// Returns `true` when the worker should pause its active 125 Hz live stream
+/// briefly to refresh battery/charging telemetry via `read_status()`.
+#[must_use]
+fn should_poll_battery_heartbeat(
+    session_connected: bool,
+    demo: bool,
+    lease_active: bool,
+    elapsed_since_last: Duration,
+) -> bool {
+    session_connected && !demo && lease_active && elapsed_since_last >= BATTERY_HEARTBEAT_INTERVAL
 }
 
 fn max_grip_vibration(cfg: &EditableConfig) -> u8 {
@@ -345,6 +362,7 @@ impl WorkerHandle {
                     device_cache: DeviceStateCache::default(),
                     update_busy: Arc::new(AtomicBool::new(false)),
                     pulse_deadline: None,
+                    last_status_poll_at: Instant::now(),
                     demo_start: Instant::now(),
                     last_demo_tick: Instant::now(),
                 };
@@ -454,6 +472,7 @@ struct WorkerRunner {
     device_cache: DeviceStateCache,
     update_busy: Arc<AtomicBool>,
     pulse_deadline: Option<Instant>,
+    last_status_poll_at: Instant,
     demo_start: Instant,
     last_demo_tick: Instant,
 }
@@ -507,7 +526,16 @@ impl WorkerRunner {
                     self.wait_for_cmd(Duration::from_millis(50));
                 }
             } else if self.lease.is_active() {
-                self.poll_hid_stream();
+                if should_poll_battery_heartbeat(
+                    self.session_connected,
+                    self.demo,
+                    self.lease.is_active(),
+                    self.last_status_poll_at.elapsed(),
+                ) {
+                    self.poll_battery_heartbeat();
+                } else {
+                    self.poll_hid_stream();
+                }
             } else {
                 let wait = self.pulse_deadline.map_or(Duration::from_millis(50), |d| {
                     d.saturating_duration_since(Instant::now())
@@ -975,15 +1003,18 @@ impl WorkerRunner {
                 let fw_str = status.device_info.firmware_string();
                 let active_path = link.device().hidraw_path.clone();
                 let active_phys = link.device().usb_phys.clone();
+                let active_hidraw_str = active_path.display().to_string();
+                let dongle_mac_str = status.dongle_mac.as_ref().map(format_mac);
                 self.transport = Some(link);
                 self.active_fw_compat = Some(fw_compat);
                 self.active_fw_str = Some(fw_str);
                 self.active_mac = Some(mac);
                 self.active_hidraw_path = Some(active_path);
-                self.active_usb_phys = active_phys;
+                self.active_usb_phys = active_phys.clone();
                 self.session_backup_done = backup_done;
                 self.allow_unverified_fw = false;
                 self.session_connected = true;
+                self.last_status_poll_at = Instant::now();
                 let fleet = FleetRegistry::load_default().unwrap_or_default();
                 let alias = fleet
                     .find_by_controller_mac(status.device_info.mac)
@@ -1003,6 +1034,10 @@ impl WorkerRunner {
                     s.dirty_ram = false;
                     s.pad_mac = Some(status.device_info.mac_string());
                     s.alias = alias;
+                    s.active_hidraw = Some(active_hidraw_str);
+                    s.active_usb_phys = active_phys;
+                    s.dongle_mac = dongle_mac_str;
+                    s.fw_unverified = fw_compat.is_unverified();
                     s.devices.clear();
                 });
                 let discovered = discover_devices().unwrap_or_default();
@@ -1650,6 +1685,50 @@ impl WorkerRunner {
         });
     }
 
+    fn poll_battery_heartbeat(&mut self) {
+        self.last_status_poll_at = Instant::now();
+        if let Some(target) = self.lease.begin_tx() {
+            self.apply_hw_stream_with_tx(target, true);
+        }
+        let res = match self.transport.as_mut() {
+            Some(link) => read_status(link),
+            None => {
+                if let Some(restore) = self.lease.end_tx() {
+                    self.apply_hw_stream(restore);
+                }
+                return;
+            }
+        };
+        match res {
+            Ok(st) => {
+                let pct = st.device_info.battery_percent;
+                let charging = st.device_info.charging;
+                self.update_status_snapshot(|s| {
+                    if s.connected {
+                        s.battery_percent = pct;
+                        s.charging = charging;
+                    }
+                });
+                self.emit(WorkerEvent::BatteryUpdated {
+                    battery_percent: pct,
+                    charging,
+                });
+            }
+            Err(err) if is_disconnect_error(&err) => {
+                let _ = self.lease.end_tx();
+                self.emit_disconnected(format!("Battery heartbeat disconnect: {err}"));
+                return;
+            }
+            Err(err) => {
+                eprintln!("supernova-gui: battery heartbeat skipped ({err})");
+            }
+        }
+        if let Some(restore) = self.lease.end_tx() {
+            self.apply_hw_stream(restore);
+        }
+        self.release_transport_if_idle();
+    }
+
     /// Reads 125 Hz `0x0A/0x03` report and writes directly to `SharedLiveState`.
     /// ZERO `invoke_from_event_loop` calls on this hot path!
     fn poll_hid_stream(&mut self) {
@@ -1855,6 +1934,10 @@ mod tests {
             dirty_ram: true,
             last_saved_epoch_ms: 5000,
             updated_at_epoch_ms: 6000,
+            active_hidraw: Some("/dev/hidraw5".to_owned()),
+            active_usb_phys: Some("usb-0/input1".to_owned()),
+            dongle_mac: Some("10:20:30:40:50:60".to_owned()),
+            fw_unverified: true,
             ..StatusSnapshot::default()
         };
         clear_status_disconnected(&mut snap);
@@ -1869,7 +1952,42 @@ mod tests {
         assert_eq!(snap.brightness, None);
         assert_eq!(snap.vibration_level, None);
         assert!(!snap.dirty_ram);
+        assert_eq!(snap.active_hidraw, None);
+        assert_eq!(snap.active_usb_phys, None);
+        assert_eq!(snap.dongle_mac, None);
+        assert!(!snap.fw_unverified);
         assert_eq!(snap.last_saved_epoch_ms, 5000);
+
+        assert!(!should_poll_battery_heartbeat(
+            false,
+            false,
+            true,
+            BATTERY_HEARTBEAT_INTERVAL
+        ));
+        assert!(!should_poll_battery_heartbeat(
+            true,
+            true,
+            true,
+            BATTERY_HEARTBEAT_INTERVAL
+        ));
+        assert!(!should_poll_battery_heartbeat(
+            true,
+            false,
+            false,
+            BATTERY_HEARTBEAT_INTERVAL
+        ));
+        assert!(!should_poll_battery_heartbeat(
+            true,
+            false,
+            true,
+            BATTERY_HEARTBEAT_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(should_poll_battery_heartbeat(
+            true,
+            false,
+            true,
+            BATTERY_HEARTBEAT_INTERVAL
+        ));
     }
 
     #[test]

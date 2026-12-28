@@ -1956,9 +1956,9 @@ fn cmd_motion_bias(args: &[&str], json: bool) -> Result<(), CoreError> {
             let mut link = crate::open_device()?;
             let st = read_status(&mut link)?;
             let mac = st.device_info.mac;
-            let mut fleet = FleetRegistry::load_default()?;
-            fleet.set_gyro_bias_for_mac(mac, None)?;
-            fleet.save_default()?;
+            // INVARIANT: release hardware `HidLock` before acquiring `.fleet.json.lock`.
+            drop(link);
+            FleetRegistry::modify_default(|fleet| fleet.set_gyro_bias_for_mac(mac, None))?;
             if json {
                 println!(
                     "{}",
@@ -2011,10 +2011,10 @@ fn cmd_motion_bias(args: &[&str], json: bool) -> Result<(), CoreError> {
                 }
             };
             let _ = set_state_report_mode(&mut link, StateReportMode::Off);
+            // INVARIANT: release hardware `HidLock` before acquiring `.fleet.json.lock`.
+            drop(link);
             let bias = result?;
-            let mut fleet = FleetRegistry::load_default()?;
-            fleet.set_gyro_bias_for_mac(mac, Some(bias))?;
-            fleet.save_default()?;
+            FleetRegistry::modify_default(|fleet| fleet.set_gyro_bias_for_mac(mac, Some(bias)))?;
             if json {
                 let dps = gyro_bias_mlsb_to_dps(bias);
                 println!(

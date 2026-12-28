@@ -408,14 +408,7 @@ pub fn is_gui_busy_mode(mode: Option<&str>) -> bool {
     mode == Some("gui_busy")
 }
 
-/// Normalizes a MAC address string to lowercase ASCII hex digits without separators.
-#[must_use]
-pub fn normalize_mac_key(mac: &str) -> String {
-    mac.chars()
-        .filter(char::is_ascii_hexdigit)
-        .flat_map(char::to_lowercase)
-        .collect()
-}
+pub use supernova_core::ipc::normalize_mac_key;
 
 fn matches_same_pad(cur: &DeviceSummary, prev: &DeviceSummary) -> bool {
     if let (Some(cm), Some(pm)) = (cur.pad_mac.as_deref(), prev.pad_mac.as_deref()) {
@@ -589,7 +582,7 @@ pub fn build_assigned_pads(state: &TraySnapshot) -> Vec<AssignedPad> {
         .into_iter()
         .map(|(slot, dev)| {
             let mode = dev.mode.as_deref();
-            let is_alt_mode = matches!(mode, Some("switch_pro" | "ds4"));
+            let is_alt_mode = matches!(mode, Some("switch_pro" | "ds4" | "x360_generic"));
             let is_busy = is_busy_mode(mode);
             let is_gui_busy = is_gui_busy_mode(mode);
             let read_only = is_alt_mode || is_busy || state.demo || dev.fw_unverified;
@@ -744,6 +737,7 @@ pub fn format_pad_header_label(pad: &AssignedPad, demo: bool) -> String {
         let label = match pad.device.mode.as_deref() {
             Some("ds4") => "DS4 (read-only)",
             Some("switch_pro") => "Switch Pro (read-only)",
+            Some("x360_generic") => "Generic Xbox 360 (read-only)",
             _ => "Alt mode (read-only)",
         };
         parts.push(label.to_owned());
@@ -783,7 +777,10 @@ pub fn pad_read_only_note(pad: &AssignedPad, demo: bool) -> Option<&'static str>
     } else if pad.is_alt_mode {
         match pad.device.mode.as_deref() {
             Some("ds4") => Some("Mode: DS4 (read-only — hold View+Menu 2-3s for XInput)"),
-            _ => Some("Mode: Switch Pro (read-only — hold View+Menu 2-3s for XInput)"),
+            Some("x360_generic") => {
+                Some("Mode: Xbox 360 (read-only — hold M + Home 3 s for GameSir mode)")
+            }
+            _ => Some("Mode: Switch Pro boot-probe (read-only — see `supernova-ctl doctor usb`)"),
         }
     } else if pad.is_busy {
         if pad.is_gui_busy {
@@ -809,6 +806,7 @@ pub fn build_pad_tooltip_text(
     let title = if pad.is_alt_mode {
         let mode_str = match pad.device.mode.as_deref() {
             Some("ds4") => "DS4",
+            Some("x360_generic") => "Generic Xbox 360",
             _ => "Switch Pro",
         };
         format!("Pad {} ({name}) — {mode_str} (read-only)", pad.slot)
@@ -975,6 +973,7 @@ pub fn format_fleet_device_line(dev: &DeviceSummary) -> String {
         match mode.as_str() {
             "ds4" => "DS4 mode".to_owned(),
             "switch_pro" => "Switch Pro mode".to_owned(),
+            "x360_generic" => "Generic Xbox 360 mode".to_owned(),
             "busy" | "gui_busy" => "Busy".to_owned(),
             other => other.to_owned(),
         }
@@ -1836,7 +1835,7 @@ mod tests {
         assert_eq!(pad_icon_cache_key(p_alt).battery_percent, None);
         assert_eq!(
             pad_read_only_note(p_alt, false),
-            Some("Mode: Switch Pro (read-only — hold View+Menu 2-3s for XInput)")
+            Some("Mode: Switch Pro boot-probe (read-only — see `supernova-ctl doctor usb`)")
         );
 
         let p_xi = &pads[1];
@@ -1889,6 +1888,38 @@ mod tests {
         assert_eq!(
             pad_read_only_note(ds4_pad, true),
             Some("Mode: Demo (read-only)")
+        );
+
+        let x360_snap = TraySnapshot {
+            connected: true,
+            devices: vec![DeviceSummary {
+                id: "usb:2-3".to_owned(),
+                alias: Some("PadGamma".to_owned()),
+                mode: Some("x360_generic".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let x360_pad = &build_assigned_pads(&x360_snap)[0];
+        assert!(x360_pad.is_alt_mode);
+        assert!(x360_pad.read_only);
+        assert!(!x360_pad.can_write);
+        assert_eq!(
+            format_pad_header_label(x360_pad, false),
+            "Pad 1 • PadGamma • Generic Xbox 360 (read-only)"
+        );
+        assert_eq!(
+            pad_read_only_note(x360_pad, false),
+            Some("Mode: Xbox 360 (read-only — hold M + Home 3 s for GameSir mode)")
+        );
+        let (x360_title, _) = build_pad_tooltip_text(x360_pad, false, None);
+        assert_eq!(
+            x360_title,
+            "Pad 1 (PadGamma) — Generic Xbox 360 (read-only)"
+        );
+        assert_eq!(
+            format_fleet_device_line(&x360_pad.device),
+            "PadGamma: Generic Xbox 360 mode"
         );
 
         let busy_snap = TraySnapshot {

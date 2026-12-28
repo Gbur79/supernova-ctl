@@ -8,15 +8,19 @@ use supernova_core::fleet::{
     FirmwareCompat, FleetEntry, FleetRegistry, entry_mac_hex, evaluate_fw_compat, format_rgb_hex,
     parse_mac_str, parse_rgb_hex, resolve_target, validate_slot,
 };
-use supernova_core::ipc::{CLI_LOCK_TIMEOUT, DeviceSummary};
-use supernova_core::model::format_mac;
+use supernova_core::ipc::{
+    BusyMatchTarget, CLI_LOCK_TIMEOUT, DeviceSummary, StatusSnapshot, gui_socket_path,
+    query_status, status_matches_busy_target,
+};
+use supernova_core::model::{ConnectionKind, format_mac};
 use supernova_core::snapshot::{BackupFile, load_backup_json, read_snapshot, read_status};
 use supernova_core::sync::{SyncSection, parse_sync_sections, sync_device, validate_sync_source};
 use supernova_core::transport::{
-    AltModeDevice, DEFAULT_TIMEOUT, DiscoveredDevice, HidrawTransport, discover_alt_mode_devices,
-    discover_devices,
+    DEFAULT_TIMEOUT, DiscoveredDevice, HidrawTransport, discover_alt_mode_devices, discover_devices,
 };
-use supernova_core::usb_env::{ForeignUsbDevice, IdentityConfidence, scan_usb_devices_at};
+use supernova_core::usb_env::{
+    IdentityConfidence, filter_unmatched_foreign_usb, scan_usb_devices_at,
+};
 
 use crate::{force_unverified_fw, open_device, strip_json_flag};
 
@@ -34,7 +38,11 @@ struct FleetListRow {
     battery_percent: Option<u8>,
     charging: bool,
     busy: bool,
+    cached: bool,
+    connection: Option<ConnectionKind>,
+    usb_phys: Option<String>,
     fw_compat: Option<FirmwareCompat>,
+    fw_unverified: bool,
     panel_color: Option<String>,
     confidence: Option<IdentityConfidence>,
     bcd_device: Option<String>,
@@ -72,8 +80,14 @@ impl FleetListRow {
         }
         map.insert("charging".to_owned(), self.charging.into());
         map.insert("busy".to_owned(), self.busy.into());
+        if self.cached {
+            map.insert("cached".to_owned(), true.into());
+        }
         if let Some(v) = self.fw_compat {
             map.insert("fw_compat".to_owned(), v.as_str().into());
+        }
+        if self.fw_unverified {
+            map.insert("fw_unverified".to_owned(), true.into());
         }
         if let Some(ref v) = self.panel_color {
             map.insert("panel_color".to_owned(), v.clone().into());
@@ -91,31 +105,6 @@ impl FleetListRow {
     }
 }
 
-/// Returns foreign USB devices from sysfs that are not already represented in `alt`.
-/// Preserves hidraw-less devices (e.g. `hid-playstation` `-71` or `057e:2009` boot-probe).
-fn filter_unmatched_foreign_usb<'a>(
-    alt: &[AltModeDevice],
-    foreign: &'a [ForeignUsbDevice],
-) -> Vec<&'a ForeignUsbDevice> {
-    let mut consumed = vec![false; alt.len()];
-    let mut out = Vec::new();
-    for dev in foreign {
-        let hit = alt.iter().enumerate().position(|(idx, a)| {
-            !consumed[idx]
-                && a.vid == dev.vid
-                && a.pid == dev.pid
-                && a.hid_uniq == dev.hid_uniq
-                && a.usb_serial == dev.usb_serial
-        });
-        if let Some(idx) = hit {
-            consumed[idx] = true;
-        } else {
-            out.push(dev);
-        }
-    }
-    out
-}
-
 pub fn cmd_fleet(args: &[String]) -> Result<(), CoreError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return cmd_fleet_list(&[]);
@@ -130,6 +119,62 @@ pub fn cmd_fleet(args: &[String]) -> Result<(), CoreError> {
             detail: format!("unknown fleet subcommand '{other}' (expected list|status|alias|sync)"),
         }),
     }
+}
+
+fn apply_ipc_fallback_to_rows(rows: &mut [FleetListRow], ipc: &StatusSnapshot) -> usize {
+    let mut enriched = 0usize;
+    for row in rows {
+        if !row.busy {
+            continue;
+        }
+        let target = BusyMatchTarget {
+            pad_mac: row.pad_mac.as_deref(),
+            hidraw_path: Some(row.hidraw_path.as_str()),
+            usb_phys: row.usb_phys.as_deref(),
+        };
+        if !status_matches_busy_target(ipc, &target) {
+            continue;
+        }
+        if ipc.alias.is_some() {
+            row.alias = ipc.alias.clone();
+        }
+        if ipc.pad_mac.is_some() {
+            row.pad_mac = ipc.pad_mac.clone();
+        }
+        if ipc.pad_fw.is_some() {
+            row.pad_fw = ipc.pad_fw.clone();
+        }
+        if ipc.dongle_mac.is_some() {
+            row.dongle_mac = ipc.dongle_mac.clone();
+        }
+        if ipc.dongle_fw.is_some() {
+            row.dongle_fw = ipc.dongle_fw.clone();
+        }
+        if ipc.connection.is_some() {
+            row.connection = ipc.connection;
+        }
+        if ipc.battery_percent.is_some() {
+            row.battery_percent = ipc.battery_percent;
+        }
+        row.charging = ipc.charging;
+        row.fw_unverified = ipc.fw_unverified;
+        row.cached = true;
+        enriched += 1;
+    }
+    enriched
+}
+
+fn enrich_busy_rows_with_ipc<F: FnOnce() -> Option<StatusSnapshot>>(
+    rows: &mut [FleetListRow],
+    fetch_ipc: F,
+) -> usize {
+    if !rows.iter().any(|r| r.busy) {
+        return 0;
+    }
+    let Some(ipc) = fetch_ipc() else {
+        return 0;
+    };
+    apply_ipc_fallback_to_rows(rows, &ipc)
 }
 
 fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
@@ -159,7 +204,11 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
             battery_percent: None,
             charging: false,
             busy: false,
+            cached: false,
+            connection: Some(dev.kind),
+            usb_phys: dev.usb_phys.clone(),
             fw_compat: None,
+            fw_unverified: false,
             panel_color: entry.and_then(|e| e.panel_color.map(format_rgb_hex)),
             confidence: Some(IdentityConfidence::ConfirmedNative),
             bcd_device: None,
@@ -179,9 +228,11 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
                     row.pad_fw = Some(st.device_info.firmware_string());
                     row.dongle_mac = st.dongle_mac.as_ref().map(format_mac);
                     row.dongle_fw = st.dongle_version.map(|v| v.firmware_hex());
+                    row.connection = Some(st.connection);
                     row.battery_percent = st.device_info.battery_percent;
                     row.charging = st.device_info.charging;
                     row.fw_compat = Some(fw_compat);
+                    row.fw_unverified = fw_compat.is_unverified();
                 }
             }
             Err(CoreError::DeviceBusy { .. }) => {
@@ -191,6 +242,10 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
         }
         rows.push(row);
     }
+
+    let _ = enrich_busy_rows_with_ipc(&mut rows, || {
+        gui_socket_path().ok().and_then(|p| query_status(&p).ok())
+    });
 
     for dev in alt {
         let entry = fleet.match_alt_mode(&dev);
@@ -212,7 +267,11 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
             battery_percent: None,
             charging: false,
             busy: false,
+            cached: false,
+            connection: None,
+            usb_phys: None,
             fw_compat: None,
+            fw_unverified: false,
             panel_color: entry.and_then(|e| e.panel_color.map(format_rgb_hex)),
             confidence: Some(confidence),
             bcd_device: None,
@@ -238,7 +297,11 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
             battery_percent: None,
             charging: false,
             busy: false,
+            cached: false,
+            connection: None,
+            usb_phys: None,
             fw_compat: None,
+            fw_unverified: false,
             panel_color: entry.and_then(|e| e.panel_color.map(format_rgb_hex)),
             confidence: Some(dev.confidence),
             bcd_device: dev.bcd_device.clone(),
@@ -281,13 +344,21 @@ fn cmd_fleet_list(args: &[String]) -> Result<(), CoreError> {
         let fw = r.pad_fw.as_deref().unwrap_or("-");
         let mac = r.pad_mac.as_deref().unwrap_or("-");
         let serial = r.usb_serial.as_deref().unwrap_or("-");
-        let compat = r.fw_compat.map_or("", |c| match c {
-            FirmwareCompat::FullVerified => " [verified]",
-            FirmwareCompat::ReadVerified => " [read-verified]",
-            FirmwareCompat::UnverifiedOlder => " [UNVERIFIED-OLD]",
-        });
+        let compat = r.fw_compat.map_or(
+            if r.fw_unverified {
+                " [UNVERIFIED-OLD]"
+            } else {
+                ""
+            },
+            |c| match c {
+                FirmwareCompat::FullVerified => " [verified]",
+                FirmwareCompat::ReadVerified => " [read-verified]",
+                FirmwareCompat::UnverifiedOlder => " [UNVERIFIED-OLD]",
+            },
+        );
+        let cached_tag = if r.cached { " (cached)" } else { "" };
         println!(
-            "{}  mode={}  alias={name}  mac={mac}  serial={serial}  fw={fw}{compat}  batt={batt}",
+            "{}  mode={}  alias={name}  mac={mac}  serial={serial}  fw={fw}{compat}  batt={batt}{cached_tag}",
             r.hidraw_path, r.mode
         );
     }
@@ -318,11 +389,12 @@ fn cmd_fleet_status(args: &[String]) -> Result<(), CoreError> {
                 pad_mac: r.pad_mac.clone(),
                 pad_fw: r.pad_fw.clone(),
                 dongle_fw: r.dongle_fw.clone(),
-                connection: None,
+                connection: r.connection,
                 mode: Some(r.mode.clone()),
                 battery_percent: r.battery_percent,
                 charging: r.charging,
-                fw_unverified: r.fw_compat.is_some_and(FirmwareCompat::is_unverified),
+                fw_unverified: r.fw_compat.is_some_and(FirmwareCompat::is_unverified)
+                    || r.fw_unverified,
             }
         })
         .collect();
@@ -424,14 +496,15 @@ fn cmd_fleet_alias(args: &[String]) -> Result<(), CoreError> {
                 field: "fleet alias remove",
                 detail: "usage: supernova-ctl fleet alias remove <alias>".to_owned(),
             })?;
-            let mut fleet = FleetRegistry::load_default()?;
-            if !fleet.remove(alias) {
-                return Err(CoreError::InvalidValue {
-                    field: "alias",
-                    detail: format!("alias '{alias}' not found in fleet registry"),
-                });
-            }
-            fleet.save_default()?;
+            FleetRegistry::modify_default(|fleet| {
+                if !fleet.remove(alias) {
+                    return Err(CoreError::InvalidValue {
+                        field: "alias",
+                        detail: format!("alias '{alias}' not found in fleet registry"),
+                    });
+                }
+                Ok(())
+            })?;
             println!("Removed alias '{alias}'.");
             Ok(())
         }
@@ -469,49 +542,45 @@ fn parse_slot_flag(raw: &str) -> Result<Option<u8>, CoreError> {
     Ok(Some(validate_slot(parsed)?))
 }
 
+struct BoundCurrentInfo {
+    controller_mac: [u8; 6],
+    last_fw: String,
+    dongle_mac: Option<[u8; 6]>,
+    last_dongle_fw: Option<String>,
+    usb_serial: Option<String>,
+}
+
 fn cmd_fleet_alias_set(args: &[String]) -> Result<(), CoreError> {
     let alias = args.first().ok_or_else(|| CoreError::InvalidValue {
         field: "fleet alias set",
         detail: "usage: supernova-ctl fleet alias set <alias> [--slot 1|2|3|none] [--bind-current] [--mac M] [--dongle-mac M] [--serial S] [--ds4-uniq U] [--color #RRGGBB] [--notes T]".to_owned(),
     })?;
-    let mut fleet = FleetRegistry::load_default()?;
-    let existing = fleet.find_by_alias(alias).cloned();
-    let mut entry = existing.unwrap_or(FleetEntry {
-        alias: alias.clone(),
-        slot: None,
-        controller_mac: None,
-        dongle_mac: None,
-        usb_serial: None,
-        ds4_uniq: None,
-        panel_color: None,
-        last_fw: None,
-        last_dongle_fw: None,
-        gyro_bias_mlsb: None,
-        notes: None,
-    });
     let mut bind_current = false;
+    let mut slot_patch: Option<Option<u8>> = None;
+    let mut mac_patch: Option<[u8; 6]> = None;
+    let mut dongle_mac_patch: Option<[u8; 6]> = None;
+    let mut serial_patch: Option<String> = None;
+    let mut ds4_uniq_patch: Option<String> = None;
+    let mut color_patch: Option<[u8; 3]> = None;
+    let mut notes_patch: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "--bind-current" => bind_current = true,
-            "--slot" => entry.slot = parse_slot_flag(next_flag_val(args, &mut i, "--slot")?)?,
-            "--mac" => {
-                entry.controller_mac = Some(parse_mac_str(next_flag_val(args, &mut i, "--mac")?)?)
-            }
+            "--slot" => slot_patch = Some(parse_slot_flag(next_flag_val(args, &mut i, "--slot")?)?),
+            "--mac" => mac_patch = Some(parse_mac_str(next_flag_val(args, &mut i, "--mac")?)?),
             "--dongle-mac" => {
-                entry.dongle_mac =
+                dongle_mac_patch =
                     Some(parse_mac_str(next_flag_val(args, &mut i, "--dongle-mac")?)?)
             }
-            "--serial" => {
-                entry.usb_serial = Some(next_flag_val(args, &mut i, "--serial")?.to_owned())
-            }
+            "--serial" => serial_patch = Some(next_flag_val(args, &mut i, "--serial")?.to_owned()),
             "--ds4-uniq" => {
-                entry.ds4_uniq = Some(next_flag_val(args, &mut i, "--ds4-uniq")?.to_owned())
+                ds4_uniq_patch = Some(next_flag_val(args, &mut i, "--ds4-uniq")?.to_owned())
             }
             "--color" => {
-                entry.panel_color = Some(parse_rgb_hex(next_flag_val(args, &mut i, "--color")?)?)
+                color_patch = Some(parse_rgb_hex(next_flag_val(args, &mut i, "--color")?)?)
             }
-            "--notes" => entry.notes = Some(next_flag_val(args, &mut i, "--notes")?.to_owned()),
+            "--notes" => notes_patch = Some(next_flag_val(args, &mut i, "--notes")?.to_owned()),
             other => {
                 return Err(CoreError::InvalidValue {
                     field: "fleet alias set",
@@ -522,25 +591,75 @@ fn cmd_fleet_alias_set(args: &[String]) -> Result<(), CoreError> {
         i += 1;
     }
 
-    if bind_current {
+    let bound_current = if bind_current {
         let mut link = open_device()?;
         let st = read_status(&mut link)?;
-        entry.controller_mac = Some(st.device_info.mac);
-        entry.last_fw = Some(st.device_info.firmware_string());
-        if let Some(dmac) = st.dongle_mac {
+        let bound = BoundCurrentInfo {
+            controller_mac: st.device_info.mac,
+            last_fw: st.device_info.firmware_string(),
+            dongle_mac: st.dongle_mac,
+            last_dongle_fw: st.dongle_version.map(|v| v.firmware_hex()),
+            usb_serial: link.device().usb_serial.clone(),
+        };
+        // INVARIANT: release hardware `HidLock` before acquiring `.fleet.json.lock`.
+        drop(link);
+        Some(bound)
+    } else {
+        None
+    };
+
+    let saved_alias = FleetRegistry::modify_default(|fleet| {
+        let mut entry = fleet.find_by_alias(alias).cloned().unwrap_or(FleetEntry {
+            alias: alias.clone(),
+            slot: None,
+            controller_mac: None,
+            dongle_mac: None,
+            usb_serial: None,
+            ds4_uniq: None,
+            panel_color: None,
+            last_fw: None,
+            last_dongle_fw: None,
+            gyro_bias_mlsb: None,
+            notes: None,
+        });
+        if let Some(slot) = slot_patch {
+            entry.slot = slot;
+        }
+        if let Some(mac) = mac_patch {
+            entry.controller_mac = Some(mac);
+        }
+        if let Some(dmac) = dongle_mac_patch {
             entry.dongle_mac = Some(dmac);
         }
-        if let Some(ver) = st.dongle_version {
-            entry.last_dongle_fw = Some(ver.firmware_hex());
-        }
-        if let Some(ser) = link.device().usb_serial.clone() {
+        if let Some(ser) = serial_patch {
             entry.usb_serial = Some(ser);
         }
-    }
-
-    let saved_alias = entry.alias.clone();
-    fleet.upsert(entry)?;
-    fleet.save_default()?;
+        if let Some(uniq) = ds4_uniq_patch {
+            entry.ds4_uniq = Some(uniq);
+        }
+        if let Some(color) = color_patch {
+            entry.panel_color = Some(color);
+        }
+        if let Some(notes) = notes_patch {
+            entry.notes = Some(notes);
+        }
+        if let Some(bound) = bound_current {
+            entry.controller_mac = Some(bound.controller_mac);
+            entry.last_fw = Some(bound.last_fw);
+            if let Some(dmac) = bound.dongle_mac {
+                entry.dongle_mac = Some(dmac);
+            }
+            if let Some(ver) = bound.last_dongle_fw {
+                entry.last_dongle_fw = Some(ver);
+            }
+            if let Some(ser) = bound.usb_serial {
+                entry.usb_serial = Some(ser);
+            }
+        }
+        let saved_alias = entry.alias.clone();
+        fleet.upsert(entry)?;
+        Ok(saved_alias)
+    })?;
     println!(
         "Saved alias '{saved_alias}' to {}.",
         FleetRegistry::default_path().display()
@@ -921,111 +1040,95 @@ mod tests {
     }
 
     #[test]
-    fn filter_unmatched_foreign_usb_dedups_and_keeps_hidrawless_devices() {
-        use supernova_core::transport::AltModeKind;
-        use supernova_core::usb_env::ForeignPersonality;
-
-        let alt = vec![AltModeDevice {
-            hidraw_path: PathBuf::from("/dev/hidraw7"),
-            vid: 0x054c,
-            pid: 0x09cc,
-            kind: AltModeKind::Ds4,
-            hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
-            usb_serial: Some("11223344".to_owned()),
+    fn enrich_busy_rows_queries_ipc_lazily_and_marks_cached() {
+        let mut idle_rows = vec![FleetListRow {
+            hidraw_path: "/dev/hidraw3".to_owned(),
+            mode: "xinput".to_owned(),
+            alias: None,
+            usb_serial: None,
+            hid_uniq: None,
+            pad_mac: None,
+            pad_fw: None,
+            dongle_mac: None,
+            dongle_fw: None,
+            battery_percent: Some(90),
+            charging: false,
+            busy: false,
+            cached: false,
+            connection: Some(ConnectionKind::Dongle24Ghz),
+            usb_phys: None,
+            fw_compat: None,
+            fw_unverified: false,
+            panel_color: None,
+            confidence: Some(IdentityConfidence::ConfirmedNative),
+            bcd_device: None,
+            sysfs_path: None,
         }];
-        let foreign = vec![
-            // Exact match -> deduped (consumed)
-            ForeignUsbDevice {
-                sysfs_name: "2-3".to_owned(),
-                vid: 0x054c,
-                pid: 0x09cc,
-                bcd_device: None,
-                personality: ForeignPersonality::Ds4Compat,
-                confidence: IdentityConfidence::MatchedFleet,
-                matched_alias: Some("Alpha".to_owned()),
-                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
-                usb_serial: Some("11223344".to_owned()),
-            },
-            // Second identical match after alt[0] is already consumed -> MUST be kept!
-            ForeignUsbDevice {
-                sysfs_name: "2-3b".to_owned(),
-                vid: 0x054c,
-                pid: 0x09cc,
-                bcd_device: None,
-                personality: ForeignPersonality::Ds4Compat,
-                confidence: IdentityConfidence::MatchedFleet,
-                matched_alias: Some("Alpha".to_owned()),
-                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
-                usb_serial: Some("11223344".to_owned()),
-            },
-            // Different vid -> kept
-            ForeignUsbDevice {
-                sysfs_name: "2-4a".to_owned(),
-                vid: 0x057e,
-                pid: 0x09cc,
-                bcd_device: None,
-                personality: ForeignPersonality::Ds4Compat,
-                confidence: IdentityConfidence::CompatDeclaredPersonality,
-                matched_alias: None,
-                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
-                usb_serial: Some("11223344".to_owned()),
-            },
-            // Different pid -> kept
-            ForeignUsbDevice {
-                sysfs_name: "2-4b".to_owned(),
-                vid: 0x054c,
-                pid: 0x2009,
-                bcd_device: None,
-                personality: ForeignPersonality::Ds4Compat,
-                confidence: IdentityConfidence::CompatDeclaredPersonality,
-                matched_alias: None,
-                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
-                usb_serial: Some("11223344".to_owned()),
-            },
-            // Different usb_serial -> kept
-            ForeignUsbDevice {
-                sysfs_name: "2-4c".to_owned(),
-                vid: 0x054c,
-                pid: 0x09cc,
-                bcd_device: None,
-                personality: ForeignPersonality::Ds4Compat,
-                confidence: IdentityConfidence::CompatDeclaredPersonality,
-                matched_alias: None,
-                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
-                usb_serial: Some("99999999".to_owned()),
-            },
-            // Different hid_uniq -> kept
-            ForeignUsbDevice {
-                sysfs_name: "2-4d".to_owned(),
-                vid: 0x054c,
-                pid: 0x09cc,
-                bcd_device: None,
-                personality: ForeignPersonality::Ds4Compat,
-                confidence: IdentityConfidence::CompatDeclaredPersonality,
-                matched_alias: None,
-                hid_uniq: Some("02:ff:ee:dd:cc:99".to_owned()),
-                usb_serial: Some("11223344".to_owned()),
-            },
-            // Hidraw-less Switch Pro boot-probe -> kept
-            ForeignUsbDevice {
-                sysfs_name: "2-5".to_owned(),
-                vid: 0x057e,
-                pid: 0x2009,
-                bcd_device: Some("0020".to_owned()),
-                personality: ForeignPersonality::SwitchProBootProbe,
-                confidence: IdentityConfidence::CompatDeclaredPersonality,
-                matched_alias: None,
-                hid_uniq: None,
-                usb_serial: None,
-            },
-        ];
-        let kept = filter_unmatched_foreign_usb(&alt, &foreign);
-        assert_eq!(kept.len(), 6);
-        assert_eq!(kept[0].sysfs_name, "2-3b");
-        assert_eq!(kept[1].sysfs_name, "2-4a");
-        assert_eq!(kept[2].sysfs_name, "2-4b");
-        assert_eq!(kept[3].sysfs_name, "2-4c");
-        assert_eq!(kept[4].sysfs_name, "2-4d");
-        assert_eq!(kept[5].sysfs_name, "2-5");
+        let mut called = false;
+        let count_idle = enrich_busy_rows_with_ipc(&mut idle_rows, || {
+            called = true;
+            None
+        });
+        assert_eq!(count_idle, 0);
+        assert!(!called, "IPC must NOT be queried when no row is busy");
+
+        let mut busy_rows = vec![FleetListRow {
+            hidraw_path: "/dev/hidraw7".to_owned(),
+            mode: "xinput".to_owned(),
+            alias: None,
+            usb_serial: None,
+            hid_uniq: None,
+            pad_mac: None,
+            pad_fw: None,
+            dongle_mac: None,
+            dongle_fw: None,
+            battery_percent: None,
+            charging: false,
+            busy: true,
+            cached: false,
+            connection: None,
+            usb_phys: Some("usb-0/input1".to_owned()),
+            fw_compat: None,
+            fw_unverified: false,
+            panel_color: None,
+            confidence: Some(IdentityConfidence::ConfirmedNative),
+            bcd_device: None,
+            sysfs_path: None,
+        }];
+        let ipc = StatusSnapshot {
+            connected: true,
+            demo: false,
+            busy: true,
+            connection: Some(ConnectionKind::Dongle24Ghz),
+            battery_percent: Some(77),
+            charging: true,
+            pad_fw: Some("V1.2.4".to_owned()),
+            dongle_fw: Some("0250917A".to_owned()),
+            pad_mac: Some("aa:bb:cc:dd:ee:ff".to_owned()),
+            alias: Some("PadOne".to_owned()),
+            active_hidraw: Some("/dev/hidraw7".to_owned()),
+            active_usb_phys: Some("usb-0/input1".to_owned()),
+            dongle_mac: Some("10:20:30:40:50:60".to_owned()),
+            fw_unverified: true,
+            ..StatusSnapshot::default()
+        };
+        let count_busy = enrich_busy_rows_with_ipc(&mut busy_rows, || Some(ipc));
+        assert_eq!(count_busy, 1);
+        let r = &busy_rows[0];
+        assert!(r.busy);
+        assert!(r.cached);
+        assert_eq!(r.alias.as_deref(), Some("PadOne"));
+        assert_eq!(r.pad_mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(r.pad_fw.as_deref(), Some("V1.2.4"));
+        assert_eq!(r.dongle_mac.as_deref(), Some("10:20:30:40:50:60"));
+        assert_eq!(r.dongle_fw.as_deref(), Some("0250917A"));
+        assert_eq!(r.connection, Some(ConnectionKind::Dongle24Ghz));
+        assert_eq!(r.battery_percent, Some(77));
+        assert!(r.charging);
+        assert!(r.fw_unverified);
+        let json = r.to_json();
+        assert_eq!(json.get("busy"), Some(&serde_json::json!(true)));
+        assert_eq!(json.get("cached"), Some(&serde_json::json!(true)));
+        assert_eq!(json.get("fw_unverified"), Some(&serde_json::json!(true)));
     }
 }

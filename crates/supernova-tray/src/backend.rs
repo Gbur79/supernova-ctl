@@ -1,7 +1,7 @@
 //! Hardware/IPC coexistence backend, safe GUI launcher (`Delta-4`),
 //! RAM-only quick writes (`Delta-3`), and bounded D-Bus desktop notifications.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
@@ -12,9 +12,9 @@ use supernova_core::fleet::{
     FleetRegistry, ensure_device_fw_writable, evaluate_fw_compat, resolve_target,
 };
 use supernova_core::ipc::{
-    DeviceSummary, GUI_LOCK_TIMEOUT, StatusSnapshot, diagnose_device_access, now_epoch_ms,
-    query_status, send_show, send_show_device, spawn_sibling_detached, spawn_sibling_detached_args,
-    validate_device_selector,
+    DeviceSummary, GUI_LOCK_TIMEOUT, StatusSnapshot, diagnose_device_access,
+    merge_status_into_device_summary, now_epoch_ms, query_status, send_show, send_show_device,
+    spawn_sibling_detached, spawn_sibling_detached_args, validate_device_selector,
 };
 use supernova_core::model::{DpadLayout, LightZone, Percent, format_mac, mac_hex};
 use supernova_core::ops::{
@@ -24,62 +24,120 @@ use supernova_core::ops::{
 };
 use supernova_core::snapshot::read_status;
 use supernova_core::transport::{
-    DEFAULT_TIMEOUT, HidrawTransport, discover_alt_mode_devices, discover_devices,
+    AltModeDevice, AltModeKind, DEFAULT_TIMEOUT, HidrawTransport, discover_alt_mode_devices,
+    discover_devices,
+};
+use supernova_core::usb_env::{
+    ForeignUsbDevice, filter_unmatched_foreign_usb, is_tray_slot_eligible, scan_usb_devices_at,
 };
 use zbus::zvariant::Value;
 
-use crate::state::{
-    PerPadState, TraySnapshot, collect_pad_meta, is_busy_mode, normalize_mac_key, xml_escape,
-};
+use crate::state::{PerPadState, TraySnapshot, collect_pad_meta, is_busy_mode, xml_escape};
 
 /// Short flock wait used by background tray polls so transient CLI/GUI operations
 /// (e.g., `supernova-ctl fleet list`) do not cause spurious `busy` states.
 pub const TRAY_POLL_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Merges read-only GUI IPC status fields exclusively into matching `busy` device entries
-/// (strictly matched by normalized 12-hex `pad_mac`). Never mixes telemetry across controllers.
-/// Marks the matched entry as `"gui_busy"` when `ipc.busy` is confirmed by GUI IPC.
-/// Returns `true` if at least one busy device entry was updated.
-pub fn merge_gui_status_into_busy_devices(
-    devices: &mut [DeviceSummary],
-    per_pad_state: &mut std::collections::BTreeMap<String, PerPadState>,
-    ipc: &StatusSnapshot,
-) -> bool {
-    if !ipc.connected || ipc.demo {
-        return false;
-    }
-    let Some(ipc_mac_raw) = ipc.pad_mac.as_deref() else {
-        return false;
-    };
-    let ipc_mac = normalize_mac_key(ipc_mac_raw);
-    if ipc_mac.len() != 12 {
-        return false;
+/// Builds confidence-gated `DeviceSummary` rows for alt-mode and hidraw-less foreign USB devices.
+///
+/// Only `SwitchProBootProbe` (`057e:2009`, `bcdDevice == 0020`) or entries matched against
+/// `fleet.json` may allocate a `supernova-pad-N` SNI tray slot; unmatched `045e:028e` and
+/// `054c:09cc` devices are excluded so third-party controllers are never hijacked.
+#[must_use]
+pub fn collect_eligible_alt_device_summaries(
+    alt: &[AltModeDevice],
+    foreign_usb: &[ForeignUsbDevice],
+    fleet: &FleetRegistry,
+) -> Vec<DeviceSummary> {
+    let extra_foreign = filter_unmatched_foreign_usb(alt, foreign_usb);
+    let mut out = Vec::with_capacity(alt.len() + extra_foreign.len());
+
+    for dev in alt {
+        let matched = fleet.match_alt_mode(dev);
+        if !matches!(dev.kind, AltModeKind::SwitchPro) && matched.is_none() {
+            continue;
+        }
+        out.push(DeviceSummary {
+            id: dev
+                .hidraw_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("alt")
+                .to_owned(),
+            alias: matched.map(|e| e.alias.clone()),
+            pad_mac: matched.and_then(|e| e.controller_mac.as_ref().map(format_mac)),
+            pad_fw: matched.and_then(|e| e.last_fw.clone()),
+            dongle_fw: matched.and_then(|e| e.last_dongle_fw.clone()),
+            connection: None,
+            mode: Some(dev.kind.as_str().to_owned()),
+            battery_percent: None,
+            charging: false,
+            fw_unverified: false,
+        });
     }
 
+    for dev in extra_foreign {
+        if !is_tray_slot_eligible(dev) {
+            continue;
+        }
+        let matched = dev
+            .matched_alias
+            .as_deref()
+            .and_then(|alias| fleet.find_by_alias(alias));
+        out.push(DeviceSummary {
+            id: format!("usb:{}", dev.sysfs_name),
+            alias: dev.matched_alias.clone(),
+            pad_mac: matched.and_then(|e| e.controller_mac.as_ref().map(format_mac)),
+            pad_fw: matched.and_then(|e| e.last_fw.clone()),
+            dongle_fw: matched.and_then(|e| e.last_dongle_fw.clone()),
+            connection: None,
+            mode: Some(dev.personality.canonical_mode_key().to_owned()),
+            battery_percent: None,
+            charging: false,
+            fw_unverified: false,
+        });
+    }
+
+    out
+}
+
+/// Returns `true` when the tray poll must issue the full 4-op HID read
+/// (`status` + `dpad` + `light` + `vibrate`) instead of a 1-op battery poll.
+#[must_use]
+pub const fn should_read_full_pad_config(force_full: bool, is_warm: bool) -> bool {
+    force_full || !is_warm
+}
+
+/// Merges read-only GUI IPC status fields exclusively into matching `busy` device entries
+/// (delegating MAC + `active_hidraw` matching to `supernova_core::ipc`).
+/// Returns `true` if at least one busy device entry was updated.
+#[cfg(test)]
+pub fn merge_gui_status_into_busy_devices(
+    devices: &mut [DeviceSummary],
+    per_pad_state: &mut BTreeMap<String, PerPadState>,
+    ipc: &StatusSnapshot,
+) -> bool {
+    merge_gui_status_into_busy_devices_with_paths(devices, per_pad_state, ipc, &BTreeMap::new())
+}
+
+/// Merges read-only GUI IPC status fields into matching `busy` entries using optional
+/// `(hidraw_path, usb_phys)` metadata so unregistered busy pads also receive live telemetry.
+pub fn merge_gui_status_into_busy_devices_with_paths(
+    devices: &mut [DeviceSummary],
+    per_pad_state: &mut BTreeMap<String, PerPadState>,
+    ipc: &StatusSnapshot,
+    busy_paths: &BTreeMap<String, (String, Option<String>)>,
+) -> bool {
     let mut merged = false;
     for dev in devices {
         if !is_busy_mode(dev.mode.as_deref()) {
             continue;
         }
-        let dev_mac = dev.pad_mac.as_deref().map(normalize_mac_key);
-        if dev_mac.as_deref() != Some(ipc_mac.as_str()) {
+        let path_meta = busy_paths.get(&dev.id);
+        let hidraw_path = path_meta.map(|(p, _)| p.as_str());
+        let usb_phys = path_meta.and_then(|(_, phys)| phys.as_deref());
+        if !merge_status_into_device_summary(dev, ipc, hidraw_path, usb_phys) {
             continue;
-        }
-        if ipc.battery_percent.is_some() {
-            dev.battery_percent = ipc.battery_percent;
-        }
-        dev.charging = ipc.charging;
-        if ipc.connection.is_some() {
-            dev.connection = ipc.connection;
-        }
-        if ipc.pad_fw.is_some() {
-            dev.pad_fw = ipc.pad_fw.clone();
-        }
-        if ipc.dongle_fw.is_some() {
-            dev.dongle_fw = ipc.dongle_fw.clone();
-        }
-        if ipc.busy {
-            dev.mode = Some("gui_busy".to_owned());
         }
         let entry = per_pad_state.entry(dev.id.clone()).or_default();
         if ipc.layout.is_some() {
@@ -142,12 +200,16 @@ pub enum ActionOutcome {
 
 /// Injectable port for unit-testing `LOCK_NB` -> `STATUS\n` fallback without hardware or sockets.
 pub trait PollPort {
-    fn try_poll_hardware(&self) -> Result<TraySnapshot, CoreError>;
+    fn try_poll_hardware(
+        &self,
+        force_full: bool,
+        warm_ids: &BTreeSet<String>,
+    ) -> Result<TraySnapshot, CoreError>;
     fn query_gui_status(&self) -> Result<StatusSnapshot, CoreError>;
     fn diagnose_access_hint(&self) -> Option<String>;
 }
 
-/// Production poll port backed by `HidrawTransport::open_first()` (`LOCK_NB`, `Delta-1`)
+/// Production poll port backed by `HidrawTransport` (`200 ms` bounded flock wait)
 /// and read-only `STATUS\n` on `supernova-gui.sock` (`Delta-2`).
 pub struct LivePollPort<'a> {
     sock_path: &'a Path,
@@ -161,13 +223,23 @@ impl<'a> LivePollPort<'a> {
 }
 
 impl PollPort for LivePollPort<'_> {
-    fn try_poll_hardware(&self) -> Result<TraySnapshot, CoreError> {
+    fn try_poll_hardware(
+        &self,
+        force_full: bool,
+        warm_ids: &BTreeSet<String>,
+    ) -> Result<TraySnapshot, CoreError> {
         let fleet = FleetRegistry::load_default().unwrap_or_default();
         let xinput = discover_devices()?;
         let alt = discover_alt_mode_devices();
-        let mut devices = Vec::with_capacity(xinput.len() + alt.len());
-        let mut target_selectors = std::collections::BTreeMap::new();
-        let mut per_pad_state = std::collections::BTreeMap::new();
+        let (_, foreign_usb) = scan_usb_devices_at(
+            Path::new("/sys/bus/usb/devices"),
+            Some(Path::new("/sys/class/hidraw")),
+            Some(&fleet),
+        );
+        let mut devices = Vec::with_capacity(xinput.len() + alt.len() + foreign_usb.len());
+        let mut target_selectors = BTreeMap::new();
+        let mut busy_paths: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        let mut per_pad_state = BTreeMap::new();
         let mut primary: Option<TraySnapshot> = None;
         let mut saw_busy = false;
         let mut last_err: Option<CoreError> = None;
@@ -195,13 +267,21 @@ impl PollPort for LivePollPort<'_> {
                             dev_id.clone(),
                             dev.hidraw_path.to_string_lossy().into_owned(),
                         );
-                        let dpad = read_dpad_param(&mut transport).ok();
-                        let light = read_light_param(&mut transport).ok();
-                        let vibrate = read_vibrate(&mut transport).ok();
-                        let layout = dpad.map(|d| d.layout);
-                        let brightness = light.map(|l| l.brightness.get());
-                        let vibration_level =
-                            vibrate.map(|v| v.left_grip.get().max(v.right_grip.get()));
+                        let (layout, brightness, vibration_level) = if should_read_full_pad_config(
+                            force_full,
+                            warm_ids.contains(&dev_id),
+                        ) {
+                            let dpad = read_dpad_param(&mut transport).ok();
+                            let light = read_light_param(&mut transport).ok();
+                            let vibrate = read_vibrate(&mut transport).ok();
+                            (
+                                dpad.map(|d| d.layout),
+                                light.map(|l| l.brightness.get()),
+                                vibrate.map(|v| v.left_grip.get().max(v.right_grip.get())),
+                            )
+                        } else {
+                            (None, None, None)
+                        };
                         per_pad_state.insert(
                             dev_id.clone(),
                             PerPadState {
@@ -249,9 +329,9 @@ impl PollPort for LivePollPort<'_> {
                                 pad_mac: Some(pad_mac),
                                 alias,
                                 selected_target: None,
-                                target_selectors: std::collections::BTreeMap::new(),
-                                pad_meta: std::collections::BTreeMap::new(),
-                                per_pad_state: std::collections::BTreeMap::new(),
+                                target_selectors: BTreeMap::new(),
+                                pad_meta: BTreeMap::new(),
+                                per_pad_state: BTreeMap::new(),
                                 devices: Vec::new(),
                             });
                         }
@@ -268,10 +348,18 @@ impl PollPort for LivePollPort<'_> {
                         .and_then(|n| n.to_str())
                         .unwrap_or("busy")
                         .to_owned();
+                    let dev_id = entry_hint
+                        .and_then(|e| e.controller_mac.as_ref().map(mac_hex))
+                        .unwrap_or(fallback_id);
+                    busy_paths.insert(
+                        dev_id.clone(),
+                        (
+                            dev.hidraw_path.to_string_lossy().into_owned(),
+                            dev.usb_phys.clone(),
+                        ),
+                    );
                     devices.push(DeviceSummary {
-                        id: entry_hint
-                            .and_then(|e| e.controller_mac.as_ref().map(mac_hex))
-                            .unwrap_or(fallback_id),
+                        id: dev_id,
                         alias: entry_hint.map(|e| e.alias.clone()),
                         pad_mac: entry_hint.and_then(|e| e.controller_mac.as_ref().map(format_mac)),
                         pad_fw: entry_hint.and_then(|e| e.last_fw.clone()),
@@ -289,37 +377,19 @@ impl PollPort for LivePollPort<'_> {
             }
         }
 
-        for dev in alt {
-            let matched = fleet.match_alt_mode(&dev);
-            devices.push(DeviceSummary {
-                id: dev
-                    .hidraw_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("alt")
-                    .to_owned(),
-                alias: matched.map(|e| e.alias.clone()),
-                pad_mac: matched.and_then(|e| {
-                    e.controller_mac
-                        .as_ref()
-                        .map(supernova_core::model::format_mac)
-                }),
-                pad_fw: matched.and_then(|e| e.last_fw.clone()),
-                dongle_fw: matched.and_then(|e| e.last_dongle_fw.clone()),
-                connection: None,
-                mode: Some(dev.kind.as_str().to_owned()),
-                battery_percent: None,
-                charging: false,
-                fw_unverified: false,
-            });
-        }
+        devices.extend(collect_eligible_alt_device_summaries(
+            &alt,
+            &foreign_usb,
+            &fleet,
+        ));
 
         if let Some(mut snap) = primary {
             if saw_busy && let Ok(ipc_status) = self.query_gui_status() {
-                let _ = merge_gui_status_into_busy_devices(
+                let _ = merge_gui_status_into_busy_devices_with_paths(
                     &mut devices,
                     &mut per_pad_state,
                     &ipc_status,
+                    &busy_paths,
                 );
             }
             snap.pad_meta = collect_pad_meta(&devices, &fleet);
@@ -357,9 +427,20 @@ impl PollPort for LivePollPort<'_> {
 /// 1. Attempts non-blocking hardware read (`LOCK_NB` inside `HidrawTransport::open_first()`).
 /// 2. On `DeviceBusy`, falls back strictly to read-only `STATUS\n` over `supernova-gui.sock`.
 /// 3. On `DeviceNotFound`, populates passive `diagnose_device_access()` hint.
+#[cfg(test)]
 #[must_use]
 pub fn poll_with_fallback(port: &impl PollPort) -> PollOutcome {
-    match port.try_poll_hardware() {
+    poll_with_fallback_mode(port, true, &BTreeSet::new())
+}
+
+/// Coexistence poll algorithm supporting 1-op battery-only reads for warm non-busy pads.
+#[must_use]
+pub fn poll_with_fallback_mode(
+    port: &impl PollPort,
+    force_full: bool,
+    warm_ids: &BTreeSet<String>,
+) -> PollOutcome {
+    match port.try_poll_hardware(force_full, warm_ids) {
         Ok(snap) => PollOutcome::DirectHardware(snap),
         Err(CoreError::DeviceBusy { .. }) => match port.query_gui_status() {
             Ok(status) => PollOutcome::IpcStatus(status),
@@ -705,7 +786,11 @@ mod tests {
     }
 
     impl PollPort for FakePort {
-        fn try_poll_hardware(&self) -> Result<TraySnapshot, CoreError> {
+        fn try_poll_hardware(
+            &self,
+            _force_full: bool,
+            _warm_ids: &BTreeSet<String>,
+        ) -> Result<TraySnapshot, CoreError> {
             (self.hw_result)()
         }
 
@@ -1017,5 +1102,171 @@ mod tests {
         assert_eq!(updated_pad.layout, Some(DpadLayout::AbxyXbox));
         assert_eq!(updated_pad.brightness, Some(25));
         assert_eq!(updated_pad.vibration_level, Some(50));
+    }
+
+    #[test]
+    fn full_config_poll_predicate_and_unregistered_hidraw_merge() {
+        assert!(should_read_full_pad_config(true, true));
+        assert!(should_read_full_pad_config(true, false));
+        assert!(should_read_full_pad_config(false, false));
+        assert!(!should_read_full_pad_config(false, true));
+
+        let mut devices = vec![DeviceSummary {
+            id: "hidraw7".to_owned(),
+            mode: Some("busy".to_owned()),
+            ..Default::default()
+        }];
+        let mut per_pad = BTreeMap::new();
+        let paths = BTreeMap::from([(
+            "hidraw7".to_owned(),
+            ("/dev/hidraw7".to_owned(), Some("usb-0/input1".to_owned())),
+        )]);
+        let ipc = StatusSnapshot {
+            connected: true,
+            demo: false,
+            busy: true,
+            pad_mac: Some("aa:bb:cc:dd:ee:ff".to_owned()),
+            alias: Some("UnregPad".to_owned()),
+            active_hidraw: Some("/dev/hidraw7".to_owned()),
+            active_usb_phys: Some("usb-0/input1".to_owned()),
+            battery_percent: Some(71),
+            fw_unverified: true,
+            ..Default::default()
+        };
+        assert!(merge_gui_status_into_busy_devices_with_paths(
+            &mut devices,
+            &mut per_pad,
+            &ipc,
+            &paths
+        ));
+        assert_eq!(devices[0].mode.as_deref(), Some("gui_busy"));
+        assert_eq!(devices[0].alias.as_deref(), Some("UnregPad"));
+        assert_eq!(devices[0].battery_percent, Some(71));
+        assert!(devices[0].fw_unverified);
+    }
+
+    #[test]
+    fn eligible_alt_summaries_exclude_unmatched_ds4_and_x360() {
+        use std::path::PathBuf;
+        use supernova_core::fleet::FleetEntry;
+        use supernova_core::usb_env::{ForeignPersonality, IdentityConfidence};
+
+        let mut fleet = FleetRegistry::default();
+        fleet
+            .upsert(FleetEntry {
+                alias: "PadAlpha".to_owned(),
+                slot: Some(1),
+                controller_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]),
+                dongle_mac: None,
+                usb_serial: Some("SER00001".to_owned()),
+                ds4_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                last_fw: Some("V1.2.4".to_owned()),
+                last_dongle_fw: Some("V1.0.9".to_owned()),
+                panel_color: None,
+                gyro_bias_mlsb: None,
+                notes: None,
+            })
+            .expect("upsert");
+
+        let alt = vec![
+            // Unmatched DS4 -> MUST NOT get a tray slot
+            AltModeDevice {
+                hidraw_path: PathBuf::from("/dev/hidraw4"),
+                vid: 0x054c,
+                pid: 0x09cc,
+                kind: AltModeKind::Ds4,
+                hid_uniq: Some("02:99:99:99:99:99".to_owned()),
+                usb_serial: None,
+            },
+            // Matched DS4 -> MUST get a tray slot (and dedup matching foreign_usb)
+            AltModeDevice {
+                hidraw_path: PathBuf::from("/dev/hidraw5"),
+                vid: 0x054c,
+                pid: 0x09cc,
+                kind: AltModeKind::Ds4,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("SER00001".to_owned()),
+            },
+            // Switch Pro boot-probe -> MUST get a tray slot
+            AltModeDevice {
+                hidraw_path: PathBuf::from("/dev/hidraw6"),
+                vid: 0x057e,
+                pid: 0x2009,
+                kind: AltModeKind::SwitchPro,
+                hid_uniq: None,
+                usb_serial: None,
+            },
+        ];
+
+        let foreign = vec![
+            // Duplicate of matched DS4 alt[1] -> deduped
+            ForeignUsbDevice {
+                sysfs_name: "2-1".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::MatchedFleet,
+                matched_alias: Some("PadAlpha".to_owned()),
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("SER00001".to_owned()),
+            },
+            // Unmatched 8BitDo/Xbox 045e:028e -> MUST NOT get a tray slot
+            ForeignUsbDevice {
+                sysfs_name: "2-2".to_owned(),
+                vid: 0x045e,
+                pid: 0x028e,
+                bcd_device: None,
+                personality: ForeignPersonality::GenericX360Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: None,
+                usb_serial: None,
+            },
+            // Matched fleet 045e:028e -> MUST get a tray slot with x360_generic mode
+            ForeignUsbDevice {
+                sysfs_name: "2-3".to_owned(),
+                vid: 0x045e,
+                pid: 0x028e,
+                bcd_device: None,
+                personality: ForeignPersonality::GenericX360Compat,
+                confidence: IdentityConfidence::MatchedFleet,
+                matched_alias: Some("PadAlpha".to_owned()),
+                hid_uniq: None,
+                usb_serial: Some("SER00001".to_owned()),
+            },
+            // Hidraw-less Switch Pro boot-probe (distinct from hidraw6) -> MUST get a tray slot
+            ForeignUsbDevice {
+                sysfs_name: "2-4".to_owned(),
+                vid: 0x057e,
+                pid: 0x2009,
+                bcd_device: Some("0020".to_owned()),
+                personality: ForeignPersonality::SwitchProBootProbe,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: None,
+                usb_serial: Some("BOOT002".to_owned()),
+            },
+        ];
+
+        let summaries = collect_eligible_alt_device_summaries(&alt, &foreign, &fleet);
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(summaries[0].id, "hidraw5");
+        assert_eq!(summaries[0].mode.as_deref(), Some("ds4"));
+        assert_eq!(summaries[0].alias.as_deref(), Some("PadAlpha"));
+        assert_eq!(summaries[0].dongle_fw.as_deref(), Some("V1.0.9"));
+        assert_eq!(summaries[1].id, "hidraw6");
+        assert_eq!(summaries[1].mode.as_deref(), Some("switch_pro"));
+        assert_eq!(summaries[1].dongle_fw, None);
+        assert_eq!(summaries[2].id, "usb:2-3");
+        assert_eq!(summaries[2].mode.as_deref(), Some("x360_generic"));
+        assert_eq!(summaries[2].alias.as_deref(), Some("PadAlpha"));
+        assert_eq!(summaries[2].pad_mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
+        assert_eq!(summaries[2].pad_fw.as_deref(), Some("V1.2.4"));
+        assert_eq!(summaries[2].dongle_fw.as_deref(), Some("V1.0.9"));
+        assert_eq!(summaries[3].id, "usb:2-4");
+        assert_eq!(summaries[3].mode.as_deref(), Some("switch_pro"));
+        assert_eq!(summaries[3].alias, None);
+        assert_eq!(summaries[3].dongle_fw, None);
     }
 }

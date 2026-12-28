@@ -17,10 +17,10 @@ Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super 
 
 ## Workspace Layout
 
-- `crates/supernova-core` — HID protocol codec, snapshot/diff/backup engine, fleet registry & Batch Sync, `inotify` hotplug watcher, IPC coexistence (`supernova-gui.sock`, `flock`), and atomic RMW + rollback.
-- `crates/supernova-cli` — `supernova-ctl` CLI for inspection, raw monitoring, backups, fleet management, and verified writes (`--json`).
-- `crates/supernova-gui` — ZERO-GL desktop UI (`Slint` software renderer + `tiny-skia`) with color-coded controller tabs and auto-start of `supernova-tray` (skip with `--no-tray`).
-- `crates/supernova-tray` — ZERO-GL StatusNotifierItem daemon (`ksni`) with per-pad battery/mode icons, low-battery D-Bus alerts, adaptive polling, and RAM-only quick actions.
+- `crates/supernova-core` — HID protocol codec, snapshot/diff/backup engine, fleet registry (serialized via `.fleet.json.lock` `flock`) & Batch Sync, `inotify` hotplug watcher, IPC coexistence (`supernova-gui.sock`, per-device `flock`), and atomic RMW + rollback.
+- `crates/supernova-cli` — `supernova-ctl` CLI for inspection (`info --allow-cached`, `fleet list`/`status` cached IPC fallback when the GUI holds the pad), raw monitoring, backups, fleet management, and verified writes (`--json`).
+- `crates/supernova-gui` — ZERO-GL desktop UI (`Slint` software renderer + `tiny-skia`) with color-coded controller tabs, 60 s live-stream battery heartbeat, and auto-start of `supernova-tray` (skip with `--no-tray`).
+- `crates/supernova-tray` — ZERO-GL StatusNotifierItem daemon (`ksni`) with confidence-gated per-pad battery/mode icons (excludes unmatched `045e:028e` / `054c:09cc` pads), `x360_generic` recovery hints, low-battery D-Bus alerts, 1-op adaptive polling, and RAM-only quick actions.
 - `udev/70-gamesir-supernova.rules` — non-root `/dev/hidraw*` permissions (`TAG+="uaccess"`) and 2.4 GHz dongle autosuspend workaround.
 - `assets/` — desktop entries, SVG icon, and built-in controller artwork (see `assets/PAD_TEMPLATE_CONTRACT.md` for optional local override).
 
@@ -31,7 +31,7 @@ Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super 
 - **3. Triggers:** 60 Hz trigger gauges, deadzones, software hair trigger (`0x03/0x01–02`), and response curve.
 - **4. Motion:** live IMU waveform (`°/s` & `g`, RHS `X=Right / Y=Fwd / Z=Up`, `med3` `accel_x` glitch filter), host-side per-MAC gyroscope bias auto-zero (`supernova-ctl motion bias show|measure|clear`), and gyroscope mapping/curve settings (`0x04/0x01–04`).
 - **5. Power & RGB:** grip/trigger vibration (`0x06/0x01–02`) with safe test pulse and 4-zone `WireHue` RGB (`0x07/0x01–04`).
-- **6. Tester & Backups:** live `0x0A/0x03` (`125 Hz`) frame inspector, MAC/FW identity, and JSON backup/diff/restore (`Save to Pad: 0x08/03`).
+- **6. Tester & Backups:** live `0x0A/0x03` (`125 Hz`) frame inspector, MAC/FW identity, and JSON backup/diff/restore (`Save to Pad: 0x08/03`). When the GUI holds a live tab, `supernova-ctl fleet list`/`status` automatically fall back to cached IPC telemetry and `supernova-ctl info --allow-cached` opts in to cached identity/battery reads.
 
 ## Setup & Build
 

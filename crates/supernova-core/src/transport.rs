@@ -192,6 +192,15 @@ fn probe_alt_mode_sysfs(sys_path: &Path) -> Option<AltModeDevice> {
     })
 }
 
+/// Reads `report_descriptor` under `device_link` and verifies it matches the
+/// Super Nova `0xFFA0` config channel (`0x06`/`0x07`). Returns `false` when the
+/// descriptor is missing or unreadable (fail-closed parity across discovery & diagnostics).
+#[must_use]
+pub(crate) fn probe_hidraw_config_descriptor(device_link: &Path) -> bool {
+    fs::read(device_link.join("report_descriptor"))
+        .is_ok_and(|desc| descriptor_matches_config_channel(&desc))
+}
+
 fn probe_hidraw_sysfs(sys_path: &Path) -> Option<DiscoveredDevice> {
     let name = sys_path.file_name()?.to_str()?;
     let device_link = fs::canonicalize(sys_path.join("device")).ok()?;
@@ -201,8 +210,7 @@ fn probe_hidraw_sysfs(sys_path: &Path) -> Option<DiscoveredDevice> {
     if !is_allowed_usb_interface(vid, pid, iface_num) {
         return None;
     }
-    let desc = fs::read(device_link.join("report_descriptor")).ok()?;
-    if !descriptor_matches_config_channel(&desc) {
+    if !probe_hidraw_config_descriptor(&device_link) {
         return None;
     }
     let kind = if pid == PID_DONGLE {
@@ -675,6 +683,138 @@ mod tests {
 
         fs::write(usb_dev.join("bcdDevice"), "0020\n").expect("write");
         assert_eq!(read_usb_bcd_device(&hid_dev).as_deref(), Some("0020"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_devices_at_filters_interface_descriptor_and_sorts_dongle_first() {
+        let valid_desc: [u8; 40] = [
+            0x06, 0xA0, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x06, 0x09, 0x03, 0x15, 0x80, 0x25,
+            0x7F, 0x35, 0x00, 0x45, 0xFF, 0x75, 0x08, 0x95, 0x3F, 0x81, 0x02, 0x85, 0x07, 0x09,
+            0x05, 0x15, 0x80, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x1F, 0x91, 0x02, 0xC0,
+        ];
+        let wrong_desc = [0x06, 0xA0, 0xFF, 0x85, 0x04, 0x85, 0x05];
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("supernova-dev-scan-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sys_hidraw = root.join("sys_hidraw");
+        fs::create_dir_all(&sys_hidraw).expect("mkdir sys_hidraw");
+
+        let mk_dev = |node: &str,
+                      hidraw_name: &str,
+                      pid_hex: &str,
+                      iface_num: &str,
+                      serial: Option<&str>,
+                      hid_phys: Option<&str>,
+                      desc: Option<&[u8]>| {
+            let usb_dev = root.join(node);
+            let iface = usb_dev.join(format!("{node}:1.{iface_num}"));
+            let hid_dev = iface.join(format!("0003:3537:{pid_hex}.0001"));
+            fs::create_dir_all(&hid_dev).expect("mkdir hid_dev");
+            fs::write(usb_dev.join("idVendor"), "3537\n").expect("write vid");
+            fs::write(usb_dev.join("idProduct"), format!("{pid_hex}\n")).expect("write pid");
+            if let Some(ser) = serial {
+                fs::write(usb_dev.join("serial"), format!("{ser}\n")).expect("write serial");
+            }
+            fs::write(iface.join("bInterfaceNumber"), format!("{iface_num}\n"))
+                .expect("write iface");
+            let mut uevent = format!("HID_ID=0003:00003537:0000{pid_hex}\n");
+            if let Some(phys) = hid_phys {
+                uevent.push_str(&format!("HID_PHYS={phys}\n"));
+            }
+            fs::write(hid_dev.join("uevent"), uevent).expect("write uevent");
+            if let Some(bytes) = desc {
+                fs::write(hid_dev.join("report_descriptor"), bytes).expect("write desc");
+            }
+            let hdir = sys_hidraw.join(hidraw_name);
+            fs::create_dir_all(&hdir).expect("mkdir hidraw");
+            std::os::unix::fs::symlink(&hid_dev, hdir.join("device")).expect("symlink device");
+        };
+
+        // 1. Valid wired node with placeholder serial (filtered to None) and lower hidraw index.
+        mk_dev(
+            "2-1",
+            "hidraw1",
+            "100E",
+            "01",
+            Some("000000000001"),
+            Some("usb-0000:00:14.0-2/input1"),
+            Some(&valid_desc),
+        );
+        // 2. Valid dongle with higher hidraw index -> must still sort before wired.
+        mk_dev(
+            "2-2",
+            "hidraw9",
+            "103E",
+            "01",
+            Some("SN1234"),
+            Some("usb-0000:00:14.0-1/input1"),
+            Some(&valid_desc),
+        );
+        // 3. Valid dongle with empty HID_PHYS (filtered to None) and lower hidraw index -> first.
+        mk_dev(
+            "2-3",
+            "hidraw5",
+            "103E",
+            "01",
+            None,
+            Some(""),
+            Some(&valid_desc),
+        );
+        // 4. Rejected MI_02 interface even with valid descriptor.
+        mk_dev(
+            "2-4",
+            "hidraw2",
+            "100E",
+            "02",
+            None,
+            Some("usb-0000:00:14.0-4/input2"),
+            Some(&valid_desc),
+        );
+        // 5. Rejected wrong report_descriptor (report IDs 0x04/0x05).
+        mk_dev(
+            "2-5",
+            "hidraw3",
+            "103E",
+            "01",
+            None,
+            None,
+            Some(&wrong_desc),
+        );
+        // 6. Rejected missing report_descriptor (fail-closed).
+        mk_dev("2-6", "hidraw4", "103E", "01", None, None, None);
+        // 7. Entry without `device` symlink -> silently ignored.
+        fs::create_dir_all(sys_hidraw.join("hidraw6")).expect("mkdir orphan");
+
+        let found = discover_devices_at(&sys_hidraw).expect("discover_devices_at");
+        assert_eq!(found.len(), 3, "got: {found:?}");
+
+        assert_eq!(found[0].hidraw_path, PathBuf::from("/dev/hidraw5"));
+        assert_eq!(found[0].pid, PID_DONGLE);
+        assert_eq!(found[0].kind, ConnectionKind::Dongle24Ghz);
+        assert_eq!(found[0].usb_serial, None);
+        assert_eq!(found[0].usb_phys, None);
+
+        assert_eq!(found[1].hidraw_path, PathBuf::from("/dev/hidraw9"));
+        assert_eq!(found[1].pid, PID_DONGLE);
+        assert_eq!(found[1].kind, ConnectionKind::Dongle24Ghz);
+        assert_eq!(found[1].usb_serial.as_deref(), Some("sn1234"));
+        assert_eq!(
+            found[1].usb_phys.as_deref(),
+            Some("usb-0000:00:14.0-1/input1")
+        );
+
+        assert_eq!(found[2].hidraw_path, PathBuf::from("/dev/hidraw1"));
+        assert_eq!(found[2].pid, PID_WIRED);
+        assert_eq!(found[2].kind, ConnectionKind::WiredUsbC);
+        assert_eq!(found[2].usb_serial, None);
+        assert_eq!(
+            found[2].usb_phys.as_deref(),
+            Some("usb-0000:00:14.0-2/input1")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
