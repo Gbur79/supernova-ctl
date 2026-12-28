@@ -2,6 +2,7 @@
 //! All writes use RMW + read-back verification + automatic rollback + auto-backup + SaveConfigPage.
 
 mod commands;
+mod doctor_cmd;
 mod fleet_cmd;
 mod update_cmd;
 
@@ -153,6 +154,7 @@ fn run() -> Result<(), CoreError> {
             Ok(())
         }
         "update" => update_cmd::cmd_update(&args[1..]),
+        "doctor" => doctor_cmd::cmd_doctor(&args[1..]),
         "fleet" => fleet_cmd::cmd_fleet(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
         "info" => cmd_info(&args[1..]),
@@ -185,6 +187,7 @@ fn print_help() {
          READ-ONLY:\n\
          \t[--device <alias|mac|hidraw>]          Target specific pad when multiple are attached\n\
          \tsupernova-ctl fleet list [--json]      List XInput + alt-mode pads with alias & FW\n\
+         \tsupernova-ctl doctor usb [--json]      Read-only USB-C enumeration & module diagnostics\n\
          \tsupernova-ctl fleet status [--json]    Waybar-ready compact multi-pad status\n\
          \tsupernova-ctl fleet alias <list|set|remove> ...\n\
          \tsupernova-ctl fleet sync --from <src|backup.json> --to <d1,d2|all> --sections <list> [--dry-run] [--no-save] [--force-unverified-fw] [--json]\n\

@@ -13,8 +13,10 @@ use supernova_core::model::format_mac;
 use supernova_core::snapshot::{BackupFile, load_backup_json, read_snapshot, read_status};
 use supernova_core::sync::{SyncSection, parse_sync_sections, sync_device, validate_sync_source};
 use supernova_core::transport::{
-    DEFAULT_TIMEOUT, DiscoveredDevice, HidrawTransport, discover_alt_mode_devices, discover_devices,
+    AltModeDevice, DEFAULT_TIMEOUT, DiscoveredDevice, HidrawTransport, discover_alt_mode_devices,
+    discover_devices,
 };
+use supernova_core::usb_env::{ForeignUsbDevice, IdentityConfidence, scan_usb_devices_at};
 
 use crate::{force_unverified_fw, open_device, strip_json_flag};
 
@@ -34,6 +36,9 @@ struct FleetListRow {
     busy: bool,
     fw_compat: Option<FirmwareCompat>,
     panel_color: Option<String>,
+    confidence: Option<IdentityConfidence>,
+    bcd_device: Option<String>,
+    sysfs_path: Option<String>,
 }
 
 impl FleetListRow {
@@ -73,8 +78,42 @@ impl FleetListRow {
         if let Some(ref v) = self.panel_color {
             map.insert("panel_color".to_owned(), v.clone().into());
         }
+        if let Some(v) = self.confidence {
+            map.insert("confidence".to_owned(), v.as_str().into());
+        }
+        if let Some(ref v) = self.bcd_device {
+            map.insert("bcd_device".to_owned(), v.clone().into());
+        }
+        if let Some(ref v) = self.sysfs_path {
+            map.insert("sysfs_path".to_owned(), v.clone().into());
+        }
         serde_json::Value::Object(map)
     }
+}
+
+/// Returns foreign USB devices from sysfs that are not already represented in `alt`.
+/// Preserves hidraw-less devices (e.g. `hid-playstation` `-71` or `057e:2009` boot-probe).
+fn filter_unmatched_foreign_usb<'a>(
+    alt: &[AltModeDevice],
+    foreign: &'a [ForeignUsbDevice],
+) -> Vec<&'a ForeignUsbDevice> {
+    let mut consumed = vec![false; alt.len()];
+    let mut out = Vec::new();
+    for dev in foreign {
+        let hit = alt.iter().enumerate().position(|(idx, a)| {
+            !consumed[idx]
+                && a.vid == dev.vid
+                && a.pid == dev.pid
+                && a.hid_uniq == dev.hid_uniq
+                && a.usb_serial == dev.usb_serial
+        });
+        if let Some(idx) = hit {
+            consumed[idx] = true;
+        } else {
+            out.push(dev);
+        }
+    }
+    out
 }
 
 pub fn cmd_fleet(args: &[String]) -> Result<(), CoreError> {
@@ -97,7 +136,13 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
     let fleet = FleetRegistry::load_default()?;
     let xinput = discover_devices()?;
     let alt = discover_alt_mode_devices();
-    let mut rows = Vec::with_capacity(xinput.len() + alt.len());
+    let (_, foreign_usb) = scan_usb_devices_at(
+        Path::new("/sys/bus/usb/devices"),
+        Some(Path::new("/sys/class/hidraw")),
+        Some(&fleet),
+    );
+    let extra_foreign = filter_unmatched_foreign_usb(&alt, &foreign_usb);
+    let mut rows = Vec::with_capacity(xinput.len() + alt.len() + extra_foreign.len());
 
     for dev in xinput {
         let entry = fleet.match_discovered(&dev);
@@ -116,6 +161,9 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
             busy: false,
             fw_compat: None,
             panel_color: entry.and_then(|e| e.panel_color.map(format_rgb_hex)),
+            confidence: Some(IdentityConfidence::ConfirmedNative),
+            bcd_device: None,
+            sysfs_path: None,
         };
 
         // Non-blocking read-only probe (`LOCK_NB`) so fleet list never stalls behind GUI/tray.
@@ -146,6 +194,11 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
 
     for dev in alt {
         let entry = fleet.match_alt_mode(&dev);
+        let confidence = if entry.is_some() {
+            IdentityConfidence::MatchedFleet
+        } else {
+            IdentityConfidence::CompatDeclaredPersonality
+        };
         rows.push(FleetListRow {
             hidraw_path: dev.hidraw_path.display().to_string(),
             mode: dev.kind.as_str().to_owned(),
@@ -161,6 +214,35 @@ fn collect_fleet_rows() -> Result<Vec<FleetListRow>, CoreError> {
             busy: false,
             fw_compat: None,
             panel_color: entry.and_then(|e| e.panel_color.map(format_rgb_hex)),
+            confidence: Some(confidence),
+            bcd_device: None,
+            sysfs_path: None,
+        });
+    }
+
+    for dev in extra_foreign {
+        let entry = dev
+            .matched_alias
+            .as_deref()
+            .and_then(|alias| fleet.find_by_alias(alias));
+        rows.push(FleetListRow {
+            hidraw_path: format!("usb:{}", dev.sysfs_name),
+            mode: dev.personality.as_str().to_owned(),
+            alias: dev.matched_alias.clone(),
+            usb_serial: dev.usb_serial.clone(),
+            hid_uniq: dev.hid_uniq.clone(),
+            pad_mac: entry.and_then(|e| e.controller_mac.as_ref().map(format_mac)),
+            pad_fw: entry.and_then(|e| e.last_fw.clone()),
+            dongle_mac: entry.and_then(|e| e.dongle_mac.as_ref().map(format_mac)),
+            dongle_fw: entry.and_then(|e| e.last_dongle_fw.clone()),
+            battery_percent: None,
+            charging: false,
+            busy: false,
+            fw_compat: None,
+            panel_color: entry.and_then(|e| e.panel_color.map(format_rgb_hex)),
+            confidence: Some(dev.confidence),
+            bcd_device: dev.bcd_device.clone(),
+            sysfs_path: Some(format!("/sys/bus/usb/devices/{}", dev.sysfs_name)),
         });
     }
 
@@ -836,5 +918,114 @@ mod tests {
         assert!(parse_slot_flag("0").is_err());
         assert!(parse_slot_flag("4").is_err());
         assert!(parse_slot_flag("abc").is_err());
+    }
+
+    #[test]
+    fn filter_unmatched_foreign_usb_dedups_and_keeps_hidrawless_devices() {
+        use supernova_core::transport::AltModeKind;
+        use supernova_core::usb_env::ForeignPersonality;
+
+        let alt = vec![AltModeDevice {
+            hidraw_path: PathBuf::from("/dev/hidraw7"),
+            vid: 0x054c,
+            pid: 0x09cc,
+            kind: AltModeKind::Ds4,
+            hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+            usb_serial: Some("11223344".to_owned()),
+        }];
+        let foreign = vec![
+            // Exact match -> deduped (consumed)
+            ForeignUsbDevice {
+                sysfs_name: "2-3".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::MatchedFleet,
+                matched_alias: Some("Alpha".to_owned()),
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Second identical match after alt[0] is already consumed -> MUST be kept!
+            ForeignUsbDevice {
+                sysfs_name: "2-3b".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::MatchedFleet,
+                matched_alias: Some("Alpha".to_owned()),
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Different vid -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4a".to_owned(),
+                vid: 0x057e,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Different pid -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4b".to_owned(),
+                vid: 0x054c,
+                pid: 0x2009,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Different usb_serial -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4c".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:aa:bb:cc:dd:01".to_owned()),
+                usb_serial: Some("99999999".to_owned()),
+            },
+            // Different hid_uniq -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-4d".to_owned(),
+                vid: 0x054c,
+                pid: 0x09cc,
+                bcd_device: None,
+                personality: ForeignPersonality::Ds4Compat,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: Some("02:ff:ee:dd:cc:99".to_owned()),
+                usb_serial: Some("11223344".to_owned()),
+            },
+            // Hidraw-less Switch Pro boot-probe -> kept
+            ForeignUsbDevice {
+                sysfs_name: "2-5".to_owned(),
+                vid: 0x057e,
+                pid: 0x2009,
+                bcd_device: Some("0020".to_owned()),
+                personality: ForeignPersonality::SwitchProBootProbe,
+                confidence: IdentityConfidence::CompatDeclaredPersonality,
+                matched_alias: None,
+                hid_uniq: None,
+                usb_serial: None,
+            },
+        ];
+        let kept = filter_unmatched_foreign_usb(&alt, &foreign);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept[0].sysfs_name, "2-3b");
+        assert_eq!(kept[1].sysfs_name, "2-4a");
+        assert_eq!(kept[2].sysfs_name, "2-4b");
+        assert_eq!(kept[3].sysfs_name, "2-4c");
+        assert_eq!(kept[4].sysfs_name, "2-4d");
+        assert_eq!(kept[5].sysfs_name, "2-5");
     }
 }

@@ -5,6 +5,22 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-28
+
+USB-C enumeration diagnostics, `doctor usb`, conditional wrong-mode hints, and split USB-C documentation.
+
+### Added
+- `supernova-core::usb_env` (`crates/supernova-core/src/usb_env.rs`): strictly read-only `sysfs` + `/lib/modules` probe (never opens `/dev/hidraw*` for foreign VID/PIDs), `ForeignPersonality::{SwitchProBootProbe, Ds4Compat, GenericX360Compat}`, `IdentityConfidence::{ConfirmedNative, MatchedFleet, CompatDeclaredPersonality}`, `ModuleState::{Loaded, Builtin, NotLoaded, Unknown}` (checking `modules.builtin` before `/sys/module/hid_nintendo` so built-in `=y` HID drivers are never misreported as `Loaded`), and multi-entry/multi-flag `usbcore.quirks` parser accepting optional `0x` hex prefixes.
+- CLI command `supernova-ctl doctor usb [--json]` (`crates/supernova-cli/src/doctor_cmd.rs`) reporting native `3537:*` devices, foreign USB candidates (`bcdDevice`, confidence, optional `HID_UNIQ` / fleet match), `UsbcEnv`, and copyable kernel cmdline remediation hints (explicitly avoiding `tmpfiles.d`).
+- `fleet list [--json]` fallback merging unmatched foreign USB devices discovered under `/sys/bus/usb/devices` even when `/dev/hidraw*` is absent, with optional `confidence`, `bcd_device`, and `sysfs_path` JSON fields (`filter_unmatched_foreign_usb`).
+- `read_usb_bcd_device()` in `crates/supernova-core/src/transport.rs` stopping at the first `idVendor && idProduct` ancestor boundary (with negative unit test against parent hub bleed-through).
+
+### Changed
+- Gated `057e:2009` foreign-mode detection strictly on `bcdDevice == "0020"` across `usb_env`, `ipc`, and `transport` so genuine Nintendo Switch Pro controllers (`0200`/`0210`) are ignored.
+- Replaced unconditional wrong-mode hints with `UsbcEnv`- and fleet-aware `format_wrong_mode_hint_with_context()` / `diagnose_disconnect_hint_with_env_at()` (`045e:028e` → `M + Home (3 s)`, `054c:09cc` → `usbcore.quirks=057e:2009:i` workaround or `View (-) + Menu (+) (2–3 s)`, `057e:2009` `bcdDevice=0020` → `hid_nintendo` / Steam Input lock-in note); `supernova-gui` passes live `probe_usbc_env()` only on disconnect.
+- Split `README.md` into **Linux Wired USB-C Mode Fallback (`057e:2009` -> `054c:09cc` -> `3537:100e`)** (2.4 GHz dongle OOTB, kernel cmdline persistence, `blacklist` vs `install /bin/true`, Switch Pro trade-off, Steam Input `60-steam-input.rules` note, rollback, and an OS-neutral `<details>` USB 2.0 §9.6.2 / §9.2.7 + USB-IF USBCV Chapter 9 report) and **USB-C Cable Quality & Firmware Updates** (brand-neutral guidance).
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.3.2`.
+
 ## [0.3.1] - 2026-12-27
 
 USB-C reliability fix, `read_usb_serial` boundary hardening, and wired autosuspend parity.

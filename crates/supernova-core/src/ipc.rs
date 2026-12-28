@@ -11,6 +11,10 @@ use crate::safety::{
     PID_DONGLE, PID_WIRED, VENDOR_ID, descriptor_matches_config_channel, is_allowed_usb_interface,
 };
 use crate::transport::{parse_hid_id, read_usb_interface_num};
+use crate::usb_env::{
+    DS4_PID, DS4_VID, ForeignPersonality, ModuleState, SWITCH_PRO_PID, SWITCH_PRO_VID, UsbcEnv,
+    X360_GENERIC_PID, X360_GENERIC_VID, classify_foreign_usb, probe_usbc_env,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -50,11 +54,6 @@ pub const FALLBACK_GUI_BINARY: &str = "/usr/bin/supernova-gui";
 const SYS_HIDRAW: &str = "/sys/class/hidraw";
 const SYS_USB_DEVICES: &str = "/sys/bus/usb/devices";
 const DEV_ROOT: &str = "/dev";
-
-const DS4_VID: u16 = 0x054c;
-const DS4_PID: u16 = 0x09cc;
-const SWITCH_PRO_VID: u16 = 0x057e;
-const SWITCH_PRO_PID: u16 = 0x2009;
 
 /// Returns the current process effective UID.
 #[must_use]
@@ -649,7 +648,10 @@ pub struct UsbPresence {
     pub has_wired: bool,
     pub has_dongle: bool,
     pub has_ds4: bool,
+    /// `057e:2009` with `bcdDevice == 0020` (genuine Nintendo Switch Pro controllers excluded).
     pub has_switch: bool,
+    /// `045e:028e` (generic Xbox 360 wired compatibility mode).
+    pub has_x360_generic: bool,
 }
 
 impl UsbPresence {
@@ -659,7 +661,8 @@ impl UsbPresence {
     }
 }
 
-/// Scans a sysfs USB device directory for Super Nova XInput, DS4, and Switch Pro VID/PIDs.
+/// Scans a sysfs USB device directory for Super Nova XInput, DS4, Switch Pro boot-probe
+/// (`bcdDevice == 0020` only), and generic Xbox 360 VID/PIDs.
 #[must_use]
 pub fn scan_usb_presence_at(usb_sysfs: &Path) -> UsbPresence {
     let mut found = UsbPresence::default();
@@ -684,34 +687,116 @@ pub fn scan_usb_presence_at(usb_sysfs: &Path) -> UsbPresence {
             found.has_wired = true;
         } else if vid == VENDOR_ID && pid == PID_DONGLE {
             found.has_dongle = true;
-        } else if vid == DS4_VID && pid == DS4_PID {
-            found.has_ds4 = true;
-        } else if vid == SWITCH_PRO_VID && pid == SWITCH_PRO_PID {
-            found.has_switch = true;
+        } else {
+            let bcd = fs::read_to_string(p.join("bcdDevice")).ok();
+            match classify_foreign_usb(vid, pid, bcd.as_deref()) {
+                Some(ForeignPersonality::Ds4Compat) => found.has_ds4 = true,
+                Some(ForeignPersonality::SwitchProBootProbe) => found.has_switch = true,
+                Some(ForeignPersonality::GenericX360Compat) => found.has_x360_generic = true,
+                None => {}
+            }
         }
     }
     found
 }
 
-/// Builds the canonical `(mode_hint, message)` pair when DS4/Switch Pro mode is detected.
+/// Builds the canonical `(mode_hint, message)` pair when a foreign personality is detected
+/// without assuming live kernel state.
 #[must_use]
 pub fn format_wrong_mode_hint(presence: UsbPresence) -> Option<(String, String)> {
-    if presence.has_supernova() || (!presence.has_ds4 && !presence.has_switch) {
+    format_wrong_mode_hint_with_context(presence, &UsbcEnv::unknown(), None)
+}
+
+/// Builds the canonical `(mode_hint, message)` pair conditioned on `UsbcEnv`.
+#[must_use]
+pub fn format_wrong_mode_hint_with_env(
+    presence: UsbPresence,
+    env: &UsbcEnv,
+) -> Option<(String, String)> {
+    format_wrong_mode_hint_with_context(presence, env, None)
+}
+
+/// Builds the canonical, conditional `(mode_hint, message)` pair using `UsbcEnv` and an
+/// optional matched `fleet.json` alias.
+#[must_use]
+pub fn format_wrong_mode_hint_with_context(
+    presence: UsbPresence,
+    env: &UsbcEnv,
+    matched_alias: Option<&str>,
+) -> Option<(String, String)> {
+    if presence.has_supernova()
+        || (!presence.has_ds4 && !presence.has_switch && !presence.has_x360_generic)
+    {
         return None;
     }
-    let mode_hint = if presence.has_ds4 && presence.has_switch {
-        format!(
-            "DS4 ({DS4_VID:04x}:{DS4_PID:04x}) / Switch Pro ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x})"
-        )
-    } else if presence.has_ds4 {
-        format!("DS4 ({DS4_VID:04x}:{DS4_PID:04x})")
-    } else {
-        format!("Switch Pro ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x})")
-    };
-    let message = format!(
-        "Detected {mode_hint} without Super Nova XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x}). Hold View (-) + Menu (+) for 2–3 s to switch back to XInput mode (re-enumerates USB; if it ignores the combo or logs error -71, use a thick shielded USB-C data cable or the 2.4 GHz dongle {VENDOR_ID:04x}:{PID_DONGLE:04x})."
-    );
-    Some((mode_hint, message))
+
+    let mut labels = Vec::with_capacity(3);
+    if presence.has_ds4 {
+        labels.push(format!("DS4 ({DS4_VID:04x}:{DS4_PID:04x})"));
+    }
+    if presence.has_switch {
+        labels.push(format!(
+            "Switch Pro ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x}, bcdDevice=0020)"
+        ));
+    }
+    if presence.has_x360_generic {
+        labels.push(format!(
+            "Generic Xbox 360 ({X360_GENERIC_VID:04x}:{X360_GENERIC_PID:04x})"
+        ));
+    }
+    let mode_hint = labels.join(" / ");
+
+    let mut parts = Vec::with_capacity(3);
+    if presence.has_x360_generic {
+        let prefix = matched_alias.map_or_else(
+            || {
+                "If this is your GameSir Super Nova in generic Xbox 360 mode (045e:028e):"
+                    .to_owned()
+            },
+            |alias| {
+                format!("Registered controller '{alias}' is in generic Xbox 360 mode (045e:028e):")
+            },
+        );
+        parts.push(format!(
+            "{prefix} hold M + Home (3 s) to switch back to GameSir composite mode ({VENDOR_ID:04x}:{PID_DONGLE:04x}/{PID_WIRED:04x})."
+        ));
+    }
+    if presence.has_ds4 {
+        let prefix = matched_alias.map_or_else(
+            || "If this is your GameSir Super Nova in DS4 mode (054c:09cc):".to_owned(),
+            |alias| format!("Registered controller '{alias}' is in DS4 mode (054c:09cc):"),
+        );
+        if env.quirk_057e_2009_i == Some(true) {
+            parts.push(format!(
+                "{prefix} hold View (-) + Menu (+) (2–3 s) to switch back to XInput ({VENDOR_ID:04x}:{PID_WIRED:04x}/{PID_DONGLE:04x})."
+            ));
+        } else {
+            parts.push(format!(
+                "{prefix} on Linux wired USB-C without usbcore.quirks=057e:2009:i, the controller falls back to DS4 during enumeration. Run `supernova-ctl doctor usb` (or see README.md) for the kernel cmdline workaround — the 2.4 GHz dongle ({VENDOR_ID:04x}:{PID_DONGLE:04x}) works out-of-the-box."
+            ));
+        }
+    }
+    if presence.has_switch {
+        let lock_reason = match env.hid_nintendo {
+            ModuleState::Loaded => {
+                "hid_nintendo is loaded and may lock boot-probe mode via Switch Pro handshake"
+            }
+            ModuleState::Builtin => {
+                "hid_nintendo is built into the kernel and may lock boot-probe mode via Switch Pro handshake"
+            }
+            ModuleState::NotLoaded => {
+                "hid_nintendo is not loaded — check userspace apps such as Steam Input (60-steam-input.rules grants uaccess on 057e:2009)"
+            }
+            ModuleState::Unknown => {
+                "hid_nintendo or userspace Steam Input may be sending a Switch Pro handshake"
+            }
+        };
+        parts.push(format!(
+            "Detected Switch Pro boot-probe ({SWITCH_PRO_VID:04x}:{SWITCH_PRO_PID:04x}, bcdDevice=0020): {lock_reason}. Run `supernova-ctl doctor usb` or see README.md."
+        ));
+    }
+
+    Some((mode_hint, parts.join(" ")))
 }
 
 fn probe_hidraw_access_nofollow(path: &Path) -> HidrawAccess {
@@ -729,10 +814,13 @@ fn probe_hidraw_access_nofollow(path: &Path) -> HidrawAccess {
 /// Diagnoses GameSir Super Nova device presence and permissions using live `/sys` + `/dev`.
 #[must_use]
 pub fn diagnose_device_access() -> DeviceAccessDiagnosis {
-    diagnose_device_access_at(
+    let env = probe_usbc_env();
+    diagnose_device_access_probe_with_env(
         Path::new(SYS_HIDRAW),
         Path::new(SYS_USB_DEVICES),
         Path::new(DEV_ROOT),
+        &env,
+        probe_hidraw_access_nofollow,
     )
 }
 
@@ -774,6 +862,24 @@ pub fn diagnose_device_access_probe(
     hidraw_sysfs: &Path,
     usb_sysfs: &Path,
     dev_root: &Path,
+    probe: impl Fn(&Path) -> HidrawAccess,
+) -> DeviceAccessDiagnosis {
+    diagnose_device_access_probe_with_env(
+        hidraw_sysfs,
+        usb_sysfs,
+        dev_root,
+        &UsbcEnv::unknown(),
+        probe,
+    )
+}
+
+/// Diagnoses device access using an injectable tri-state probe and explicit `UsbcEnv`.
+#[must_use]
+pub fn diagnose_device_access_probe_with_env(
+    hidraw_sysfs: &Path,
+    usb_sysfs: &Path,
+    dev_root: &Path,
+    env: &UsbcEnv,
     probe: impl Fn(&Path) -> HidrawAccess,
 ) -> DeviceAccessDiagnosis {
     let mut ready_paths = Vec::new();
@@ -864,7 +970,7 @@ pub fn diagnose_device_access_probe(
         };
     }
 
-    if let Some((mode_hint, message)) = format_wrong_mode_hint(presence) {
+    if let Some((mode_hint, message)) = format_wrong_mode_hint_with_env(presence, env) {
         return DeviceAccessDiagnosis {
             state: DeviceAccessState::WrongModeHint {
                 mode_hint,
@@ -1311,7 +1417,7 @@ mod tests {
         assert_eq!(d_none.state, DeviceAccessState::NotFound);
         assert!(d_none.hint.is_empty());
 
-        // DS4 present without Super Nova -> WrongModeHint.
+        // DS4 present without Super Nova -> WrongModeHint (conditional, points to doctor usb when quirk unknown/missing).
         let ds4 = usb_sys.join("1-2");
         fs::create_dir_all(&ds4).expect("mkdir ds4");
         fs::write(ds4.join("idVendor"), "054c\n").expect("vid");
@@ -1321,20 +1427,27 @@ mod tests {
             d_ds4.state,
             DeviceAccessState::WrongModeHint { .. }
         ));
-        assert!(d_ds4.hint.contains("DS4"));
+        assert!(d_ds4.hint.contains("If this is your GameSir Super Nova"));
+        assert!(d_ds4.hint.contains("usbcore.quirks=057e:2009:i"));
+        assert!(d_ds4.hint.contains("supernova-ctl doctor usb"));
         assert!(!d_ds4.hint.contains("Switch Pro"));
-        assert!(d_ds4.hint.contains("View (-) + Menu (+)"));
-        assert!(d_ds4.hint.contains("2–3 s"));
 
-        // Switch Pro present without Super Nova -> WrongModeHint.
+        // Switch Pro genuine revision (0200) must be IGNORED!
         fs::write(ds4.join("idVendor"), "057e\n").expect("vid");
         fs::write(ds4.join("idProduct"), "2009\n").expect("pid");
+        fs::write(ds4.join("bcdDevice"), "0200\n").expect("bcd");
+        let d_real_sw = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| false);
+        assert_eq!(d_real_sw.state, DeviceAccessState::NotFound);
+
+        // Switch Pro boot-probe (0020) without Super Nova -> WrongModeHint.
+        fs::write(ds4.join("bcdDevice"), "0020\n").expect("bcd");
         let d_sw = diagnose_device_access_with(&hid_sys, &usb_sys, &dev_root, |_| false);
         assert!(matches!(
             d_sw.state,
             DeviceAccessState::WrongModeHint { .. }
         ));
-        assert!(d_sw.hint.contains("Switch Pro"));
+        assert!(d_sw.hint.contains("Switch Pro boot-probe"));
+        assert!(d_sw.hint.contains("bcdDevice=0020"));
         assert!(!d_sw.hint.contains("DS4"));
 
         // Super Nova hidraw present, RW denied -> PermissionDenied ("udev rule needed").
@@ -1422,21 +1535,25 @@ mod tests {
         );
         assert!(!d_vanished.hint.contains("udev rule needed"));
 
-        // Direct unit test for scan_usb_presence_at and format_wrong_mode_hint (including decoys and both alt modes).
+        // Direct unit test for scan_usb_presence_at and format_wrong_mode_hint (including decoys, bcdDevice, and all alt modes).
         let usb_mix = dir.join("usb_mix");
         fs::create_dir_all(&usb_mix).expect("mkdir usb_mix");
-        for (name, vid, pid) in [
-            ("wired", "3537", "100e"),
-            ("dongle", "3537", "103e"),
-            ("ds4", "054c", "09cc"),
-            ("switch", "057e", "2009"),
-            ("decoy_vid", "1234", "100e"),
-            ("decoy_pid", "3537", "9999"),
+        for (name, vid, pid, bcd) in [
+            ("wired", "3537", "100e", None),
+            ("dongle", "3537", "103e", None),
+            ("ds4", "054c", "09cc", None),
+            ("switch", "057e", "2009", Some("0020")),
+            ("x360", "045e", "028e", None),
+            ("decoy_vid", "1234", "100e", None),
+            ("decoy_pid", "3537", "9999", None),
         ] {
             let p = usb_mix.join(name);
             fs::create_dir_all(&p).expect("mkdir dev");
             fs::write(p.join("idVendor"), format!("{vid}\n")).expect("vid");
             fs::write(p.join("idProduct"), format!("{pid}\n")).expect("pid");
+            if let Some(b) = bcd {
+                fs::write(p.join("bcdDevice"), format!("{b}\n")).expect("bcd");
+            }
         }
         let mixed = scan_usb_presence_at(&usb_mix);
         assert_eq!(
@@ -1446,25 +1563,33 @@ mod tests {
                 has_dongle: true,
                 has_ds4: true,
                 has_switch: true,
+                has_x360_generic: true,
             }
         );
         assert_eq!(format_wrong_mode_hint(mixed), None);
 
-        // Decoys alone must match nothing.
+        // Decoys and genuine Nintendo Switch Pro (0200/0210/missing bcdDevice) must match nothing.
         let usb_decoy = dir.join("usb_decoy");
         fs::create_dir_all(&usb_decoy).expect("mkdir usb_decoy");
-        for (name, vid, pid) in [
-            ("bad_vid_wired", "1234", "100e"),
-            ("bad_pid_sn", "3537", "9999"),
-            ("bad_vid_ds4", "1234", "09cc"),
-            ("bad_pid_ds4", "054c", "9999"),
-            ("bad_vid_sw", "1234", "2009"),
-            ("bad_pid_sw", "057e", "9999"),
+        for (name, vid, pid, bcd) in [
+            ("bad_vid_wired", "1234", "100e", None),
+            ("bad_pid_sn", "3537", "9999", None),
+            ("bad_vid_ds4", "1234", "09cc", None),
+            ("bad_pid_ds4", "054c", "9999", None),
+            ("bad_vid_sw", "1234", "2009", Some("0020")),
+            ("bad_pid_sw", "057e", "9999", Some("0020")),
+            ("real_sw_0200", "057e", "2009", Some("0200")),
+            ("real_sw_0210", "057e", "2009", Some("0210")),
+            ("sw_no_bcd", "057e", "2009", None),
+            ("bad_vid_x360", "1234", "028e", None),
         ] {
             let p = usb_decoy.join(name);
             fs::create_dir_all(&p).expect("mkdir decoy");
             fs::write(p.join("idVendor"), format!("{vid}\n")).expect("vid");
             fs::write(p.join("idProduct"), format!("{pid}\n")).expect("pid");
+            if let Some(b) = bcd {
+                fs::write(p.join("bcdDevice"), format!("{b}\n")).expect("bcd");
+            }
         }
         assert_eq!(scan_usb_presence_at(&usb_decoy), UsbPresence::default());
 
@@ -1476,42 +1601,85 @@ mod tests {
         fs::write(p_one.join("idProduct"), "100e\n").expect("pid");
         let only_wired = scan_usb_presence_at(&usb_one);
         assert!(only_wired.has_wired && !only_wired.has_dongle);
-        assert!(!only_wired.has_ds4 && !only_wired.has_switch);
+        assert!(!only_wired.has_ds4 && !only_wired.has_switch && !only_wired.has_x360_generic);
         fs::write(p_one.join("idProduct"), "103e\n").expect("pid");
         let only_dongle = scan_usb_presence_at(&usb_one);
         assert!(!only_dongle.has_wired && only_dongle.has_dongle);
-        assert!(!only_dongle.has_ds4 && !only_dongle.has_switch);
+        assert!(!only_dongle.has_ds4 && !only_dongle.has_switch && !only_dongle.has_x360_generic);
 
         let both_alt = UsbPresence {
             has_wired: false,
             has_dongle: false,
             has_ds4: true,
             has_switch: true,
+            has_x360_generic: false,
         };
         let (mode_both, msg_both) = format_wrong_mode_hint(both_alt).expect("both alt hint");
-        assert_eq!(mode_both, "DS4 (054c:09cc) / Switch Pro (057e:2009)");
-        assert!(msg_both.contains(&mode_both));
-        assert!(msg_both.contains("View (-) + Menu (+)"));
-        assert!(msg_both.contains("re-enumerates USB"));
-        assert!(msg_both.contains("error -71"));
-        assert!(msg_both.contains("shielded USB-C"));
+        assert_eq!(
+            mode_both,
+            "DS4 (054c:09cc) / Switch Pro (057e:2009, bcdDevice=0020)"
+        );
+        assert!(msg_both.contains("usbcore.quirks=057e:2009:i"));
+        assert!(msg_both.contains("supernova-ctl doctor usb"));
         assert!(msg_both.contains("3537:103e"));
 
         let ds4_only = UsbPresence {
             has_ds4: true,
             ..UsbPresence::default()
         };
-        let (mode_ds4, msg_ds4) = format_wrong_mode_hint(ds4_only).expect("ds4 hint");
+        let env_quirk_ok = UsbcEnv {
+            quirk_057e_2009_i: Some(true),
+            hid_nintendo: ModuleState::Loaded,
+            kernel_release: Some("7.0.0".to_owned()),
+        };
+        let (mode_ds4, msg_ds4_q) =
+            format_wrong_mode_hint_with_context(ds4_only, &env_quirk_ok, Some("Alpha"))
+                .expect("ds4 hint with quirk");
         assert_eq!(mode_ds4, "DS4 (054c:09cc)");
-        assert!(msg_ds4.contains(&mode_ds4));
+        assert!(msg_ds4_q.contains("Registered controller 'Alpha'"));
+        assert!(msg_ds4_q.contains("View (-) + Menu (+)"));
+        assert!(msg_ds4_q.contains("2–3 s"));
+
+        let (_, msg_ds4_no_q) =
+            format_wrong_mode_hint_with_env(ds4_only, &UsbcEnv::unknown()).expect("ds4 no quirk");
+        assert!(msg_ds4_no_q.contains("If this is your GameSir Super Nova"));
+        assert!(msg_ds4_no_q.contains("usbcore.quirks=057e:2009:i"));
+        assert!(!msg_ds4_no_q.contains("View (-) + Menu (+)"));
 
         let switch_only = UsbPresence {
             has_switch: true,
             ..UsbPresence::default()
         };
-        let (mode_sw, msg_sw) = format_wrong_mode_hint(switch_only).expect("switch hint");
-        assert_eq!(mode_sw, "Switch Pro (057e:2009)");
-        assert!(msg_sw.contains(&mode_sw));
+        for (st, needle) in [
+            (ModuleState::Loaded, "hid_nintendo is loaded"),
+            (ModuleState::Builtin, "built into the kernel"),
+            (ModuleState::NotLoaded, "Steam Input"),
+            (ModuleState::Unknown, "hid_nintendo or userspace"),
+        ] {
+            let env = UsbcEnv {
+                quirk_057e_2009_i: Some(true),
+                hid_nintendo: st,
+                kernel_release: None,
+            };
+            let (mode_sw, msg_sw) =
+                format_wrong_mode_hint_with_env(switch_only, &env).expect("switch hint");
+            assert_eq!(mode_sw, "Switch Pro (057e:2009, bcdDevice=0020)");
+            assert!(msg_sw.contains(needle), "missing {needle:?} in {msg_sw}");
+        }
+
+        let x360_only = UsbPresence {
+            has_x360_generic: true,
+            ..UsbPresence::default()
+        };
+        let (mode_x, msg_x) = format_wrong_mode_hint(x360_only).expect("x360 hint");
+        assert_eq!(mode_x, "Generic Xbox 360 (045e:028e)");
+        assert!(msg_x.contains("If this is your GameSir Super Nova"));
+        assert!(msg_x.contains("M + Home (3 s)"));
+        let (_, msg_x_matched) =
+            format_wrong_mode_hint_with_context(x360_only, &UsbcEnv::unknown(), Some("Beta"))
+                .expect("x360 matched");
+        assert!(msg_x_matched.contains("Registered controller 'Beta'"));
+        assert!(msg_x_matched.contains("M + Home (3 s)"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -61,12 +61,53 @@ Preview without hardware (or skip background tray autostart):
 ./target/release/supernova-gui --no-tray
 ```
 
-## USB-C Cable & Firmware Update Warning
+## Linux Wired USB-C Mode Fallback (`057e:2009` -> `054c:09cc` -> `3537:100e`)
 
-- **Cable sensitivity:** GameSir Super Nova controllers are sensitive to marginal USB-C cables — even the bundled cable can produce `error -71` / `EPROTO` on Linux (`xhci_hcd`) or `VID_0000` / `0xc0000011` enumeration errors on Windows.
-- **Firmware updates (critical):** before updating controller firmware in the official *GameSir Connect* app (Windows), use only a proven, stable, well-shielded USB data cable to avoid dropping the link mid-flash.
-- **Verified example & why it matters:** a thick, braided **Amazon Basics USB-A → USB-C USB 3.1 Gen1 (3 m, 15W)** cable passed full re-enumeration cleanly on both Linux and Windows. Shielding, thick `VBUS`/`GND` power conductors, and a snug USB-C plug are the deciding factors — because the controller enumerates as **USB Full-Speed (`12 Mbps`)**, any solid shielded USB 2.0 or 3.x data cable has plenty of bandwidth for full 1000 Hz input polling (do not confuse input polling with the `125 Hz` `0x0A/0x03` config/telemetry stream).
-- **Mode switching:** holding `View (-) + Menu (+)` for `2–3 s` forces a USB re-enumeration. If a wired cable drops or ignores the combo, try a better shielded cable or switch modes via the 2.4 GHz dongle (`3537:103e`).
+> **Zero-config alternative:** the **2.4 GHz dongle (`3537:103e`) works out-of-the-box** with no kernel command-line or `modprobe.d` changes. The steps below apply only if you want **wired USB-C** (`3537:100e`) to enumerate cleanly after switching back from the dongle or Switch mode.
+
+On wired USB-C plug-in, the GameSir Super Nova (`T4NPro`) initially enumerates as **`057e:2009`** (`bcdUSB=2.00`, `bcdDevice=0020`) for a ~1.05 s host auto-detection window before switching to **`3537:100e`** (XInput + `0xFFA0`). Two separate host interactions prevent that transition on Linux:
+
+1. **Kernel `DEVICE_QUALIFIER` probe (`057e:2009` -> `054c:09cc` fallback):** Linux requests `GET_DESCRIPTOR(DEVICE_QUALIFIER, 0x0600)` on `bcdUSB=2.00` devices. The controller's `057e:2009` boot-probe fails to return a clean `STALL`, stalls for ~5 s on retry, disconnects, and falls back to DS4 mode (`054c:09cc`). That is why `View (-) + Menu (+)` mode switching can appear unresponsive on wired USB-C even with a good cable.
+2. **Switch Pro handshake lock-in (`hid_nintendo` / Steam Input):** once `057e:2009` enumerates cleanly, `hid_nintendo` immediately sends Switch Pro handshake packets, locking the controller in `057e:2009`. Note that `60-steam-input.rules` also grants `uaccess` on `057e:2009`, so Steam Input / SDL HIDAPI may send a userspace handshake even when `hid_nintendo` is not loaded.
+
+Run the read-only diagnostics command first to inspect your current state:
+
+```bash
+supernova-ctl doctor usb
+```
+
+### Persistent Workaround (Two Steps)
+
+1. **Skip `DEVICE_QUALIFIER` for `057e:2009` on the kernel command line** (required because `usbcore` is built in on most Arch/EndeavourOS kernels; do **not** use `tmpfiles.d` to overwrite `/sys/module/usbcore/parameters/quirks`):
+   - **systemd-boot / dracut:** append `usbcore.quirks=057e:2009:i` to `/etc/kernel/cmdline` and run `sudo reinstall-kernels`.
+   - **GRUB:** append `usbcore.quirks=057e:2009:i` to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` and run `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
+   - *(Temporary runtime test only — check `cat /sys/module/usbcore/parameters/quirks` first so you preserve existing entries):* `echo '057e:2009:i' | sudo tee /sys/module/usbcore/parameters/quirks`.
+2. **Prevent `hid_nintendo` from auto-binding to `057e:2009`:**
+   - Create `/etc/modprobe.d/99-gamesir-no-nintendo.conf` with `blacklist hid_nintendo` (allows manual `sudo modprobe hid_nintendo` when needed) — or `install hid_nintendo /bin/true` if `udev` still triggers automatic loading on hotplug.
+   - **Trade-off for genuine Nintendo Switch Pro owners:** disabling `hid_nintendo` affects authentic Nintendo Switch Pro controllers (`bcdDevice` `0200`/`0210`) too. If you own both, prefer the 2.4 GHz dongle (`3537:103e`) for the Super Nova.
+   - **Steam Input note:** if Steam is running in the background during USB-C plug-in and `057e:2009` (`bcdDevice=0020`) remains locked even with `hid_nintendo` unloaded, Steam's `60-steam-input.rules` `uaccess` grant is likely completing the handshake from userspace. An optional guard can scope `057e:2009` permissions by `ATTRS{bcdDevice}!="0020"` or connect via the 2.4 GHz dongle.
+
+### Rollback
+
+```bash
+sudo rm -f /etc/modprobe.d/99-gamesir-no-nintendo.conf
+# Remove usbcore.quirks=057e:2009:i from your kernel command line and rebuild boot entries.
+```
+
+<details>
+<summary>Upstream firmware bug report (OS-neutral, USB 2.0 §9.6.2 / §9.2.7)</summary>
+
+- **Summary:** During initial wired USB enumeration, the device exposes `VID 0x057E / PID 0x2009` (`bcdUSB = 0x0200`, `bcdDevice = 0x0020`).
+- **Observed violation:** When the host issues `GET_DESCRIPTOR(DEVICE_QUALIFIER, wValue = 0x0600, wLength = 10)` per **USB 2.0 §9.6.2**, the endpoint fails with a bus transaction error instead of returning a Request Error (`STALL` handshake, **USB 2.0 §9.2.7**), and stops responding to retries for ~5.3 s before disconnecting and re-enumerating as `054C:09CC`. (By contrast, the `054C:09CC` personality responds with a clean `STALL` in ~0.2 ms.)
+- **Expected behavior:** Return a clean `STALL` on `GET_DESCRIPTOR(DEVICE_QUALIFIER)` when operating as a Full-Speed-only device (passing **USB-IF USBCV Chapter 9** tests), so the ~1.05 s host auto-detection window completes reliably.
+
+</details>
+
+## USB-C Cable Quality & Firmware Updates
+
+- **Real cable sensitivity:** marginal or unshielded USB-C cables and noisy front-panel hubs can cause genuine bus drops and `VID_0000` enumeration errors on wired connections — separate from the `057e:2009` firmware quirk above.
+- **Firmware updates (critical):** before updating controller firmware in the official *GameSir Connect* app, use a **short, well-shielded USB data cable connected directly to a rear motherboard port** to avoid dropping the link mid-flash.
+- **Bandwidth note:** the controller enumerates as **USB Full-Speed (`12 Mbps`)**, so any solid shielded USB 2.0 or 3.x data cable has ample bandwidth for full `1000 Hz` input polling (distinct from the `125 Hz` `0x0A/0x03` config/telemetry stream).
 
 ## Self-Update
 

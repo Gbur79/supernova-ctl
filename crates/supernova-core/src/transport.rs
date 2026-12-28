@@ -14,6 +14,9 @@ use crate::safety::{
     AllowedOpcode, PID_DONGLE, PID_WIRED, descriptor_matches_config_channel,
     is_allowed_usb_interface,
 };
+use crate::usb_env::{
+    DS4_PID, DS4_VID, SWITCH_PRO_PID, SWITCH_PRO_VID, is_supernova_switch_pro_bcd,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -22,10 +25,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SYS_HIDRAW: &str = "/sys/class/hidraw";
-const DS4_VID: u16 = 0x054c;
-const DS4_PID: u16 = 0x09cc;
-const SWITCH_PRO_VID: u16 = 0x057e;
-const SWITCH_PRO_PID: u16 = 0x2009;
 const PLACEHOLDER_HID_UNIQ: &str = "000000000001";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -172,6 +171,10 @@ fn probe_alt_mode_sysfs(sys_path: &Path) -> Option<AltModeDevice> {
     let kind = if vid == DS4_VID && pid == DS4_PID {
         AltModeKind::Ds4
     } else if vid == SWITCH_PRO_VID && pid == SWITCH_PRO_PID {
+        let bcd = read_usb_bcd_device(&device_link)?;
+        if !is_supernova_switch_pro_bcd(&bcd) {
+            return None;
+        }
         AltModeKind::SwitchPro
     } else {
         return None;
@@ -227,6 +230,24 @@ pub(crate) fn parse_uevent_field(uevent: &str, key: &str) -> Option<String> {
         {
             return Some(v.trim().to_owned());
         }
+    }
+    None
+}
+
+pub(crate) fn read_usb_bcd_device(device_dir: &Path) -> Option<String> {
+    let mut cur = Some(device_dir);
+    for _ in 0..4 {
+        let dir = cur?;
+        if let Ok(raw) = fs::read_to_string(dir.join("bcdDevice")) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if dir.join("idVendor").is_file() && dir.join("idProduct").is_file() {
+            return None;
+        }
+        cur = dir.parent();
     }
     None
 }
@@ -581,13 +602,26 @@ mod tests {
         )
         .expect("write");
         fs::write(dev_sw.join("serial"), "000000000001\n").expect("write");
+        fs::write(dev_sw.join("bcdDevice"), "0020\n").expect("write");
+
+        let dev_real_sw = root.join("dev_real_sw");
+        fs::create_dir_all(&dev_real_sw).expect("mkdir");
+        fs::write(
+            dev_real_sw.join("uevent"),
+            "HID_ID=0003:0000057E:00002009\n",
+        )
+        .expect("write");
+        fs::write(dev_real_sw.join("bcdDevice"), "0200\n").expect("write");
 
         let h1 = sys_hidraw.join("hidraw8");
         let h2 = sys_hidraw.join("hidraw9");
+        let h3 = sys_hidraw.join("hidraw10");
         fs::create_dir_all(&h1).expect("mkdir");
         fs::create_dir_all(&h2).expect("mkdir");
+        fs::create_dir_all(&h3).expect("mkdir");
         std::os::unix::fs::symlink(&dev_ds4, h1.join("device")).expect("symlink");
         std::os::unix::fs::symlink(&dev_sw, h2.join("device")).expect("symlink");
+        std::os::unix::fs::symlink(&dev_real_sw, h3.join("device")).expect("symlink");
 
         let found = discover_alt_mode_devices_at(&sys_hidraw);
         assert_eq!(found.len(), 2);
@@ -614,15 +648,18 @@ mod tests {
         let hid_dev = iface.join("0003:054C:09CC.0001");
         fs::create_dir_all(&hid_dev).expect("mkdir");
 
-        // Root hub exposes PCI address in `serial`.
+        // Root hub exposes PCI address in `serial` and its own `bcdDevice`.
         fs::write(root_hub.join("idVendor"), "1d6b\n").expect("write");
         fs::write(root_hub.join("idProduct"), "0002\n").expect("write");
         fs::write(root_hub.join("serial"), "0000:00:14.0\n").expect("write");
+        fs::write(root_hub.join("bcdDevice"), "0703\n").expect("write");
 
-        // USB device without `serial` (e.g. DS4 with iSerial=0) must return None.
+        // USB device without `serial`/`bcdDevice` (e.g. DS4 with iSerial=0) must return None
+        // and never walk up into the parent root hub.
         fs::write(usb_dev.join("idVendor"), "054c\n").expect("write");
         fs::write(usb_dev.join("idProduct"), "09cc\n").expect("write");
         assert_eq!(read_usb_serial(&hid_dev), None);
+        assert_eq!(read_usb_bcd_device(&hid_dev), None);
 
         // Whitespace-only `serial` on the USB device must also stop and return None.
         fs::write(usb_dev.join("serial"), "   \n").expect("write");
@@ -635,6 +672,9 @@ mod tests {
         // Partial marker (only `idVendor`) on a child directory must not stop the walk.
         fs::write(iface.join("idVendor"), "054c\n").expect("write");
         assert_eq!(read_usb_serial(&hid_dev).as_deref(), Some("11223344"));
+
+        fs::write(usb_dev.join("bcdDevice"), "0020\n").expect("write");
+        assert_eq!(read_usb_bcd_device(&hid_dev).as_deref(), Some("0020"));
 
         let _ = fs::remove_dir_all(&root);
     }

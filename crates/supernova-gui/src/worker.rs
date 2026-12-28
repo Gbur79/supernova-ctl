@@ -42,7 +42,7 @@ use supernova_core::transport::{
 use supernova_core::update::{check_for_updates, execute_update};
 
 use crate::state::{
-    EditableConfig, SharedLiveState, WorkerCmd, WorkerEvent, diagnose_disconnect_hint_at,
+    EditableConfig, SharedLiveState, WorkerCmd, WorkerEvent, diagnose_disconnect_hint_with_env_at,
 };
 
 const STREAM_POLL_TIMEOUT: Duration = Duration::from_millis(16);
@@ -611,7 +611,9 @@ impl WorkerRunner {
         self.allow_unverified_fw = false;
         self.release_transport();
         self.update_status_snapshot(clear_status_disconnected);
-        let hint = diagnose_disconnect_hint_at(Path::new("/sys/bus/usb/devices"), &reason);
+        let env = supernova_core::usb_env::probe_usbc_env();
+        let hint =
+            diagnose_disconnect_hint_with_env_at(Path::new("/sys/bus/usb/devices"), &env, &reason);
         self.emit(WorkerEvent::Disconnected { reason, hint });
     }
 

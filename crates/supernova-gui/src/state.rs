@@ -655,8 +655,23 @@ pub struct BackupEntry {
 }
 
 /// Passive sysfs USB scanner producing actionable disconnect hints without opening any HID fd.
+#[cfg(test)]
 #[must_use]
 pub fn diagnose_disconnect_hint_at(sysfs_root: &std::path::Path, err_text: &str) -> String {
+    diagnose_disconnect_hint_with_env_at(
+        sysfs_root,
+        &supernova_core::usb_env::UsbcEnv::unknown(),
+        err_text,
+    )
+}
+
+/// Passive sysfs USB scanner producing conditional disconnect hints using `UsbcEnv`.
+#[must_use]
+pub fn diagnose_disconnect_hint_with_env_at(
+    sysfs_root: &std::path::Path,
+    env: &supernova_core::usb_env::UsbcEnv,
+    err_text: &str,
+) -> String {
     let presence = supernova_core::ipc::scan_usb_presence_at(sysfs_root);
 
     let err_lc = err_text.to_ascii_lowercase();
@@ -665,7 +680,8 @@ pub fn diagnose_disconnect_hint_at(sysfs_root: &std::path::Path, err_text: &str)
         || err_lc.contains("no reply")
         || err_lc.contains("resource temporarily unavailable");
 
-    if let Some((_, message)) = supernova_core::ipc::format_wrong_mode_hint(presence) {
+    if let Some((_, message)) = supernova_core::ipc::format_wrong_mode_hint_with_env(presence, env)
+    {
         return message;
     }
 
@@ -980,13 +996,33 @@ mod tests {
         fs::create_dir_all(&d1).expect("mkdir");
         fs::write(d1.join("idVendor"), "054c\n").expect("vid");
         fs::write(d1.join("idProduct"), "09cc\n").expect("pid");
+        // DS4 without quirk points to usbcore.quirks; with quirk points to View (-) + Menu (+).
         let hint_ds4 = diagnose_disconnect_hint_at(&base, "no device");
-        assert!(hint_ds4.contains("View (-) + Menu (+)"));
+        assert!(hint_ds4.contains("usbcore.quirks=057e:2009:i"));
+        let env_q = supernova_core::usb_env::UsbcEnv {
+            quirk_057e_2009_i: Some(true),
+            hid_nintendo: supernova_core::usb_env::ModuleState::NotLoaded,
+            kernel_release: None,
+        };
+        let hint_ds4_q = diagnose_disconnect_hint_with_env_at(&base, &env_q, "no device");
+        assert!(hint_ds4_q.contains("View (-) + Menu (+)"));
 
+        // Genuine Nintendo Switch Pro (0200) must be ignored.
         fs::write(d1.join("idVendor"), "057e\n").expect("vid");
         fs::write(d1.join("idProduct"), "2009\n").expect("pid");
+        fs::write(d1.join("bcdDevice"), "0200\n").expect("bcd");
+        assert!(diagnose_disconnect_hint_at(&base, "no device").is_empty());
+
+        // Super Nova boot-probe (0020) triggers Switch Pro boot-probe hint.
+        fs::write(d1.join("bcdDevice"), "0020\n").expect("bcd");
         let hint_sw = diagnose_disconnect_hint_at(&base, "no device");
-        assert!(hint_sw.contains("Switch Pro"));
+        assert!(hint_sw.contains("Switch Pro boot-probe"));
+
+        // Generic Xbox 360 (045e:028e) triggers M + Home (3 s) hint.
+        fs::write(d1.join("idVendor"), "045e\n").expect("vid");
+        fs::write(d1.join("idProduct"), "028e\n").expect("pid");
+        let hint_x360 = diagnose_disconnect_hint_at(&base, "no device");
+        assert!(hint_x360.contains("M + Home (3 s)"));
 
         fs::write(d1.join("idVendor"), "3537\n").expect("vid");
         fs::write(d1.join("idProduct"), "103e\n").expect("pid");
