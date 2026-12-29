@@ -14,7 +14,7 @@ optdepends=(
     'systemd: udev uaccess non-root hidraw permissions'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('0c2812c18dcb7da8a236d77cbe800aac3e47a934ee216138b3ccdc5955e2f4a2')
+sha256sums=('95f5b035cb1f4412f503601bbf2c9ceda3c50d77f6df41212833077705f580c1')
 
 prepare() {
     cd "$pkgname-$pkgver"
