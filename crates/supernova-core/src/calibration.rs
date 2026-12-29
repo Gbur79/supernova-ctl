@@ -1049,11 +1049,31 @@ fn poll_evdev_window(
     duration: Duration,
     decoder: &mut StickEventDecoder,
     tick_interval: Option<Duration>,
+    on_event: impl FnMut(Option<StickBatchUpdate>, Option<u64>),
+) -> Option<String> {
+    poll_evdev_window_with_resync(
+        file,
+        duration,
+        decoder,
+        tick_interval,
+        on_event,
+        resync_axes_from_absinfo,
+    )
+}
+
+fn poll_evdev_window_with_resync(
+    file: &mut File,
+    duration: Duration,
+    decoder: &mut StickEventDecoder,
+    tick_interval: Option<Duration>,
     mut on_event: impl FnMut(Option<StickBatchUpdate>, Option<u64>),
+    mut resync: impl FnMut(&File, &mut StickEventDecoder) -> io::Result<()>,
 ) -> Option<String> {
     let start = Instant::now();
-    let deadline = start + duration;
-    let mut next_tick = tick_interval.map(|step| start + step);
+    let Some(deadline) = start.checked_add(duration) else {
+        return Some("calibration duration overflowed monotonic clock".to_owned());
+    };
+    let mut next_tick = tick_interval.and_then(|step| start.checked_add(step));
     let mut raw_buf = [0_u8; READ_BATCH_EVENTS * INPUT_EVENT_SIZE];
 
     loop {
@@ -1068,7 +1088,7 @@ fn poll_evdev_window(
             && now >= due
         {
             on_event(None, Some(now.saturating_duration_since(start).as_secs()));
-            next_tick = Some(now + step);
+            next_tick = now.checked_add(step);
         }
         let rem = deadline.saturating_duration_since(now);
         let wait = tick_interval.map_or(rem, |step| rem.min(step));
@@ -1095,7 +1115,7 @@ fn poll_evdev_window(
         if (pfd.revents & libc::POLLIN) == 0 {
             continue;
         }
-        loop {
+        'read_loop: loop {
             match file.read(&mut raw_buf) {
                 Ok(0) => return Some("input device reached EOF".to_owned()),
                 Ok(n) => {
@@ -1106,11 +1126,19 @@ fn poll_evdev_window(
                             if let Some(update) = decoder.record_event(type_, code, value) {
                                 on_event(Some(update), None);
                             } else if was_discarding && !decoder.is_discarding_dropped_batch() {
-                                if let Err(err) = resync_axes_from_absinfo(file, decoder) {
+                                // Drain queued stale events and discard the rest of `raw_buf` BEFORE
+                                // snapshotting kernel `absinfo`, preventing mixed-timestamp (X_old, Y_new) pairs.
+                                if let Err(err) = drain_pending_evdev(file) {
+                                    return Some(format!(
+                                        "evdev drain after SYN_DROPPED failed: {err}"
+                                    ));
+                                }
+                                if let Err(err) = resync(file, decoder) {
                                     return Some(format!(
                                         "EVIOCGABS resync after SYN_DROPPED failed: {err}"
                                     ));
                                 }
+                                break 'read_loop;
                             }
                         }
                     }
@@ -1767,6 +1795,90 @@ mod tests {
         assert_eq!(
             summarize_calibration_status(&[ok, no_samp]),
             CalibrationStatus::InsufficientCoverage
+        );
+    }
+
+    #[test]
+    fn poll_evdev_window_discards_stale_tail_drains_and_resyncs_after_syn_dropped() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        fn enc(type_: u16, code: u16, value: i32) -> Vec<u8> {
+            let mut buf = vec![0_u8; INPUT_EVENT_SIZE];
+            let t_off = INPUT_EVENT_SIZE - 8;
+            buf[t_off..t_off + 2].copy_from_slice(&type_.to_ne_bytes());
+            buf[t_off + 2..t_off + 4].copy_from_slice(&code.to_ne_bytes());
+            buf[t_off + 4..t_off + 8].copy_from_slice(&value.to_ne_bytes());
+            buf
+        }
+
+        let r = AxisRange {
+            min: -100,
+            max: 100,
+            flat: 0,
+            fuzz: 0,
+        };
+        let mut decoder = StickEventDecoder::new(Some((r, r, 0, 0)), None);
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut file = File::from(OwnedFd::from(rx));
+
+        // First read chunk mixes SYN_DROPPED, closing SYN_REPORT, and a stale trailing EV_ABS/SYN_REPORT.
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&enc(EV_ABS, ABS_X, 100));
+        burst.extend_from_slice(&enc(EV_SYN, SYN_DROPPED, 0));
+        burst.extend_from_slice(&enc(EV_ABS, ABS_X, 99));
+        burst.extend_from_slice(&enc(EV_SYN, SYN_REPORT, 0));
+        burst.extend_from_slice(&enc(EV_ABS, ABS_X, -99));
+        burst.extend_from_slice(&enc(EV_SYN, SYN_REPORT, 0));
+        // Overflow past one `raw_buf` batch (`READ_BATCH_EVENTS`) so stale events remain queued
+        // in the socket and `drain_pending_evdev` is genuinely exercised before `resync`.
+        for _ in 0..crate::latency::READ_BATCH_EVENTS {
+            burst.extend_from_slice(&enc(EV_ABS, ABS_X, -99));
+            burst.extend_from_slice(&enc(EV_SYN, SYN_REPORT, 0));
+        }
+        tx.write_all(&burst).unwrap();
+
+        let mut updates = Vec::new();
+        let mut resync_calls = 0usize;
+        let tx_cell = std::cell::RefCell::new(Some(tx));
+        let err = poll_evdev_window_with_resync(
+            &mut file,
+            Duration::from_millis(200),
+            &mut decoder,
+            None,
+            |upd, _tick| {
+                if let Some(u) = upd {
+                    updates.push(u);
+                    // Close peer after receiving the clean post-resync batch for deterministic EOF exit.
+                    drop(tx_cell.borrow_mut().take());
+                }
+            },
+            |f, dec| {
+                resync_calls += 1;
+                // Queue must already be drained to WouldBlock before resync snapshots absinfo.
+                let mut probe = [0_u8; 8];
+                let drain_check = (&*f).read(&mut probe);
+                assert!(matches!(drain_check, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+                dec.resync_axes(Some((20, 0)), None);
+                // Emit one clean post-resync single-axis update while keeping the peer open.
+                if let Some(w) = tx_cell.borrow_mut().as_mut() {
+                    let mut post = Vec::new();
+                    post.extend_from_slice(&enc(EV_ABS, ABS_Y, 40));
+                    post.extend_from_slice(&enc(EV_SYN, SYN_REPORT, 0));
+                    w.write_all(&post).unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(resync_calls, 1);
+        assert_eq!(decoder.dropped_batches, 1);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].left, Some((0.2, 0.4)));
+        assert!(
+            err.as_deref()
+                .is_some_and(|s| s.contains("EOF") || s.contains("disconnected"))
         );
     }
 }

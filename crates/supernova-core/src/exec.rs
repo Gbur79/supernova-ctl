@@ -92,17 +92,42 @@ fn resolve_allowed_bin(program: &str) -> Result<&'static str, ExecError> {
         .ok_or_else(|| ExecError::DisallowedProgram(program.to_owned()))
 }
 
+const MAX_READ_EINTR_RETRIES: usize = 64;
+
 fn read_capped<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
     let cap = u64::try_from(limit).unwrap_or(u64::MAX);
     let mut buf = Vec::with_capacity(limit.min(8192));
     let mut truncated = false;
     let _ = (&mut reader).take(cap).read_to_end(&mut buf);
     let mut probe = [0u8; 1];
-    if matches!(reader.read(&mut probe), Ok(n) if n > 0) {
+    let mut eintr = 0usize;
+    let has_more = loop {
+        match reader.read(&mut probe) {
+            Ok(n) => break n > 0,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && eintr < MAX_READ_EINTR_RETRIES => {
+                eintr = eintr.saturating_add(1);
+            }
+            Err(_) => break false,
+        }
+    };
+    if has_more {
         truncated = true;
         // Drain remaining bytes so the child never stalls on SIGPIPE/EPIPE before timeout.
         let mut sink = [0u8; 4096];
-        while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        let mut sink_eintr = 0usize;
+        loop {
+            match reader.read(&mut sink) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && sink_eintr < MAX_READ_EINTR_RETRIES =>
+                {
+                    sink_eintr = sink_eintr.saturating_add(1);
+                }
+                Err(_) => break,
+            }
+        }
     }
     (buf, truncated)
 }
@@ -194,12 +219,12 @@ fn spawn_and_collect(
         stderr_pipe.map_or_else(|| (Vec::new(), false), |r| read_capped(r, max_err))
     });
 
-    let deadline = Instant::now() + opts.timeout;
+    let deadline = Instant::now().checked_add(opts.timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = out_handle.join();
@@ -319,5 +344,211 @@ mod tests {
             .to_string()
             .contains("8s")
         );
+    }
+
+    #[test]
+    fn read_capped_retries_interrupted_on_probe_and_sink() {
+        struct FlakyReader {
+            data: Vec<u8>,
+            pos: usize,
+            probe_eintr_left: usize,
+            sink_eintr_left: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos == 4 && self.probe_eintr_left > 0 {
+                    self.probe_eintr_left -= 1;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                if self.pos > 4 && self.sink_eintr_left > 0 {
+                    self.sink_eintr_left -= 1;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let rem = self.data.len().saturating_sub(self.pos);
+                let n = rem.min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let mut reader = FlakyReader {
+            data: b"abcdefghij".to_vec(),
+            pos: 0,
+            probe_eintr_left: 2,
+            sink_eintr_left: 1,
+        };
+        let (buf, trunc) = read_capped(&mut reader, 4);
+        assert_eq!(buf, b"abcd");
+        assert!(trunc);
+        assert_eq!(reader.pos, 10);
+        assert_eq!(reader.probe_eintr_left, 0);
+        assert_eq!(reader.sink_eintr_left, 0);
+
+        struct ErrOnRead {
+            prefix: &'static [u8],
+            pos: usize,
+            err_kind: io::ErrorKind,
+            err_after_extra: usize,
+        }
+        impl Read for ErrOnRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos < self.prefix.len() {
+                    let n = (self.prefix.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                if self.err_after_extra > 0 {
+                    self.err_after_extra -= 1;
+                    buf[0] = b'x';
+                    return Ok(1);
+                }
+                Err(io::Error::from(self.err_kind))
+            }
+        }
+        let (pbuf, ptrunc) = read_capped(
+            ErrOnRead {
+                prefix: b"abcd",
+                pos: 0,
+                err_kind: io::ErrorKind::BrokenPipe,
+                err_after_extra: 0,
+            },
+            4,
+        );
+        assert_eq!(pbuf, b"abcd");
+        assert!(!ptrunc);
+
+        let mut sink_calls = 0usize;
+        struct CountErrAfterProbe<'a> {
+            pos: usize,
+            calls_after_probe: &'a mut usize,
+        }
+        impl Read for CountErrAfterProbe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos < 4 {
+                    let n = (4 - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&b"abcd"[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                if self.pos == 4 {
+                    self.pos += 1;
+                    buf[0] = b'x';
+                    return Ok(1);
+                }
+                *self.calls_after_probe += 1;
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+        let (sbuf, strunc) = read_capped(
+            CountErrAfterProbe {
+                pos: 0,
+                calls_after_probe: &mut sink_calls,
+            },
+            4,
+        );
+        assert_eq!(sbuf, b"abcd");
+        assert!(strunc);
+        assert_eq!(sink_calls, 1);
+
+        // Bound EINTR storms on both probe and sink (exact MAX_READ_EINTR_RETRIES + 1 reads).
+        struct EintrStorm<'a> {
+            pos: usize,
+            emit_extra: bool,
+            eintr_calls: &'a mut usize,
+        }
+        impl Read for EintrStorm<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos < 4 {
+                    let n = (4 - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&b"abcd"[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                if self.emit_extra {
+                    self.emit_extra = false;
+                    buf[0] = b'x';
+                    return Ok(1);
+                }
+                *self.eintr_calls += 1;
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+        }
+        let mut probe_storm_calls = 0usize;
+        let (psbuf, pstrunc) = read_capped(
+            EintrStorm {
+                pos: 0,
+                emit_extra: false,
+                eintr_calls: &mut probe_storm_calls,
+            },
+            4,
+        );
+        assert_eq!(psbuf, b"abcd");
+        assert!(!pstrunc);
+        assert_eq!(probe_storm_calls, MAX_READ_EINTR_RETRIES + 1);
+
+        let mut sink_storm_calls = 0usize;
+        let (ssbuf, sstrunc) = read_capped(
+            EintrStorm {
+                pos: 0,
+                emit_extra: true,
+                eintr_calls: &mut sink_storm_calls,
+            },
+            4,
+        );
+        assert_eq!(ssbuf, b"abcd");
+        assert!(sstrunc);
+        assert_eq!(sink_storm_calls, MAX_READ_EINTR_RETRIES + 1);
+    }
+
+    #[test]
+    fn run_verified_binary_smoke_enforces_timeout_and_drains_large_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("supernova-exec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let script = dir.join("helper.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = \"sleep\" ]; then\n  exec sleep 2\nfi\nhead -c 131072 /dev/zero | tr '\\0' 'o'\nhead -c 131072 /dev/zero | tr '\\0' 'e' >&2\n",
+        )
+        .expect("write helper script");
+        let mut perms = std::fs::metadata(&script)
+            .expect("stat helper script")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod helper script");
+
+        let timeout_err = run_verified_binary_smoke(
+            &script,
+            "sleep",
+            ExecOpts {
+                timeout: Duration::from_millis(80),
+                max_stdout_bytes: 1024,
+                max_stderr_bytes: 1024,
+            },
+        )
+        .expect_err("long-running process must time out");
+        assert!(matches!(timeout_err, ExecError::Timeout { .. }));
+
+        let large = run_verified_binary_smoke(
+            &script,
+            "pipes",
+            ExecOpts {
+                timeout: Duration::from_secs(5),
+                max_stdout_bytes: 4096,
+                max_stderr_bytes: 2048,
+            },
+        )
+        .expect("large stdout/stderr pipes must drain without deadlocking");
+        assert!(large.status.success());
+        assert_eq!(large.stdout.len(), 4096);
+        assert_eq!(large.stderr.len(), 2048);
+        assert!(large.stdout_truncated);
+        assert!(large.stderr_truncated);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

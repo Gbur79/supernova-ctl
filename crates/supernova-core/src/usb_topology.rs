@@ -17,10 +17,10 @@ use crate::usb_env::{
     current_kernel_release, match_foreign_fleet_alias, probe_usbc_env_at, read_trimmed_file,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SYS_USB_DEVICES: &str = "/sys/bus/usb/devices";
 const SYS_HIDRAW: &str = "/sys/class/hidraw";
@@ -211,42 +211,63 @@ fn is_exact_mac_token(token: &str) -> bool {
     count == 6
 }
 
-fn emit_masked_token(out: &mut String, tok: &str) {
-    let lead = tok.bytes().take_while(|b| *b == b':' || *b == b'-').count();
-    let tail = tok[lead..]
-        .bytes()
-        .rev()
-        .take_while(|b| *b == b':' || *b == b'-')
-        .count();
-    let core_end = tok.len() - tail;
-    let core = &tok[lead..core_end];
-    if is_exact_mac_token(core) {
-        out.push_str(&tok[..lead]);
-        out.push_str(REDACTED_MAC);
-        out.push_str(&tok[core_end..]);
-    } else {
-        out.push_str(tok);
+fn mac_end_at(input: &str, start: usize) -> Option<usize> {
+    let end = start.checked_add(17)?;
+    let core = input.get(start..end)?;
+    if !is_exact_mac_token(core) {
+        return None;
     }
+    let bytes = input.as_bytes();
+    let sep = *bytes.get(start + 2)?;
+    if let Some(&next) = bytes.get(end) {
+        if next.is_ascii_hexdigit() {
+            return None;
+        }
+        if next == sep && bytes.get(end + 1).is_some_and(u8::is_ascii_hexdigit) {
+            return None;
+        }
+    }
+    if start > 0 {
+        let prev = *bytes.get(start - 1)?;
+        if prev.is_ascii_hexdigit() {
+            return None;
+        }
+        if prev == sep {
+            let before_sep = bytes.get(..start - 1)?;
+            let run_len = before_sep
+                .iter()
+                .rev()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count();
+            if run_len > 0
+                && before_sep
+                    .get(before_sep.len() - run_len..)
+                    .is_some_and(|prefix| prefix.iter().all(u8::is_ascii_hexdigit))
+            {
+                return None;
+            }
+        }
+    }
+    Some(end)
 }
 
 fn mask_mac_addresses(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut token_start: Option<usize> = None;
+    let mut skip_until = 0usize;
     for (idx, ch) in input.char_indices() {
-        let in_token = ch.is_ascii_hexdigit() || ch == ':' || ch == '-';
-        match (token_start, in_token) {
-            (None, true) => token_start = Some(idx),
-            (Some(start), false) => {
-                emit_masked_token(&mut out, &input[start..idx]);
-                out.push(ch);
-                token_start = None;
-            }
-            (None, false) => out.push(ch),
-            (Some(_), true) => {}
+        if idx < skip_until {
+            continue;
         }
-    }
-    if let Some(start) = token_start {
-        emit_masked_token(&mut out, &input[start..]);
+        if let Some(end) = ch
+            .is_ascii_hexdigit()
+            .then(|| mac_end_at(input, idx))
+            .flatten()
+        {
+            out.push_str(REDACTED_MAC);
+            skip_until = end;
+            continue;
+        }
+        out.push(ch);
     }
     out
 }
@@ -265,10 +286,17 @@ fn mask_serial_field(input: &str) -> String {
             .count();
         out.push_str(&after[..ws_len]);
         let value = &after[ws_len..];
-        let val_len = value
+        let raw_len = value
             .bytes()
-            .take_while(|b| !b.is_ascii_whitespace() && *b != b',' && *b != b';')
+            .take_while(|b| *b != b',' && *b != b';' && *b != b'\r' && *b != b'\n')
             .count();
+        let trailing_ws = value.get(..raw_len).map_or(0, |s| {
+            s.bytes()
+                .rev()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count()
+        });
+        let val_len = raw_len.saturating_sub(trailing_ws);
         if val_len > 0 {
             out.push_str(REDACTED_TOKEN);
             rest = &value[val_len..];
@@ -377,31 +405,16 @@ fn collect_hidraw_and_descriptor(
     collect_input_events_under(&hid_dev_dir.join("input"), input_events);
 }
 
-fn inspect_device_interfaces(
-    usb_sysfs: &Path,
-    port_path: &str,
-) -> (bool, Vec<String>, Vec<String>) {
-    let prefix = format!("{port_path}:");
+fn inspect_device_interfaces(iface_paths: &[PathBuf]) -> (bool, Vec<String>, Vec<String>) {
     let mut has_ffa0 = false;
     let mut hidraw_nodes = BTreeSet::new();
     let mut input_events = BTreeSet::new();
 
-    let Ok(entries) = fs::read_dir(usb_sysfs) else {
-        return (false, Vec::new(), Vec::new());
-    };
-    for entry in entries.flatten() {
-        let iface_name_os = entry.file_name();
-        let Some(iface_name) = iface_name_os.to_str() else {
-            continue;
-        };
-        if !iface_name.starts_with(&prefix) {
-            continue;
-        }
-        let iface_path = entry.path();
+    for iface_path in iface_paths {
         // Direct input subtree covers `xpad` (`045e:028e`) without `0003:*`.
         collect_input_events_under(&iface_path.join("input"), &mut input_events);
         // `usbhid` subtree covers `3537:*`, `054c:09cc`, and `057e:2009`.
-        let Ok(children) = fs::read_dir(&iface_path) else {
+        let Ok(children) = fs::read_dir(iface_path) else {
             continue;
         };
         for child in children.flatten() {
@@ -443,14 +456,25 @@ pub fn scan_sysfs_at(
     let Ok(entries) = fs::read_dir(usb_sysfs) else {
         return out;
     };
+    // Single-pass directory read: partition USB device nodes and `<port>:*` interfaces together.
+    let mut device_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut iface_by_port: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        let Some(port_path) = p.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if port_path.contains(':') || port_path.starts_with("usb") {
+        if let Some((port, _iface)) = name.split_once(':') {
+            iface_by_port.entry(port.to_owned()).or_default().push(p);
             continue;
         }
+        if name.starts_with("usb") {
+            continue;
+        }
+        device_entries.push((name.to_owned(), p));
+    }
+
+    for (port_path, p) in device_entries {
         let Some(vid_raw) = read_trimmed_file(&p.join("idVendor")) else {
             continue;
         };
@@ -491,7 +515,10 @@ pub fn scan_sysfs_at(
             IdentityConfidence::CompatDeclaredPersonality
         };
         let (has_ffa0_config, hidraw_nodes, input_events) =
-            inspect_device_interfaces(usb_sysfs, &port_path);
+            iface_by_port.get(&port_path).map_or_else(
+                || (false, Vec::new(), Vec::new()),
+                |ifaces| inspect_device_interfaces(ifaces),
+            );
 
         out.push(UsbTopologyDevice {
             port_path,
@@ -533,6 +560,14 @@ fn match_port_prefix(line: &str, port_prefixes: &[String]) -> Option<String> {
 
 fn line_has_usb_error_keyword(line_lower: &str) -> bool {
     LOG_ERROR_KEYWORDS.iter().any(|kw| line_lower.contains(kw))
+}
+
+fn trim_truncated_trailing_line(raw: &str, truncated: bool) -> &str {
+    if !truncated {
+        return raw;
+    }
+    raw.rfind('\n')
+        .map_or("", |idx| raw.get(..=idx).unwrap_or(""))
 }
 
 /// Filters `journalctl -k --output=short-monotonic` output to matched USB port prefixes
@@ -645,7 +680,8 @@ pub fn collect_usb_kernel_logs(port_prefixes: &[String], redact: bool) -> UsbKer
                 }
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let entries = parse_usb_kernel_log(&stdout, port_prefixes, redact);
+            let parse_input = trim_truncated_trailing_line(&stdout, out.stdout_truncated);
+            let entries = parse_usb_kernel_log(parse_input, port_prefixes, redact);
             let note = out.stdout_truncated.then(|| {
                 "journalctl output exceeded 256 KiB cap and was truncated before parsing."
                     .to_owned()
@@ -1041,6 +1077,22 @@ mod tests {
             "usb 0003:054C:09CC.0002 aa:bb:cc:dd:ee:ff:00"
         );
         assert_eq!(redact_sensitive_text("SerialNumber: "), "SerialNumber: ");
+        assert_eq!(
+            redact_sensitive_text("usb 2-3: SerialNumber: SN 1234"),
+            "usb 2-3: SerialNumber: <REDACTED>"
+        );
+        assert_eq!(
+            redact_sensitive_text("usb 2-3: SerialNumber: SN 1234  "),
+            "usb 2-3: SerialNumber: <REDACTED>  "
+        );
+        assert_eq!(
+            redact_sensitive_text("SerialNumber: AB 12; ok"),
+            "SerialNumber: <REDACTED>; ok"
+        );
+        assert_eq!(
+            redact_sensitive_text("SerialNumber:   , ok"),
+            "SerialNumber:   , ok"
+        );
         assert_eq!(redact_sensitive_text("aa:bb:cc:dd:ee:ff"), "<REDACTED_MAC>");
         assert_eq!(
             redact_sensitive_text("aa:bb:cc:dd:ee:gg"),
@@ -1056,12 +1108,54 @@ mod tests {
         );
         // Delimiter-adjacent MACs (trailing colon / leading colon / hyphens).
         assert_eq!(
+            redact_sensitive_text(":aa:bb:cc:dd:ee:ff"),
+            ":<REDACTED_MAC>"
+        );
+        assert_eq!(
             redact_sensitive_text("addr:aa:bb:cc:dd:ee:ff:"),
             "addr:<REDACTED_MAC>:"
         );
         assert_eq!(
             redact_sensitive_text("bt-aa:bb:cc:dd:ee:ff-"),
             "bt-<REDACTED_MAC>-"
+        );
+        // Hex-ending non-hex prefixes must NOT swallow and expose the following MAC.
+        assert_eq!(
+            redact_sensitive_text("mac:aa:bb:cc:dd:ee:ff"),
+            "mac:<REDACTED_MAC>"
+        );
+        assert_eq!(
+            redact_sensitive_text("mac-aa-bb-cc-dd-ee-ff"),
+            "mac-<REDACTED_MAC>"
+        );
+        assert_eq!(
+            redact_sensitive_text("id:aa:bb:cc:dd:ee:ff"),
+            "id:<REDACTED_MAC>"
+        );
+        assert_eq!(
+            redact_sensitive_text("device-aa:bb:cc:dd:ee:ff"),
+            "device-<REDACTED_MAC>"
+        );
+        assert_eq!(
+            redact_sensitive_text("pad1:aa:bb:cc:dd:ee:ff"),
+            "pad1:<REDACTED_MAC>"
+        );
+        assert_eq!(
+            redact_sensitive_text("pad1-aa-bb-cc-dd-ee-ff"),
+            "pad1-<REDACTED_MAC>"
+        );
+        assert_eq!(
+            redact_sensitive_text("0xdead:aa:bb:cc:dd:ee:ff"),
+            "0xdead:<REDACTED_MAC>"
+        );
+        // Pure-hex prefix before the same separator indicates a longer hex run and stays intact.
+        assert_eq!(
+            redact_sensitive_text("a1b2:aa:bb:cc:dd:ee:ff"),
+            "a1b2:aa:bb:cc:dd:ee:ff"
+        );
+        assert_eq!(
+            redact_sensitive_text("00aa:bb:cc:dd:ee:ff"),
+            "00aa:bb:cc:dd:ee:ff"
         );
         // short-monotonic hostname redaction (single token only; hostless or multi-word untouched).
         assert_eq!(
@@ -1162,5 +1256,16 @@ mod tests {
         write_file(&big_path, vec![0x06u8; MAX_REPORT_DESCRIPTOR_BYTES + 1]);
         assert!(read_bounded_descriptor(&big_path).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trim_truncated_trailing_line_drops_partial_mac_line() {
+        let partial = "line1\nusb 2-3: error -71 aa:bb:cc:dd:";
+        assert_eq!(trim_truncated_trailing_line(partial, false), partial);
+        assert_eq!(trim_truncated_trailing_line(partial, true), "line1\n");
+        assert_eq!(
+            trim_truncated_trailing_line("no-newline aa:bb:cc", true),
+            ""
+        );
     }
 }

@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "supernova-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde_json",
  "supernova-core",
@@ -3954,7 +3954,7 @@ dependencies = [
 
 [[package]]
 name = "supernova-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "serde",
@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "supernova-gui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "i-slint-backend-testing",
  "png",
@@ -3976,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "supernova-tray"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ksni",
  "supernova-core",

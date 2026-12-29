@@ -5,6 +5,19 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-29
+
+Hardening release for `doctor usb`, `doctor latency`, `doctor calibration`, and subprocess pipe handling.
+
+### Fixed
+- `supernova-core::usb_topology`: tightened MAC redaction boundaries (skip hex-prefixed tokens while catching separator-prefixed tokens like `mac:aa:bb:...` / `device-aa:bb:...`), hardened `SerialNumber` masking against embedded whitespace/delimiters, dropped truncated trailing log lines before redaction, and factored `inspect_device_interfaces` helper.
+- `supernova-core::latency`: replaced internal `libc` `linux_time_bits64` cfg with portable `target_pointer_width` offsets and a compile-time `INPUT_EVENT_TYPE_OFFSET` assertion on 32-bit targets; sanitized `evdev` names via `sanitize_evdev_name`; factored `resolve_explicit_event_meta`; bounded `EINTR` retries in `drain_pending_evdev_from` and generalized its `UnexpectedEof` message to `"input device reached EOF during evdev queue drain"`.
+- `supernova-core::calibration`: discarded stale trailing events after `SYN_DROPPED`, drained the `evdev` queue to `WouldBlock` before `EVIOCGABS` resync (`poll_evdev_window_with_resync`), and switched `deadline` / `next_tick` calculation to `checked_add`.
+- `supernova-core::exec`: bounded `EINTR` retries in `read_capped` (`MAX_READ_EINTR_RETRIES = 64`) on both overflow probe and drain sink loops, with regression tests covering `EINTR` storms and large-pipe timeout draining.
+
+### Changed
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.4.1`.
+
 ## [0.4.0] - 2026-12-29
 
 Read-only diagnostics suite (`doctor usb/latency/calibration/firmware`), `7. Overview` bento tab, opt-in RAM-only Gaming Profiles, and hardened verification gates.

@@ -53,6 +53,7 @@ const EV_BIT_BYTES: usize = (EV_MAX + 8) / 8;
 pub(crate) const ABS_BIT_BYTES: usize = (ABS_MAX + 8) / 8;
 const EV_NAME_BUF_LEN: usize = 128;
 pub(crate) const READ_BATCH_EVENTS: usize = 64;
+const EVDEV_READ_BUF_BYTES: usize = READ_BATCH_EVENTS * INPUT_EVENT_SIZE;
 const MAX_PRE_DRAIN_READS: usize = 64;
 
 pub(crate) const INPUT_EVENT_SIZE: usize = size_of::<libc::input_event>();
@@ -60,13 +61,30 @@ const INPUT_EVENT_TYPE_OFFSET: usize = offset_of!(libc::input_event, type_);
 const INPUT_EVENT_CODE_OFFSET: usize = offset_of!(libc::input_event, code);
 const INPUT_EVENT_VALUE_OFFSET: usize = offset_of!(libc::input_event, value);
 
-const INPUT_EVENT_TIME_OFFSET: usize = offset_of!(libc::input_event, time);
-const TIMEVAL_SEC_OFFSET: usize = offset_of!(libc::timeval, tv_sec);
-const TIMEVAL_USEC_OFFSET: usize = offset_of!(libc::timeval, tv_usec);
+#[cfg(target_pointer_width = "64")]
+const TIMEVAL_SEC_BYTE_OFFSET: usize =
+    offset_of!(libc::input_event, time) + offset_of!(libc::timeval, tv_sec);
+#[cfg(target_pointer_width = "64")]
+const TIMEVAL_USEC_BYTE_OFFSET: usize =
+    offset_of!(libc::input_event, time) + offset_of!(libc::timeval, tv_usec);
+#[cfg(target_pointer_width = "64")]
 const TIMEVAL_SEC_SIZE: usize = size_of::<libc::time_t>();
+#[cfg(target_pointer_width = "64")]
 const TIMEVAL_USEC_SIZE: usize = size_of::<libc::suseconds_t>();
-const TIMEVAL_SEC_BYTE_OFFSET: usize = INPUT_EVENT_TIME_OFFSET + TIMEVAL_SEC_OFFSET;
-const TIMEVAL_USEC_BYTE_OFFSET: usize = INPUT_EVENT_TIME_OFFSET + TIMEVAL_USEC_OFFSET;
+
+// On 32-bit Linux (both legacy time32 `timeval` and Y2038 time64 `input_event_sec/usec` as
+// `__kernel_ulong_t`), kernel `struct input_event` always places two 4-byte timestamps at 0..8.
+// Using pointer-width cfg avoids relying on `libc`'s internal `linux_time_bits64` cfg.
+#[cfg(target_pointer_width = "32")]
+const TIMEVAL_SEC_BYTE_OFFSET: usize = 0;
+#[cfg(target_pointer_width = "32")]
+const TIMEVAL_USEC_BYTE_OFFSET: usize = 4;
+#[cfg(target_pointer_width = "32")]
+const TIMEVAL_SEC_SIZE: usize = 4;
+#[cfg(target_pointer_width = "32")]
+const TIMEVAL_USEC_SIZE: usize = 4;
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(INPUT_EVENT_TYPE_OFFSET == 8);
 
 // Compile-time ABI checks against `libc` on 64-bit Linux.
 #[cfg(target_pointer_width = "64")]
@@ -671,11 +689,13 @@ impl BatchTracker {
             self.last_syn_us = Some(ts_us);
             return;
         };
-        self.last_syn_us = Some(ts_us);
         let Some(dt_us) = ts_us.checked_sub(prev) else {
             self.discarded_non_monotonic = self.discarded_non_monotonic.saturating_add(1);
+            // Reset baseline so the next valid SYN_REPORT cannot fabricate an interval from a bogus timestamp.
+            self.last_syn_us = None;
             return;
         };
+        self.last_syn_us = Some(ts_us);
         if dt_us > IDLE_GAP_THRESHOLD_US {
             self.idle_gaps = self.idle_gaps.saturating_add(1);
             return;
@@ -789,6 +809,16 @@ fn probe_evdev_abs_axes(fd: &File) -> io::Result<bool> {
     }))
 }
 
+fn sanitize_evdev_name(raw: &[u8]) -> Option<String> {
+    let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let cleaned: String = String::from_utf8_lossy(raw.get(..nul_pos)?)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub(crate) fn read_evdev_name(fd: &File) -> Option<String> {
     let mut buf = [0_u8; EV_NAME_BUF_LEN];
     // SAFETY: `fd` is an open evdev descriptor; `buf` is a valid writable 128-byte buffer
@@ -798,10 +828,7 @@ pub(crate) fn read_evdev_name(fd: &File) -> Option<String> {
         return None;
     }
     let len = usize::try_from(rc).ok()?.min(buf.len());
-    let slice = &buf[..len];
-    let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let name = String::from_utf8_lossy(&slice[..nul_pos]).trim().to_owned();
-    (!name.is_empty()).then_some(name)
+    sanitize_evdev_name(buf.get(..len)?)
 }
 
 pub(crate) fn set_evdev_monotonic_clock(fd: &File) -> io::Result<()> {
@@ -830,18 +857,35 @@ pub(crate) fn find_matching_device_meta<'a>(
         .find(|d| d.input_events.iter().any(|ev| ev == event_name))
 }
 
+fn resolve_explicit_event_meta<'a>(
+    raw: &str,
+    topology: &'a [UsbTopologyDevice],
+) -> Result<(String, Option<&'a UsbTopologyDevice>), CoreError> {
+    let safe_event = parse_event_selector(raw)?;
+    let meta = find_matching_device_meta(topology, &safe_event);
+    Ok((safe_event, meta))
+}
+
 fn select_evdev_node(
     opts: &LatencyOptions,
     topology: &[UsbTopologyDevice],
     duration_secs: u64,
 ) -> Result<SelectedEvdev, Box<LatencyReport>> {
     if let Some(explicit) = &opts.event {
-        let file = match open_evdev_readonly(explicit) {
+        let (safe_event, meta) = match resolve_explicit_event_meta(explicit, topology) {
+            Ok(res) => res,
+            Err(err) => {
+                let mut r = LatencyReport::base(LatencyStatus::NoDevice, duration_secs);
+                r.notes.push(err.to_string());
+                return Err(Box::new(r));
+            }
+        };
+        let file = match open_evdev_readonly(&safe_event) {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 let mut r = LatencyReport::base(LatencyStatus::PermissionDenied, duration_secs);
-                r.selected_event = Some(explicit.clone());
-                r.notes.push(format_permission_denied_hint(explicit));
+                r.selected_event = Some(safe_event.clone());
+                r.notes.push(format_permission_denied_hint(&safe_event));
                 return Err(Box::new(r));
             }
             Err(err) => {
@@ -851,9 +895,9 @@ fn select_evdev_node(
                     LatencyStatus::IoError
                 };
                 let mut r = LatencyReport::base(status, duration_secs);
-                r.selected_event = Some(explicit.clone());
+                r.selected_event = Some(safe_event.clone());
                 r.notes
-                    .push(format!("failed to open /dev/input/{explicit}: {err}"));
+                    .push(format!("failed to open /dev/input/{safe_event}: {err}"));
                 return Err(Box::new(r));
             }
         };
@@ -861,24 +905,24 @@ fn select_evdev_node(
             Ok(ok) => ok,
             Err(err) => {
                 let mut r = LatencyReport::base(LatencyStatus::IoError, duration_secs);
-                r.selected_event = Some(explicit.clone());
-                r.notes
-                    .push(format!("EVIOCGBIT failed on /dev/input/{explicit}: {err}"));
+                r.selected_event = Some(safe_event.clone());
+                r.notes.push(format!(
+                    "EVIOCGBIT failed on /dev/input/{safe_event}: {err}"
+                ));
                 return Err(Box::new(r));
             }
         };
         if !has_axes {
             let mut r = LatencyReport::base(LatencyStatus::NoGamepadEventNode, duration_secs);
-            r.selected_event = Some(explicit.clone());
+            r.selected_event = Some(safe_event.clone());
             r.notes.push(format!(
-                "/dev/input/{explicit} does not expose EV_ABS with ABS_X + ABS_Y."
+                "/dev/input/{safe_event} does not expose EV_ABS with ABS_X + ABS_Y."
             ));
             return Err(Box::new(r));
         }
-        let meta = find_matching_device_meta(topology, explicit);
         let device_name = read_evdev_name(&file);
         return Ok(SelectedEvdev {
-            event_name: explicit.clone(),
+            event_name: safe_event,
             file,
             device_name,
             vid: meta.map(|m| m.vid),
@@ -1012,22 +1056,40 @@ fn read_evdev_loop(file: &mut File, duration: Duration) -> (BatchTracker, Option
 }
 
 pub(crate) fn drain_pending_evdev(file: &mut File) -> io::Result<()> {
-    let mut raw_buf = [0_u8; READ_BATCH_EVENTS * INPUT_EVENT_SIZE];
-    for _ in 0..MAX_PRE_DRAIN_READS {
-        match file.read(&mut raw_buf) {
+    drain_pending_evdev_from(file)
+}
+
+fn drain_pending_evdev_from(reader: &mut impl Read) -> io::Result<()> {
+    let mut raw_buf = [0_u8; EVDEV_READ_BUF_BYTES];
+    let mut reads = 0usize;
+    let mut eintr_retries = 0usize;
+    while reads < MAX_PRE_DRAIN_READS {
+        match reader.read(&mut raw_buf) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "input device reached EOF during clock setup drain",
+                    "input device reached EOF during evdev queue drain",
                 ));
             }
-            Ok(_) => {}
+            Ok(_) => {
+                reads = reads.saturating_add(1);
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                eintr_retries = eintr_retries.saturating_add(1);
+                if eintr_retries >= MAX_PRE_DRAIN_READS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "too many EINTR interruptions while draining evdev queue",
+                    ));
+                }
+            }
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    Err(io::Error::other(
+        "evdev queue did not drain to WouldBlock within pre-drain limit",
+    ))
 }
 
 /// Runs a read-only `evdev` latency measurement on the live system.
@@ -1129,17 +1191,19 @@ mod tests {
 
     fn encode_input_event(sec: i64, usec: i64, type_: u16, code: u16, value: i32) -> Vec<u8> {
         let mut buf = vec![0_u8; INPUT_EVENT_SIZE];
-        let sec_start = INPUT_EVENT_TIME_OFFSET + TIMEVAL_SEC_OFFSET;
-        let usec_start = INPUT_EVENT_TIME_OFFSET + TIMEVAL_USEC_OFFSET;
         if TIMEVAL_SEC_SIZE == 8 {
-            buf[sec_start..sec_start + 8].copy_from_slice(&sec.to_ne_bytes());
+            buf[TIMEVAL_SEC_BYTE_OFFSET..TIMEVAL_SEC_BYTE_OFFSET + 8]
+                .copy_from_slice(&sec.to_ne_bytes());
         } else {
-            buf[sec_start..sec_start + 4].copy_from_slice(&(sec as i32).to_ne_bytes());
+            buf[TIMEVAL_SEC_BYTE_OFFSET..TIMEVAL_SEC_BYTE_OFFSET + 4]
+                .copy_from_slice(&(sec as i32).to_ne_bytes());
         }
         if TIMEVAL_USEC_SIZE == 8 {
-            buf[usec_start..usec_start + 8].copy_from_slice(&usec.to_ne_bytes());
+            buf[TIMEVAL_USEC_BYTE_OFFSET..TIMEVAL_USEC_BYTE_OFFSET + 8]
+                .copy_from_slice(&usec.to_ne_bytes());
         } else {
-            buf[usec_start..usec_start + 4].copy_from_slice(&(usec as i32).to_ne_bytes());
+            buf[TIMEVAL_USEC_BYTE_OFFSET..TIMEVAL_USEC_BYTE_OFFSET + 4]
+                .copy_from_slice(&(usec as i32).to_ne_bytes());
         }
         buf[INPUT_EVENT_TYPE_OFFSET..INPUT_EVENT_TYPE_OFFSET + 2]
             .copy_from_slice(&type_.to_ne_bytes());
@@ -1274,15 +1338,17 @@ mod tests {
         // Fresh baseline + valid interval.
         tracker.record_event(107_000, EV_SYN, SYN_REPORT);
         tracker.record_event(110_000, EV_SYN, SYN_REPORT);
-        // Non-monotonic timestamp discarded and resets baseline.
+        // Non-monotonic timestamp discarded and resets baseline (111_000 becomes the new baseline,
+        // NOT a fabricated 2_000 us interval from 109_000).
         tracker.record_event(109_000, EV_SYN, SYN_REPORT);
-        // One more interval fills cap=5, next triggers intervals_capped.
         tracker.record_event(111_000, EV_SYN, SYN_REPORT);
+        // 112_000 fills cap=5 (1_000 us), 115_000 triggers intervals_capped.
         tracker.record_event(112_000, EV_SYN, SYN_REPORT);
+        tracker.record_event(115_000, EV_SYN, SYN_REPORT);
 
         let m = tracker.finalize();
-        assert_eq!(m.total_events, 14);
-        assert_eq!(m.syn_reports, 11);
+        assert_eq!(m.total_events, 15);
+        assert_eq!(m.syn_reports, 12);
         assert_eq!(m.dropped_batches, 1);
         assert_eq!(m.idle_gaps, 1);
         assert_eq!(m.discarded_non_monotonic, 1);
@@ -1452,5 +1518,132 @@ mod tests {
         assert!(hint.contains("ID_INPUT_JOYSTICK"));
         assert!(!hint.contains("KERNEL==\"event*\""));
         assert!(!hint.contains("MODE=\"0666\""));
+    }
+
+    #[test]
+    fn resolve_explicit_event_meta_normalizes_dev_input_prefix() {
+        let dev = make_topo("2-4", IdentityConfidence::ConfirmedNative, vec!["event12"]);
+        let topo = vec![dev];
+        let (safe, meta) = resolve_explicit_event_meta("/dev/input/event12", &topo).unwrap();
+        assert_eq!(safe, "event12");
+        assert_eq!(meta.map(|m| m.port_path.as_str()), Some("2-4"));
+        assert!(resolve_explicit_event_meta("../event12", &topo).is_err());
+    }
+
+    #[test]
+    fn sanitize_evdev_name_strips_control_chars() {
+        let raw = b"GameSir\x1b[31m\r\n Pad\0ignored";
+        assert_eq!(sanitize_evdev_name(raw).as_deref(), Some("GameSir[31m Pad"));
+        assert!(sanitize_evdev_name(b"\x1b\r\n\0").is_none());
+    }
+
+    #[test]
+    fn unix_stream_hermetic_drain_and_read_evdev_loop() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (reader_sock, mut writer_sock) = UnixStream::pair().unwrap();
+        reader_sock.set_nonblocking(true).unwrap();
+        let mut reader_file = File::from(OwnedFd::from(reader_sock));
+
+        // Drains buffered bytes cleanly until WouldBlock.
+        writer_sock
+            .write_all(&encode_input_event(1, 0, EV_SYN, SYN_REPORT, 0))
+            .unwrap();
+        drain_pending_evdev(&mut reader_file).unwrap();
+
+        // Overflowing beyond MAX_PRE_DRAIN_READS fails explicitly after exactly MAX_PRE_DRAIN_READS calls.
+        struct EndlessReader {
+            calls: usize,
+        }
+        impl Read for EndlessReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                Ok(buf.len())
+            }
+        }
+        let mut endless = EndlessReader { calls: 0 };
+        let err = drain_pending_evdev_from(&mut endless).expect_err("overflow must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(endless.calls, MAX_PRE_DRAIN_READS);
+
+        // Transient EINTR retries cleanly until WouldBlock.
+        struct TransientEintrReader {
+            eintr_left: usize,
+        }
+        impl Read for TransientEintrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                if self.eintr_left > 0 {
+                    self.eintr_left -= 1;
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            }
+        }
+        let mut transient = TransientEintrReader { eintr_left: 2 };
+        drain_pending_evdev_from(&mut transient).unwrap();
+        assert_eq!(transient.eintr_left, 0);
+
+        // Non-EINTR errors abort immediately without retrying.
+        struct ImmediateErrReader {
+            calls: usize,
+        }
+        impl Read for ImmediateErrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        }
+        let mut imm_err = ImmediateErrReader { calls: 0 };
+        let p_err =
+            drain_pending_evdev_from(&mut imm_err).expect_err("permission error must propagate");
+        assert_eq!(p_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(imm_err.calls, 1);
+
+        // Excessive EINTR retries also fail closed instead of looping indefinitely.
+        struct AlwaysEintrReader {
+            calls: usize,
+        }
+        impl Read for AlwaysEintrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+        }
+        let mut eintr_storm = AlwaysEintrReader { calls: 0 };
+        let eintr_err =
+            drain_pending_evdev_from(&mut eintr_storm).expect_err("EINTR storm must fail closed");
+        assert_eq!(eintr_err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(eintr_storm.calls, MAX_PRE_DRAIN_READS);
+
+        drop(writer_sock);
+
+        // Closed peer yields UnexpectedEof.
+        let eof_err = drain_pending_evdev(&mut reader_file).expect_err("EOF must error");
+        assert_eq!(eof_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // read_evdev_loop decodes events from stream and exits cleanly on EOF.
+        let (r2, mut w2) = UnixStream::pair().unwrap();
+        r2.set_nonblocking(true).unwrap();
+        let mut f2 = File::from(OwnedFd::from(r2));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&encode_input_event(10, 0, EV_SYN, SYN_REPORT, 0));
+        payload.extend_from_slice(&encode_input_event(10, 1_000, EV_SYN, SYN_REPORT, 0));
+        payload.extend_from_slice(&encode_input_event(10, 2_000, EV_SYN, SYN_REPORT, 0));
+        w2.write_all(&payload).unwrap();
+        let (tracker, io_err) = read_evdev_loop(&mut f2, Duration::from_millis(40));
+        let m = tracker.finalize();
+        assert!(io_err.is_none(), "unexpected io_err: {io_err:?}");
+        assert_eq!(m.active_samples, 2);
+        assert_eq!(m.evdev_p50_interval_us, Some(1_000));
+        drop(w2);
+        let (_, disc_err) = read_evdev_loop(&mut f2, Duration::from_millis(40));
+        assert!(
+            disc_err
+                .as_deref()
+                .is_some_and(|s| s.contains("disconnected") || s.contains("EOF"))
+        );
     }
 }
