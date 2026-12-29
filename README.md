@@ -17,7 +17,7 @@ Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super 
 
 ## Workspace Layout
 
-- `crates/supernova-core` — HID protocol codec, snapshot/diff/backup engine, fleet registry (serialized via `.fleet.json.lock` `flock`) & Batch Sync, `inotify` hotplug watcher, IPC coexistence (`supernova-gui.sock`, per-device `flock`), and atomic RMW + rollback.
+- `crates/supernova-core` — HID protocol codec, snapshot/diff/backup engine, fleet registry (serialized via `.fleet.json.lock` `flock`) & Batch Sync, `inotify` hotplug watcher, IPC coexistence (`supernova-gui.sock`, per-device `flock`), read-only diagnostics (`usb_topology`, `latency`, `calibration`, `fw_intel`), opt-in RAM-only `profiles`, and atomic RMW + rollback.
 - `crates/supernova-cli` — `supernova-ctl` CLI for inspection (`info --allow-cached`, `fleet list`/`status` cached IPC fallback when the GUI holds the pad), raw monitoring, backups, fleet management, and verified writes (`--json`).
 - `crates/supernova-gui` — ZERO-GL desktop UI (`Slint` software renderer + `tiny-skia`) with color-coded controller tabs, 60 s live-stream battery heartbeat, and auto-start of `supernova-tray` (skip with `--no-tray`).
 - `crates/supernova-tray` — ZERO-GL StatusNotifierItem daemon (`ksni`) with confidence-gated per-pad battery/mode icons (excludes unmatched `045e:028e` / `054c:09cc` pads), `x360_generic` recovery hints, low-battery D-Bus alerts, 1-op adaptive polling, and RAM-only quick actions.
@@ -32,6 +32,28 @@ Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super 
 - **4. Motion:** live IMU waveform (`°/s` & `g`, RHS `X=Right / Y=Fwd / Z=Up`, `med3` `accel_x` glitch filter), host-side per-MAC gyroscope bias auto-zero (`supernova-ctl motion bias show|measure|clear`), and gyroscope mapping/curve settings (`0x04/0x01–04`).
 - **5. Power & RGB:** grip/trigger vibration (`0x06/0x01–02`) with safe test pulse and 4-zone `WireHue` RGB (`0x07/0x01–04`).
 - **6. Tester & Backups:** live `0x0A/0x03` (`125 Hz`) frame inspector, MAC/FW identity, and JSON backup/diff/restore (`Save to Pad: 0x08/03`). When the GUI holds a live tab, `supernova-ctl fleet list`/`status` automatically fall back to cached IPC telemetry and `supernova-ctl info --allow-cached` opts in to cached identity/battery reads.
+- **7. Overview:** ZERO-GL bento diagnostic dashboard combining dual `220×220` 1:1 `Rgb8Pixel` stick radars, rolling `evdev` polling/delay/jitter/sample KPIs, read-only USB/HID metadata, layout/trigger/rumble overview, and raw axis/IMU readouts.
+
+## Diagnostics & Gaming Profiles (CLI)
+
+All `doctor` commands are strictly read-only (never open `/dev/hidraw*` for foreign VID/PIDs and never grab `evdev`):
+
+```bash
+supernova-ctl doctor usb [--json] [--logs] [--no-redact]
+supernova-ctl doctor latency [--duration <1..=60>] [--event <eventN>] [--json]
+supernova-ctl doctor calibration [--stick <left|right|both>] [--duration <1..=60>] [--rest-secs <0..=30>] [--event <eventN>] [--json]
+supernova-ctl doctor firmware [--current-fw <Vx.y.z>] [--current-dongle-fw <HEX>] [--with-usb] [--logs] [--json]
+```
+
+Opt-in, foreground-only **Gaming Profiles** (configured via `$XDG_CONFIG_HOME/supernova-ctl/profiles.json`, format `supernova-profiles/1`):
+
+```bash
+supernova-ctl profile list [--json]
+supernova-ctl profile match [--json]
+supernova-ctl profile watch [--interval <2..=3>] [--once] [--json]
+```
+
+`profile watch` matches `/proc/<pid>/cmdline` strictly for `uid == geteuid()` (never logs raw command lines), yields immediately when `HidLock` is busy, applies profiles **strictly RAM-only** (never emits `SaveConfigPage` `0x08/0x03`), and restores the captured baseline RAM state on game exit or `SIGINT`/`SIGTERM`.
 
 ## Setup & Build
 

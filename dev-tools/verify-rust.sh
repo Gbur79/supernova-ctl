@@ -145,9 +145,30 @@ check_pkg_tool() {
 }
 check_udev_rules() {
     shopt -s nullglob
-    local rules=(udev/*.rules) rc=0
+    local rules=(udev/*.rules) rc=0 rule line lineno=0
     shopt -u nullglob
-    if (( ${#rules[@]} > 0 )); then check_pkg_tool udevadm udevadm verify "${rules[@]}" || rc=1; fi
+    if (( ${#rules[@]} > 0 )); then
+        check_pkg_tool udevadm udevadm verify "${rules[@]}" || rc=1
+        for rule in "${rules[@]}"; do
+            lineno=0
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                lineno=$((lineno + 1))
+                [[ "$line" =~ ^[[:space:]]*($|#) ]] && continue
+                if [[ "$line" == *'0666'* ]]; then
+                    printf 'UDEV-POLICY: %s:%d forbids world-writable 0666 mode\n' "$rule" "$lineno" >&2
+                    rc=1
+                fi
+                if [[ "$line" == *'KERNEL=="event*"'* ]]; then
+                    printf 'UDEV-POLICY: %s:%d forbids broad KERNEL=="event*" rule\n' "$rule" "$lineno" >&2
+                    rc=1
+                fi
+                if [[ "$line" != *'ATTR{idVendor}=="3537"'* && "$line" != *'ATTRS{idVendor}=="3537"'* ]]; then
+                    printf 'UDEV-POLICY: %s:%d must scope strictly to idVendor=="3537"\n' "$rule" "$lineno" >&2
+                    rc=1
+                fi
+            done <"$rule"
+        done
+    fi
     return "$rc"
 }
 build_diff() {
@@ -207,7 +228,7 @@ workspace_bins() {
     PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--offline","--no-deps","--format-version","1"])); print("\n".join(t["name"] for p in m["packages"] for t in p["targets"] if "bin" in t["kind"]))'
 }
 check_zero_gl() {
-    local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so' bin out bins_raw
+    local gl_re='libGL\.so|libGLX\.so|libEGL\.so|libvulkan\.so|libgbm\.so|libOpenGL\.so|libudev\.so|libevdev\.so|libdbus' bin out bins_raw
     local bins=()
     bins_raw=$(workspace_bins) || {
         printf 'ZERO-GL: failed to query workspace binaries\n' >&2; return 1
@@ -219,7 +240,7 @@ check_zero_gl() {
         [[ -x "$path" ]] || { printf 'ZERO-GL: missing binary %s\n' "$path" >&2; return 1; }
         out=$(LC_ALL=C ldd "$path") || { printf 'ZERO-GL: ldd failed on %s\n' "$path" >&2; return 1; }
         if grep -qE "$gl_re" <<<"$out"; then
-            printf 'ZERO-GL: forbidden GL/Vulkan/GBM lib in %s:\n' "$path" >&2; grep -E "$gl_re" <<<"$out" >&2; return 1
+            printf 'ZERO-GL: forbidden GL/Vulkan/GBM/udev/evdev/dbus lib in %s:\n' "$path" >&2; grep -E "$gl_re" <<<"$out" >&2; return 1
         fi
     done
 }
@@ -322,7 +343,12 @@ out_patch.write_text("".join(chunks), encoding="utf-8")
 pathlib.Path(sys.argv[1]).write_text("\n".join(kept) + "\n", encoding="utf-8")
 sys.exit(20)
 PY
-        if (( filter_rc == 10 )); then printf 'MUTANTS: SKIP (0 matching mutants)\n'
+        if (( filter_rc == 10 )); then
+            if [[ -n "$mutants_filter" ]]; then
+                printf 'VERIFY_RUST: FAIL (explicit --mutants-filter matched 0 mutants: %s)\n' "$mutants_filter" >&2
+                exit 1
+            fi
+            printf 'MUTANTS: SKIP (0 matching mutants)\n'
         elif (( filter_rc == 20 )); then mut_args=(--in-diff "$filtered_diff" --re "$mutants_filter")
         elif (( filter_rc != 0 )); then exit "$filter_rc"; fi
         if (( filter_rc != 10 )); then

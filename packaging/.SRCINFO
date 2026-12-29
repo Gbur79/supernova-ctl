@@ -1,6 +1,6 @@
 pkgbase = supernova-ctl
 	pkgdesc = Linux configurator (CLI, ZERO-GL Slint GUI, and SNI tray) for the GameSir Super Nova (T4NPro) controller
-	pkgver = 0.3.3
+	pkgver = 0.4.0
 	pkgrel = 1
 	url = https://github.com/Gbur79/supernova-ctl
 	arch = x86_64
@@ -14,7 +14,7 @@ pkgbase = supernova-ctl
 	optdepends = wayland: Wayland display server support
 	optdepends = libx11: X11 display server support
 	optdepends = systemd: udev uaccess non-root hidraw permissions
-	source = supernova-ctl-0.3.3.tar.gz::https://github.com/Gbur79/supernova-ctl/archive/v0.3.3.tar.gz
+	source = supernova-ctl-0.4.0.tar.gz::https://github.com/Gbur79/supernova-ctl/archive/v0.4.0.tar.gz
 	sha256sums = c2c17909e563a6a0cc78de40d901137f49ed607fc2a274f4a0e961739e45e4b7
 
 pkgname = supernova-ctl

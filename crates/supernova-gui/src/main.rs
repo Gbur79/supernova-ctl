@@ -6,6 +6,7 @@
 //! - Response curve is redrawn exclusively on interaction / selection changes.
 //! - `on_close_requested` and `SIGINT`/`SIGTERM` cleanly shut down the worker (`0x0A/0x02 = Off`).
 
+mod overview;
 mod pad_stage;
 mod render;
 mod single_instance;
@@ -53,6 +54,10 @@ use supernova_core::update::{
 };
 use supernova_core::{PID_DONGLE, PID_WIRED, POLLING_HZ};
 
+use crate::overview::{
+    OVERVIEW_RADAR_SIZE, UsbOverviewMeta, format_circularity_badge, format_layout_summary,
+    format_overview_kpis, format_raw_axes, format_triggers_and_rumble,
+};
 use crate::pad_stage::{PadStageFrame, PadStageRenderer};
 use crate::render::{
     BLUEPRINT_BG_RGB, IMU_H, IMU_W, ImuPlotRenderer, PAD_DISPLAY_MAX_W, ResponseCurveRenderer,
@@ -105,6 +110,7 @@ fn ideal_window_size(tab: Tab) -> (f32, f32) {
         Tab::Motion => (1410.0, 810.0),
         Tab::PowerRgb => (1280.0, 795.0),
         Tab::Tester => (1280.0, 690.0),
+        Tab::Overview => (1280.0, 830.0),
     }
 }
 
@@ -230,6 +236,7 @@ fn tab_from_index(idx: i32) -> Tab {
         3 => Tab::Motion,
         4 => Tab::PowerRgb,
         5 => Tab::Tester,
+        6 => Tab::Overview,
         _ => Tab::Sticks,
     }
 }
@@ -271,6 +278,14 @@ struct RadarFrameKey {
     outer_samples: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverviewKpiKey {
+    total_samples: u64,
+    stream_active: bool,
+    ring_len: usize,
+    idle_gaps: u64,
+}
+
 struct UiController {
     worker: WorkerHandle,
     status_snapshot: Arc<Mutex<StatusSnapshot>>,
@@ -306,6 +321,12 @@ struct UiController {
     last_tick_at: Instant,
     smoothed: SmoothedInput,
     radar: Option<StickRadarRenderer>,
+    overview_left_radar: Option<StickRadarRenderer>,
+    overview_right_radar: Option<StickRadarRenderer>,
+    last_overview_left_key: Option<RadarFrameKey>,
+    last_overview_right_key: Option<RadarFrameKey>,
+    last_overview_kpi_key: Option<OverviewKpiKey>,
+    overview_usb: Option<UsbOverviewMeta>,
     imu_renderer: Option<ImuPlotRenderer>,
     stick_curve_renderer: Option<ResponseCurveRenderer>,
     trig_curve_renderer: Option<ResponseCurveRenderer>,
@@ -348,6 +369,10 @@ impl UiController {
         self.last_kpi_pos = None;
         self.last_kpi_trail = None;
         self.last_kpi_circ = None;
+        self.last_overview_left_key = None;
+        self.last_overview_right_key = None;
+        self.last_overview_kpi_key = None;
+        self.overview_usb = None;
     }
 
     fn sync_stream_lease(&self, ui: Option<&AppWindow>) {
@@ -771,6 +796,8 @@ impl UiController {
             self.push_motion_config_to_ui(ui);
         } else if self.active_tab == Tab::PowerRgb {
             self.push_power_rgb_config_to_ui(ui);
+        } else if self.active_tab == Tab::Overview {
+            self.push_overview_static_to_ui(ui);
         }
     }
 
@@ -1436,7 +1463,7 @@ impl UiController {
             let Ok(mut live) = self.worker.live_arc().lock() else {
                 return;
             };
-            let expired = if self.active_tab == Tab::Sticks {
+            let expired = if matches!(self.active_tab, Tab::Sticks | Tab::Overview) {
                 live.expire_trails(now, TRAIL_MAX_AGE)
             } else {
                 false
@@ -1515,6 +1542,211 @@ impl UiController {
                 }
             }
             Tab::PowerRgb => {}
+            Tab::Overview => self.render_overview_from_live(ui),
+        }
+    }
+
+    fn refresh_overview_usb_meta(&mut self, ui: &AppWindow) {
+        let Some(ref st) = self.status else {
+            return;
+        };
+        let meta = if self.demo {
+            UsbOverviewMeta::fallback_for_connection(st.connection, true)
+        } else {
+            let active_hidraw = self
+                .status_snapshot
+                .lock()
+                .ok()
+                .and_then(|s| s.active_hidraw.clone());
+            UsbOverviewMeta::collect_live(st.connection, active_hidraw.as_deref())
+        };
+        ui.set_overview_vid_pid_text(SharedString::from(meta.vid_pid_text.as_str()));
+        ui.set_overview_usage_page_text(SharedString::from(meta.usage_page_text.as_str()));
+        ui.set_overview_report_lens_text(SharedString::from(meta.report_lens_text.as_str()));
+        ui.set_overview_link_text(SharedString::from(meta.link_text.as_str()));
+        ui.set_overview_power_text(SharedString::from(meta.power_text.as_str()));
+        ui.set_overview_nodes_text(SharedString::from(meta.nodes_text.as_str()));
+        ui.set_overview_endpoint_max_text(SharedString::from(meta.endpoint_max_hz_text.as_str()));
+        ui.set_overview_endpoint_max_short(SharedString::from(meta.endpoint_max_hz_short.as_str()));
+        ui.set_overview_source_note(SharedString::from(meta.source_note.as_str()));
+        self.overview_usb = Some(meta);
+    }
+
+    fn push_overview_static_to_ui(&mut self, ui: &AppWindow) {
+        if self.overview_usb.is_none() {
+            self.refresh_overview_usb_meta(ui);
+        }
+        if let Some(ref cfg) = self.config {
+            ui.set_overview_layout_summary(SharedString::from(format_layout_summary(&cfg.dpad)));
+            let (trig_cfg, rumble_cfg) = format_triggers_and_rumble(cfg);
+            ui.set_overview_triggers_config_summary(SharedString::from(trig_cfg));
+            ui.set_overview_rumble_summary(SharedString::from(rumble_cfg));
+        }
+    }
+
+    fn render_overview_from_live(&mut self, ui: &AppWindow) {
+        if self.active_tab != Tab::Overview {
+            return;
+        }
+        let Some(cfg) = &self.config else {
+            return;
+        };
+        let l_curve = cfg.stick_curves[0];
+        let r_curve = cfg.stick_curves[1];
+        let l_circ = l_curve.shape == StickShape::CircleRadial as u8;
+        let r_circ = r_curve.shape == StickShape::CircleRadial as u8;
+
+        if self.overview_left_radar.is_none() {
+            self.overview_left_radar = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE);
+        }
+        if self.overview_right_radar.is_none() {
+            self.overview_right_radar = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE);
+        }
+
+        let (l_img, r_img, kpi_update) = {
+            let Ok(live) = self.worker.live_arc().lock() else {
+                return;
+            };
+            let s = live.latest;
+            let (ls_raw_x, ls_raw_y, rs_raw_x, rs_raw_y) =
+                s.map_or((128, 128, 128, 128), |v| (v.ls_x, v.ls_y, v.rs_x, v.rs_y));
+
+            let l_key = RadarFrameKey {
+                stick: 0,
+                radar_size: OVERVIEW_RADAR_SIZE,
+                raw_x: ls_raw_x,
+                raw_y: ls_raw_y,
+                dz_begin: l_curve.points.begin_deadzone,
+                dz_end: l_curve.points.end_deadzone,
+                shape: l_curve.shape,
+                nx_milli: (self.smoothed.ls_x * 1000.0).round().clamp(-1000.0, 1000.0) as i16,
+                ny_milli: (self.smoothed.ls_y * 1000.0).round().clamp(-1000.0, 1000.0) as i16,
+                trail_len: live.ls_trail.len(),
+                trail_gen: live.ls_trail_gen,
+                outer_samples: live.ls_stats.outer_samples(),
+            };
+            let l_img = if self.last_overview_left_key != Some(l_key) {
+                self.last_overview_left_key = Some(l_key);
+                self.overview_left_radar.as_mut().map(|r| {
+                    r.render_frame_image(
+                        self.smoothed.ls_x,
+                        self.smoothed.ls_y,
+                        &live.ls_trail,
+                        l_curve.points.begin_deadzone,
+                        l_curve.points.end_deadzone,
+                        l_circ,
+                    )
+                })
+            } else {
+                None
+            };
+
+            let r_key = RadarFrameKey {
+                stick: 1,
+                radar_size: OVERVIEW_RADAR_SIZE,
+                raw_x: rs_raw_x,
+                raw_y: rs_raw_y,
+                dz_begin: r_curve.points.begin_deadzone,
+                dz_end: r_curve.points.end_deadzone,
+                shape: r_curve.shape,
+                nx_milli: (self.smoothed.rs_x * 1000.0).round().clamp(-1000.0, 1000.0) as i16,
+                ny_milli: (self.smoothed.rs_y * 1000.0).round().clamp(-1000.0, 1000.0) as i16,
+                trail_len: live.rs_trail.len(),
+                trail_gen: live.rs_trail_gen,
+                outer_samples: live.rs_stats.outer_samples(),
+            };
+            let r_img = if self.last_overview_right_key != Some(r_key) {
+                self.last_overview_right_key = Some(r_key);
+                self.overview_right_radar.as_mut().map(|r| {
+                    r.render_frame_image(
+                        self.smoothed.rs_x,
+                        self.smoothed.rs_y,
+                        &live.rs_trail,
+                        r_curve.points.begin_deadzone,
+                        r_curve.points.end_deadzone,
+                        r_circ,
+                    )
+                })
+            } else {
+                None
+            };
+
+            let kpi_key = OverviewKpiKey {
+                total_samples: live.total_samples,
+                stream_active: live.stream_active,
+                ring_len: live.diag_intervals.active_len(),
+                idle_gaps: live.diag_intervals.idle_gaps(),
+            };
+            let kpi_update = if self.last_overview_kpi_key != Some(kpi_key) {
+                let no_drift = supernova_core::calibration::RestDriftReport::skipped();
+                let stats = live.diag_intervals.summarize();
+                let kpis = format_overview_kpis(
+                    stats,
+                    kpi_key.ring_len,
+                    kpi_key.idle_gaps,
+                    kpi_key.total_samples,
+                    kpi_key.stream_active,
+                );
+                let ls_badge =
+                    format_circularity_badge(&live.ls_sector_cal.finalize(no_drift.clone()));
+                let rs_badge = format_circularity_badge(&live.rs_sector_cal.finalize(no_drift));
+                Some((kpi_key, s, kpis, ls_badge, rs_badge))
+            } else {
+                None
+            };
+            (l_img, r_img, kpi_update)
+        };
+
+        if let Some(img) = l_img {
+            ui.set_overview_left_radar_image(img);
+        }
+        if let Some(img) = r_img {
+            ui.set_overview_right_radar_image(img);
+        }
+
+        if let Some((kpi_key, raw_sample, kpis, ls_badge, rs_badge)) = kpi_update {
+            self.last_overview_kpi_key = Some(kpi_key);
+            ui.set_total_samples_text(SharedString::from(kpis.samples_value));
+            ui.set_overview_samples_sub(SharedString::from(kpis.samples_sub));
+            ui.set_overview_delay_value(SharedString::from(kpis.delay_value));
+            ui.set_overview_delay_sub(SharedString::from(kpis.delay_sub));
+            ui.set_overview_jitter_value(SharedString::from(kpis.jitter_value));
+            ui.set_overview_jitter_sub(SharedString::from(kpis.jitter_sub));
+            ui.set_overview_ls_circ_text(SharedString::from(ls_badge));
+            ui.set_overview_rs_circ_text(SharedString::from(rs_badge));
+
+            if let Some(s) = raw_sample {
+                ui.set_overview_ls_pos_text(SharedString::from(format!(
+                    "X: {:3}  Y: {:3}",
+                    s.ls_x, s.ls_y
+                )));
+                ui.set_overview_rs_pos_text(SharedString::from(format!(
+                    "X: {:3}  Y: {:3}",
+                    s.rs_x, s.rs_y
+                )));
+                ui.set_lt_raw(i32::from(s.lt));
+                ui.set_rt_raw(i32::from(s.rt));
+                ui.set_lt_norm(f32::from(s.lt) / 255.0);
+                ui.set_rt_norm(f32::from(s.rt) / 255.0);
+                let (ls, rs, tr) = format_raw_axes(s);
+                ui.set_overview_raw_ls_text(SharedString::from(ls));
+                ui.set_overview_raw_rs_text(SharedString::from(rs));
+                ui.set_overview_raw_trig_text(SharedString::from(tr));
+                ui.set_accel_text(SharedString::from(format!(
+                    "{}, {}, {}",
+                    s.accel[0], s.accel[1], s.accel[2]
+                )));
+                ui.set_gyro_text(SharedString::from(format!(
+                    "{}, {}, {}",
+                    s.gyro[0], s.gyro[1], s.gyro[2]
+                )));
+                let pressed = s.pressed_buttons();
+                ui.set_pressed_buttons_text(SharedString::from(if pressed.is_empty() {
+                    "None".to_owned()
+                } else {
+                    pressed.join("  +  ")
+                }));
+            }
         }
     }
 
@@ -1823,6 +2055,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_tick_at: Instant::now(),
         smoothed: SmoothedInput::default(),
         radar: StickRadarRenderer::default_radar(),
+        overview_left_radar: None,
+        overview_right_radar: None,
+        last_overview_left_key: None,
+        last_overview_right_key: None,
+        last_overview_kpi_key: None,
+        overview_usb: None,
         imu_renderer: None,
         stick_curve_renderer: ResponseCurveRenderer::default_curve(),
         trig_curve_renderer: ResponseCurveRenderer::default_curve(),
@@ -1928,6 +2166,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Tab::PowerRgb => g.push_power_rgb_config_to_ui(&app),
                         Tab::Tester => {}
+                        Tab::Overview => {
+                            g.push_overview_static_to_ui(&app);
+                            g.last_overview_left_key = None;
+                            g.last_overview_right_key = None;
+                            g.last_overview_kpi_key = None;
+                            g.render_overview_from_live(&app);
+                        }
                     }
                 } else {
                     g.sync_stream_lease(None);
@@ -3620,7 +3865,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // ---- Tab 5: 6. Tester callbacks ----
+    // ---- Tab 5: 6. Tester & Tab 6: 7. Overview callbacks ----
     {
         let c = Rc::clone(&ctrl);
         let w = weak_for_wake.clone();
@@ -3630,6 +3875,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(app) = w.upgrade() {
                 app.set_raw_frames(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_overview_refresh_usb(move || {
+            let mut g = c.borrow_mut();
+            g.overview_usb = None;
+            if let Some(app) = w.upgrade() {
+                g.refresh_overview_usb_meta(&app);
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_overview_reset_stats(move || {
+            let mut g = c.borrow_mut();
+            if let Ok(mut live) = g.worker.live_arc().lock() {
+                live.reset_trails_and_stats();
+            }
+            g.last_overview_left_key = None;
+            g.last_overview_right_key = None;
+            g.last_overview_kpi_key = None;
+            if let Some(app) = w.upgrade() {
+                g.render_overview_from_live(&app);
             }
         });
     }
@@ -3839,9 +4111,9 @@ mod tests {
         ui.set_disconnect_hint(SharedString::from("Hold View (-) + Menu (+) for 2–3 s"));
         assert!(ui.get_disconnect_hint().contains("View (-) + Menu (+)"));
 
-        // Switch across all 6 tabs and fire layout/callback wiring without Wayland.
+        // Switch across all 7 tabs and fire layout/callback wiring without Wayland.
         ui.set_connected(true);
-        for tab in 0..6 {
+        for tab in 0..7 {
             ui.set_active_tab(tab);
             assert_eq!(ui.get_active_tab(), tab);
         }
@@ -3997,6 +4269,7 @@ mod tests {
             (Tab::Motion, (1410.0, 810.0)),
             (Tab::PowerRgb, (1280.0, 795.0)),
             (Tab::Tester, (1280.0, 690.0)),
+            (Tab::Overview, (1280.0, 830.0)),
         ];
         for (tab, expected) in all_tabs {
             let (w, h) = ideal_window_size(tab);
@@ -4052,10 +4325,12 @@ mod tests {
             ui.set_update_modal_open(false);
             let pill = find_elem(&ui, "app-version-pill");
             let tab6 = find_elem(&ui, "tab-tester-btn");
+            let tab7 = find_elem(&ui, "tab-overview-btn");
             let unsaved = find_elem(&ui, "ram-unsaved-pill");
             let pill_pos = pill.absolute_position();
             let pill_sz = pill.size();
             let tab6_right = tab6.absolute_position().x + tab6.size().width;
+            let tab7_right = tab7.absolute_position().x + tab7.size().width;
             let unsaved_pos = unsaved.absolute_position();
             let unsaved_sz = unsaved.size();
             assert!(pill_sz.width > 0.0 && pill_sz.height > 0.0);
@@ -4066,8 +4341,13 @@ mod tests {
                 pill_sz.width
             );
             assert!(
-                tab6_right <= unsaved_pos.x + 0.5,
-                "6. Tester overlaps RAM unsaved pill at {w}x{h}: {tab6_right} > {}",
+                tab6_right <= tab7.absolute_position().x + 0.5,
+                "6. Tester overlaps 7. Overview at {w}x{h}: {tab6_right} > {}",
+                tab7.absolute_position().x
+            );
+            assert!(
+                tab7_right <= unsaved_pos.x + 0.5,
+                "7. Overview overlaps RAM unsaved pill at {w}x{h}: {tab7_right} > {}",
                 unsaved_pos.x
             );
             assert!(
@@ -4166,5 +4446,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn headless_overview_bento_geometry_and_callbacks() {
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        ui.set_connected(true);
+        ui.set_active_tab(6);
+
+        let find_card = |id: &str| {
+            let el = i_slint_backend_testing::ElementHandle::find_by_element_id(
+                &ui,
+                &format!("TabOverview::{id}"),
+            )
+            .next()
+            .unwrap_or_else(|| panic!("missing TabOverview::{id}"));
+            let p = el.absolute_position();
+            let s = el.size();
+            assert!(s.width > 0.0 && s.height > 0.0, "{id} zero-sized: {s:?}");
+            (p.x, p.y, p.x + s.width, p.y + s.height)
+        };
+
+        for (w, h) in [(920.0_f32, 620.0_f32), (1280.0_f32, 830.0_f32)] {
+            ui.window().set_size(slint::LogicalSize::new(w, h));
+            let (radar_l, radar_t, radar_r, radar_b) = find_card("dual-radar-card");
+            let (usb_l, usb_t, usb_r, usb_b) = find_card("usb-meta-card");
+            let (lay_l, lay_t, lay_r, lay_b) = find_card("layout-rumble-card");
+            let (raw_l, raw_t, raw_r, raw_b) = find_card("raw-axes-card");
+
+            // Horizontal bounds and non-overlapping column/row invariants at both sizes.
+            for (name, l, t, r) in [
+                ("dual-radar-card", radar_l, radar_t, radar_r),
+                ("usb-meta-card", usb_l, usb_t, usb_r),
+                ("layout-rumble-card", lay_l, lay_t, lay_r),
+                ("raw-axes-card", raw_l, raw_t, raw_r),
+            ] {
+                assert!(
+                    l >= 0.0 && t >= 0.0 && r <= w + 0.5,
+                    "{name} out of horizontal/top bounds at {w}x{h}: l={l}, t={t}, r={r}"
+                );
+            }
+            assert!(
+                radar_r <= usb_l + 0.5 && radar_r <= lay_l + 0.5,
+                "dual-radar-card overlaps right column at {w}x{h}: {radar_r} > ({usb_l}, {lay_l})"
+            );
+            assert!(
+                usb_b <= lay_t + 0.5,
+                "usb-meta-card overlaps layout-rumble-card at {w}x{h}: {usb_b} > {lay_t}"
+            );
+            assert!(
+                radar_b <= raw_t + 0.5 && lay_b <= raw_t + 0.5,
+                "Row 2 overlaps raw-axes-card at {w}x{h}: ({radar_b}, {lay_b}) > {raw_t}"
+            );
+
+            // At ideal window height (1280x830), all 4 bento cards must clear the ~28px footer.
+            if w >= 1280.0 {
+                let bottom_limit = h - 28.0 + 0.5;
+                assert!(
+                    raw_b <= bottom_limit,
+                    "raw-axes-card clipped at {w}x{h}: {raw_b} > {bottom_limit}"
+                );
+            }
+
+            let refresh_hits = Rc::new(Cell::new(0));
+            let reset_hits = Rc::new(Cell::new(0));
+            let rf_c = Rc::clone(&refresh_hits);
+            let rs_c = Rc::clone(&reset_hits);
+            ui.on_overview_refresh_usb(move || rf_c.set(rf_c.get() + 1));
+            ui.on_overview_reset_stats(move || rs_c.set(rs_c.get() + 1));
+            ui.invoke_overview_refresh_usb();
+            ui.invoke_overview_reset_stats();
+            assert_eq!(refresh_hits.get(), 1);
+            assert_eq!(reset_hits.get(), 1);
+        }
+
+        let mut left = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE).expect("left radar");
+        let mut right = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE).expect("right radar");
+        let empty = std::collections::VecDeque::new();
+        ui.set_overview_left_radar_image(left.render_frame_image(0.0, 0.0, &empty, 5, 100, true));
+        ui.set_overview_right_radar_image(
+            right.render_frame_image(0.2, -0.3, &empty, 5, 100, true),
+        );
+        assert_eq!(
+            ui.get_overview_left_radar_image().size().width,
+            OVERVIEW_RADAR_SIZE
+        );
+        assert_eq!(
+            ui.get_overview_right_radar_image().size().height,
+            OVERVIEW_RADAR_SIZE
+        );
     }
 }

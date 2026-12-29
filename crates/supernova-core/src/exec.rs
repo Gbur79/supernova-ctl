@@ -13,7 +13,15 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const ALLOWED_BINS: &[&str] = &["curl", "tar", "sha256sum", "ldd", "git", "cargo"];
+pub const ALLOWED_BINS: &[&str] = &[
+    "curl",
+    "tar",
+    "sha256sum",
+    "ldd",
+    "git",
+    "cargo",
+    "journalctl",
+];
 const SANITIZED_PATH: &str = "/usr/bin:/bin:/usr/local/bin";
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 

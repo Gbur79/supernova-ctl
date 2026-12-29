@@ -1,0 +1,369 @@
+// Tab 7: Diagnostic Overview — Bento layout reusing live telemetry, USB topology, and circularity.
+import { Theme } from "theme.slint";
+import {
+    ActionButton,
+    BlueprintPanel,
+    Card,
+    KpiTile,
+    StatusPill,
+} from "widgets.slint";
+
+component MetaRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.text-primary;
+
+    height: 18px;
+    vertical-stretch: 0;
+    spacing: 8px;
+
+    Text {
+        width: 112px;
+        horizontal-stretch: 0;
+        text: root.label;
+        font-size: Theme.fs-meta;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        font-size: Theme.fs-meta;
+        font-family: Theme.font-mono;
+        color: root.value-color;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component CompactTriggerBar inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> raw-value: 0;
+    in property <float> norm-value: 0.0;
+
+    height: 18px;
+    vertical-stretch: 0;
+    spacing: 8px;
+
+    Text {
+        width: 24px;
+        horizontal-stretch: 0;
+        text: root.label;
+        font-size: Theme.fs-meta;
+        font-weight: 700;
+        color: Theme.text-label;
+        vertical-alignment: center;
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Rectangle {
+            height: 10px;
+            vertical-stretch: 0;
+            border-radius: 5px;
+            background: Theme.bg-well;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width * clamp(root.norm-value, 0.0, 1.0);
+                height: parent.height;
+                background: Theme.accent;
+            }
+        }
+    }
+
+    Text {
+        width: 56px;
+        horizontal-stretch: 0;
+        text: root.raw-value + "/255";
+        font-size: Theme.fs-meta;
+        font-family: Theme.font-mono;
+        color: Theme.text-primary;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+export component TabOverview inherits BlueprintPanel {
+    in property <string> hz-text: "0 Hz";
+    in property <string> endpoint-max-short: "EP max: —";
+    in property <string> delay-value: "—";
+    in property <string> delay-sub: "Waiting for samples";
+    in property <string> jitter-value: "—";
+    in property <string> jitter-sub: "ring 0/256 • idle 0";
+    in property <string> samples-value: "0";
+    in property <string> samples-sub: "0x0A/0x03 • idle";
+
+    // Dual 1:1 tiny-skia Rgb8Pixel radar images
+    in property <image> left-radar-image;
+    in property <image> right-radar-image;
+    in property <string> ls-pos-text: "X: 128  Y: 128";
+    in property <string> rs-pos-text: "X: 128  Y: 128";
+    in property <string> ls-circ-text: "No samples";
+    in property <string> rs-circ-text: "No samples";
+
+    // USB / HID descriptor metadata
+    in property <string> vid-pid-text: "3537:100e";
+    in property <string> usage-page-text: "0xFFA0";
+    in property <string> report-lens-text: "OUT 32 B / IN 64 B";
+    in property <string> link-text: "—";
+    in property <string> power-text: "—";
+    in property <string> nodes-text: "—";
+    in property <string> endpoint-max-text: "—";
+    in property <string> source-note: "sysfs read-only";
+
+    // Layout, Triggers & Rumble
+    in property <string> layout-summary: "—";
+    in property <string> triggers-config-summary: "—";
+    in property <string> rumble-summary: "—";
+    in property <int> lt-raw: 0;
+    in property <int> rt-raw: 0;
+    in property <float> lt-norm: 0.0;
+    in property <float> rt-norm: 0.0;
+
+    // Raw axes & buttons
+    in property <string> raw-ls-text: "LS raw (128, 128)  norm (+0.00, +0.00)";
+    in property <string> raw-rs-text: "RS raw (128, 128)  norm (+0.00, +0.00)";
+    in property <string> raw-trig-text: "LT   0/255 (  0%)   RT   0/255 (  0%)";
+    in property <string> accel-text: "0, 0, 0";
+    in property <string> gyro-text: "0, 0, 0";
+    in property <string> pressed-buttons-text: "None";
+
+    callback refresh-usb();
+    callback reset-stats();
+
+    // Header row (fixed height, vertical-stretch: 0)
+    HorizontalLayout {
+        height: 28px;
+        vertical-stretch: 0;
+        spacing: 8px;
+        Text {
+            text: "7. DIAGNOSTIC OVERVIEW";
+            font-size: Theme.fs-title;
+            font-weight: 700;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+        }
+        VerticalLayout { alignment: center; StatusPill { text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+        VerticalLayout { alignment: center; StatusPill { text: "0x0A/0x03"; fg: Theme.text-label; } }
+        VerticalLayout { alignment: center; StatusPill { text: "ZERO-GL"; fg: Theme.green; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.5); } }
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+        VerticalLayout { alignment: center; ActionButton { text: "Refresh USB"; btn-height: 24px; clicked => { root.refresh-usb(); } } }
+        VerticalLayout { alignment: center; ActionButton { text: "Reset Stats"; btn-height: 24px; clicked => { root.reset-stats(); } } }
+    }
+
+    // Bento Row 1: KPI tiles
+    HorizontalLayout {
+        spacing: 10px;
+        vertical-stretch: 0;
+        KpiTile { title: "POLLING (0x0A/0x03)"; value: root.hz-text; sub: root.endpoint-max-short; value-color: Theme.accent; }
+        KpiTile { title: "DELAY (P50 / MEAN)"; value: root.delay-value; sub: root.delay-sub; value-color: Theme.text-primary; }
+        KpiTile { title: "JITTER (σ)"; value: root.jitter-value; sub: root.jitter-sub; value-color: Theme.green; }
+        KpiTile { title: "SAMPLES"; value: root.samples-value; sub: root.samples-sub; value-color: Theme.accent; }
+    }
+
+    // Bento Row 2: Dual 1:1 Radar + USB/HID & Layout/Rumble cards
+    HorizontalLayout {
+        spacing: 10px;
+        vertical-stretch: 1;
+
+        dual-radar-card := Card {
+            horizontal-stretch: 1.3;
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                height: 24px;
+                vertical-stretch: 0;
+                Text {
+                    text: "DUAL STICK RADAR (1:1 Rgb8Pixel • 72×5°)";
+                    font-size: Theme.fs-label;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                VerticalLayout { alignment: center; StatusPill { text: "≤ 60 Hz dirty-only"; fg: Theme.text-muted; } }
+            }
+
+            HorizontalLayout {
+                spacing: 14px;
+                vertical-stretch: 1;
+                alignment: center;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text {
+                        text: "LEFT STICK (LS)";
+                        font-size: Theme.fs-meta;
+                        font-weight: 700;
+                        color: Theme.text-label;
+                        horizontal-alignment: center;
+                    }
+                    overview-ls-radar := Image {
+                        width: 220px;
+                        height: 220px;
+                        horizontal-stretch: 0;
+                        vertical-stretch: 0;
+                        source: root.left-radar-image;
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: root.ls-pos-text;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.ls-circ-text;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.green;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text {
+                        text: "RIGHT STICK (RS)";
+                        font-size: Theme.fs-meta;
+                        font-weight: 700;
+                        color: Theme.text-label;
+                        horizontal-alignment: center;
+                    }
+                    overview-rs-radar := Image {
+                        width: 220px;
+                        height: 220px;
+                        horizontal-stretch: 0;
+                        vertical-stretch: 0;
+                        source: root.right-radar-image;
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: root.rs-pos-text;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.rs-circ-text;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.green;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 10px;
+            horizontal-stretch: 1.0;
+            vertical-stretch: 1;
+
+            usb-meta-card := Card {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "USB / HID DESCRIPTOR";
+                        font-size: Theme.fs-label;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    MetaRow { label: "VID:PID"; value: root.vid-pid-text; value-color: Theme.accent; }
+                    MetaRow { label: "Usage Page"; value: root.usage-page-text; }
+                    MetaRow { label: "Report Lengths"; value: root.report-lens-text; }
+                    MetaRow { label: "Link / Topology"; value: root.link-text; }
+                    MetaRow { label: "Power / Config"; value: root.power-text; }
+                    MetaRow { label: "Kernel Nodes"; value: root.nodes-text; }
+                    MetaRow { label: "USB EP Max Rate"; value: root.endpoint-max-text; value-color: Theme.green; }
+                    Text {
+                        text: root.source-note;
+                        font-size: Theme.fs-meta;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            layout-rumble-card := Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "LAYOUT, TRIGGERS & RUMBLE";
+                        font-size: Theme.fs-label;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    MetaRow { label: "Face / D-Pad"; value: root.layout-summary; }
+                    CompactTriggerBar { label: "LT"; raw-value: root.lt-raw; norm-value: root.lt-norm; }
+                    CompactTriggerBar { label: "RT"; raw-value: root.rt-raw; norm-value: root.rt-norm; }
+                    Text {
+                        text: root.triggers-config-summary;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-label;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.rumble-summary;
+                        font-size: Theme.fs-meta;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-label;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    // Bento Row 3: Raw axes & buttons readout
+    raw-axes-card := Card {
+        vertical-stretch: 0;
+        inner-padding: 10px;
+
+        HorizontalLayout {
+            spacing: 16px;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: "RAW AXES & IMU"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+                Text { text: root.raw-ls-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
+                Text { text: root.raw-rs-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
+                Text { text: root.raw-trig-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; overflow: elide; }
+                Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.imu-accent; overflow: elide; }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0.7;
+                spacing: 2px;
+                Text { text: "PRESSED BUTTONS"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+                Text {
+                    text: root.pressed-buttons-text;
+                    font-size: Theme.fs-body;
+                    font-family: Theme.font-mono;
+                    color: Theme.accent;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

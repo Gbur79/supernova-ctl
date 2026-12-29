@@ -4,6 +4,7 @@
 mod commands;
 mod doctor_cmd;
 mod fleet_cmd;
+mod profile_cmd;
 mod update_cmd;
 
 use std::env;
@@ -40,7 +41,7 @@ use supernova_core::transport::{DEFAULT_TIMEOUT, HidrawTransport, Link, discover
 static SELECTED_DEVICE: OnceLock<Option<String>> = OnceLock::new();
 static FORCE_UNVERIFIED_FW: OnceLock<bool> = OnceLock::new();
 
-fn selected_device() -> Option<&'static str> {
+pub(crate) fn selected_device() -> Option<&'static str> {
     SELECTED_DEVICE.get().and_then(Option::as_deref)
 }
 
@@ -181,6 +182,7 @@ fn run(raw_args: Vec<String>, hint_allow_cached: &mut bool) -> Result<(), CoreEr
         "update" => update_cmd::cmd_update(&args[1..]),
         "doctor" => doctor_cmd::cmd_doctor(&args[1..]),
         "fleet" => fleet_cmd::cmd_fleet(&args[1..]),
+        "profile" => profile_cmd::cmd_profile(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
         "info" => cmd_info(&args[1..]),
         "dump" => cmd_dump(&args[1..]),
@@ -212,7 +214,11 @@ fn print_help() {
          READ-ONLY:\n\
          \t[--device <alias|mac|hidraw>]          Target specific pad when multiple are attached\n\
          \tsupernova-ctl fleet list [--json]      List XInput + alt-mode pads with alias & FW\n\
-         \tsupernova-ctl doctor usb [--json]      Read-only USB-C enumeration & module diagnostics\n\
+         \tsupernova-ctl doctor usb [--json] [--logs] [--no-redact]  Read-only USB-C & kernel log diagnostics\n\
+         \tsupernova-ctl doctor latency [--duration <1..=60>] [--event <eventN>] [--json]  Read-only evdev latency probe\n\
+         \tsupernova-ctl doctor calibration [--stick <left|right|both>] [--duration <1..=60>] [--rest-secs <0..=30>] [--event <eventN>] [--json]  Read-only stick circularity/drift probe\n\
+         \tsupernova-ctl doctor firmware [--current-fw <Vx.y.z>] [--current-dongle-fw <HEX>] [--with-usb] [--logs] [--json]  Read-only FW delta & pre-update checklist\n\
+         \tsupernova-ctl profile <list|match|watch [--interval <2..=3>] [--once]> [--json]  Opt-in RAM-only gaming profiles\n\
          \tsupernova-ctl fleet status [--json]    Waybar-ready compact multi-pad status\n\
          \tsupernova-ctl fleet alias <list|set|remove> ...\n\
          \tsupernova-ctl fleet sync --from <src|backup.json> --to <d1,d2|all> --sections <list> [--dry-run] [--no-save] [--force-unverified-fw] [--json]\n\

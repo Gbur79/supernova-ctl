@@ -95,7 +95,7 @@ export component TabMotion inherits HorizontalLayout {
             Rectangle { horizontal-stretch: 1; background: transparent; }
             VerticalLayout { alignment: center; StatusPill { text: "X"; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
             VerticalLayout { alignment: center; StatusPill { text: "Y"; fg: Theme.green; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.5); } }
-            VerticalLayout { alignment: center; StatusPill { text: "Z"; fg: #D8B4FE; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
+            VerticalLayout { alignment: center; StatusPill { text: "Z"; fg: Theme.imu-accent; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
         }
 
         // Stacked Gyro (top) + Accel (bottom) plot capped at 760x300 physical pixels

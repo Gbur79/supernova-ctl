@@ -325,7 +325,7 @@ pub fn probe_usbc_env_at(root: &Path, kernel_release: Option<&str>) -> UsbcEnv {
     }
 }
 
-fn read_trimmed_file(path: &Path) -> Option<String> {
+pub(crate) fn read_trimmed_file(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -333,7 +333,7 @@ fn read_trimmed_file(path: &Path) -> Option<String> {
 
 /// Reads `HID_UNIQ` from `/sys/class/hidraw/*/device/uevent` mapped by parent USB device name.
 /// Strictly read-only `sysfs` access — never opens `/dev/hidraw*`.
-fn collect_hid_uniq_by_usb_name(hidraw_sysfs: &Path) -> BTreeMap<String, String> {
+pub(crate) fn collect_hid_uniq_by_usb_name(hidraw_sysfs: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Ok(entries) = fs::read_dir(hidraw_sysfs) else {
         return map;
@@ -367,7 +367,7 @@ fn collect_hid_uniq_by_usb_name(hidraw_sysfs: &Path) -> BTreeMap<String, String>
     map
 }
 
-fn match_foreign_fleet_alias(
+pub(crate) fn match_foreign_fleet_alias(
     fleet: Option<&FleetRegistry>,
     hid_uniq: Option<&str>,
     usb_serial: Option<&str>,

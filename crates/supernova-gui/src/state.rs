@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use supernova_core::calibration::CircularityTracker;
 use supernova_core::fleet::FleetRegistry;
 use supernova_core::imu::{AccelXMedian3, GyroBiasCalibrator};
 use supernova_core::model::{
@@ -22,6 +23,8 @@ use supernova_core::snapshot::{BackupFile, BlockDiff, FullStatus, from_hex, to_h
 use supernova_core::transport::DiscoveredDevice;
 use supernova_core::update::{UpdateCheckReport, UpdateInstallReport};
 
+use crate::overview::DiagIntervalRing;
+
 pub const TRAIL_CAP: usize = 128;
 pub const TRAIL_MAX_AGE: Duration = Duration::from_millis(850);
 pub const IMU_HISTORY_CAP: usize = 250;
@@ -36,17 +39,19 @@ pub enum Tab {
     Motion,
     PowerRgb,
     Tester,
+    Overview,
 }
 
 impl Tab {
     #[cfg(test)]
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Buttons,
         Tab::Sticks,
         Tab::Triggers,
         Tab::Motion,
         Tab::PowerRgb,
         Tab::Tester,
+        Tab::Overview,
     ];
 
     #[cfg(test)]
@@ -59,6 +64,7 @@ impl Tab {
             Tab::Motion => "4. Motion",
             Tab::PowerRgb => "5. Power & RGB",
             Tab::Tester => "6. Tester",
+            Tab::Overview => "7. Overview",
         }
     }
 
@@ -68,7 +74,7 @@ impl Tab {
     pub const fn needs_live_stream(self) -> bool {
         matches!(
             self,
-            Tab::Sticks | Tab::Triggers | Tab::Motion | Tab::Tester
+            Tab::Sticks | Tab::Triggers | Tab::Motion | Tab::Tester | Tab::Overview
         )
     }
 }
@@ -420,6 +426,9 @@ pub struct SharedLiveState {
     pub rs_trail_gen: u64,
     pub ls_stats: CircularityStats,
     pub rs_stats: CircularityStats,
+    pub ls_sector_cal: CircularityTracker,
+    pub rs_sector_cal: CircularityTracker,
+    pub diag_intervals: DiagIntervalRing,
     pub accel_history: VecDeque<[i16; 3]>,
     pub gyro_history: VecDeque<[i16; 3]>,
     pub raw_frames: VecDeque<String>,
@@ -448,6 +457,9 @@ impl Default for SharedLiveState {
             rs_trail_gen: 0,
             ls_stats: CircularityStats::default(),
             rs_stats: CircularityStats::default(),
+            ls_sector_cal: CircularityTracker::new("left"),
+            rs_sector_cal: CircularityTracker::new("right"),
+            diag_intervals: DiagIntervalRing::new(),
             accel_history: VecDeque::with_capacity(IMU_HISTORY_CAP),
             gyro_history: VecDeque::with_capacity(IMU_HISTORY_CAP),
             raw_frames: VecDeque::with_capacity(RAW_LOG_CAP),
@@ -509,6 +521,11 @@ impl SharedLiveState {
 
         self.ls_stats.push(lx, ly);
         self.rs_stats.push(rx, ry);
+        self.ls_sector_cal
+            .record_sample(f64::from(lx), f64::from(ly));
+        self.rs_sector_cal
+            .record_sample(f64::from(rx), f64::from(ry));
+        self.diag_intervals.push_timestamp(now);
 
         let filtered_accel = [
             self.accel_x_filter.filter(state.accel[0]),
@@ -585,6 +602,9 @@ impl SharedLiveState {
         self.rs_trail_gen = self.rs_trail_gen.wrapping_add(1);
         self.ls_stats.reset();
         self.rs_stats.reset();
+        self.ls_sector_cal = CircularityTracker::new("left");
+        self.rs_sector_cal = CircularityTracker::new("right");
+        self.diag_intervals.reset();
     }
 
     pub fn reset_imu_state(&mut self) {
@@ -601,6 +621,7 @@ impl SharedLiveState {
         self.stream_active = false;
         self.hz_estimate = 0.0;
         self.window_count = 0;
+        self.diag_intervals.reset();
         self.accel_x_filter.reset();
         self.bias_cal.cancel();
     }
@@ -837,14 +858,16 @@ mod tests {
 
     #[test]
     fn tab_stream_policy_enables_only_live_tabs() {
-        assert_eq!(Tab::ALL.len(), 6);
+        assert_eq!(Tab::ALL.len(), 7);
         assert_eq!(Tab::Buttons.label(), "1. Buttons");
+        assert_eq!(Tab::Overview.label(), "7. Overview");
         assert!(!Tab::Buttons.needs_live_stream());
         assert!(!Tab::PowerRgb.needs_live_stream());
         assert!(Tab::Sticks.needs_live_stream());
         assert!(Tab::Triggers.needs_live_stream());
         assert!(Tab::Motion.needs_live_stream());
         assert!(Tab::Tester.needs_live_stream());
+        assert!(Tab::Overview.needs_live_stream());
     }
 
     #[test]

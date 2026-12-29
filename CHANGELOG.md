@@ -5,6 +5,22 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+Read-only diagnostics suite (`doctor usb/latency/calibration/firmware`), `7. Overview` bento tab, opt-in RAM-only Gaming Profiles, and hardened verification gates.
+
+### Added
+- `supernova-core::usb_topology` + `supernova-ctl doctor usb [--json] [--logs] [--no-redact]`: single-pass `sysfs` USB topology forensics (`speed`, `ifaces`, `power`, `0xFFA0` descriptor check, `hidraw*`, `event*`), optional bounded `journalctl -k` inspection (`exec::ALLOWED_BINS`), redaction of serials, MACs, and monotonic hostnames, and `usbhid`/`xhci_hcd` error parsing.
+- `supernova-core::latency` + `supernova-ctl doctor latency [--duration <1..=60>] [--event <eventN>] [--json]`: non-root read-only `evdev` latency probe (`O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW`, zero `EVIOCGRAB`, zero `hidraw`), `CLOCK_MONOTONIC` pre-drain, `evdev_p50_interval_us`, jitter, `p99`, `dropped_batches`, `(capped at 200000)` indicator, and `usb_endpoint_max_hz` from `ep_*/bInterval` + `speed`.
+- `supernova-core::calibration` + `supernova-ctl doctor calibration [--stick <left|right|both>] [--duration <1..=60>] [--rest-secs <0..=30>] [--event <eventN>] [--json]`: `72 × 5°` edge circularity RMSE, axis asymmetry, `RestDriftTracker`, `SYN_DROPPED` resync via `EVIOCGABS`, and optional single-line TTY progress counter on `stderr`.
+- `supernova-gui` **7. Overview** bento tab (`overview.rs`, `ui/tab_overview.slint`): ZERO-GL 1:1 `Rgb8Pixel` dual stick radar, `DiagIntervalRing` KPIs (polling/delay/jitter/samples), USB/HID metadata, layout/triggers/rumble, raw axes/IMU view, `Theme.imu-accent` token, and headless geometry assertions at `1280×830` and `920×620`.
+- `supernova-core::fw_intel` + `supernova-ctl doctor firmware [--current-fw <Vx.y.z>] [--current-dongle-fw <HEX>] [--with-usb] [--logs] [--json]`: read-only firmware delta vs `fleet.json`, `V1.1.9`/`V1.2.4` block annotations, backup directory inspection, USB cable readiness, and pre-update checklist (hard-blocked `0x53/*` and `0x84/0x03`, always redacted).
+- `supernova-core::profiles` + `supernova-ctl profile <list|match|watch [--interval <2..=3>] [--once]> [--json]`: opt-in RAM-only Gaming Profiles (`supernova-profiles/1`), strict `uid == geteuid()` dual `/proc/<pid>` verification, NUL-delimited `/proc/<pid>/cmdline` matching (handles Steam/Proton wrappers without raw `cmdline` logging), pre-normalized match patterns, non-blocking `HidLock` yield on `DeviceBusy`, baseline snapshot overlay & restore (zero `SaveConfigPage`), `device_type` + untrimmed control-char validation, `--once` non-reverting mode, and `poll()` prompt `SIGINT`/`SIGTERM` wake-up.
+
+### Changed
+- `dev-tools/verify-rust.sh`: extended `ZERO-GL` `ldd` check to reject `libudev.so`, `libevdev.so`, and `libdbus`; added static fail-closed `udev` rule lint (`0666`, broad `event*`, `idVendor=="3537"`); fail-closed when an explicit `--mutants-filter` matches `0` mutants.
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.4.0`.
+
 ## [0.3.3] - 2026-12-28
 
 Cross-process IPC coexistence, confidence-gated alt-mode tray slots, serialized `fleet.json` RMW, and cleanup hardening.
