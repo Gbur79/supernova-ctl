@@ -422,6 +422,45 @@ pub fn replace_macro<L: Link>(
     Ok(())
 }
 
+/// Matches `WireHue` read-back accounting for `T4NPro` `V1.2.4` FW degree rounding.
+fn wire_hue_readback_matches(expected: u8, actual: u8) -> bool {
+    actual == expected
+        || (expected > 0 && actual == expected - 1)
+        || (expected == u8::MAX && actual == 0)
+}
+
+/// Compares a SET target block against GET read-back bytes.
+///
+/// All opcodes except `SetLightColor` require strict byte-for-byte equality.
+// QUIRK: Live T4NPro FW (`3537:100e`, `V1.2.4`) converts `WireHue` (`0..=255`) via truncated
+// integer degrees (`h -> deg -> h`) with `360 -> 0` wrap, so RAM read-back returns `h - 1`
+// on probed values `{1, 42, 58, 59, 128, 254}` (exact on `0` and `170`), wraps `255 -> 0`,
+// and zeroes inactive LEDs beyond `LightZone::active_led_count()`. `zone`, `s`, and `v` are exact.
+fn block_readback_matches(set_op: AllowedOpcode, expected: &[u8], actual: &[u8]) -> bool {
+    if set_op != AllowedOpcode::SetLightColor {
+        return actual == expected;
+    }
+    if expected.len() != 13 || actual.len() != 13 {
+        return false;
+    }
+    let Ok(zone) = LightZone::try_from_u8(expected[0]) else {
+        return false;
+    };
+    if actual[0] != expected[0] {
+        return false;
+    }
+    let active_end = 1 + zone.active_led_count().saturating_mul(3);
+    for (exp, act) in expected[1..active_end]
+        .chunks_exact(3)
+        .zip(actual[1..active_end].chunks_exact(3))
+    {
+        if !wire_hue_readback_matches(exp[0], act[0]) || act[1] != exp[1] || act[2] != exp[2] {
+            return false;
+        }
+    }
+    expected[active_end..].iter().all(|&b| b == 0) && actual[active_end..].iter().all(|&b| b == 0)
+}
+
 /// Writes raw bytes, verifies read-back equality, and attempts rollback to `before` on error.
 fn write_verify_or_rollback<L: Link>(
     link: &mut L,
@@ -461,7 +500,7 @@ fn write_verify_or_rollback<L: Link>(
         }
     };
 
-    if after != target {
+    if !block_readback_matches(set_op, target, &after) {
         return match rollback_block(link, get_op, get_payload, set_op, before) {
             Ok(()) => Err(CoreError::VerifyMismatch {
                 label: label.to_owned(),
@@ -493,7 +532,7 @@ fn rollback_block<L: Link>(
     let ack = link.request(set_op, before)?;
     check_set_status(set_op, &ack)?;
     let check = link.request(get_op, get_payload)?;
-    if check != before {
+    if !block_readback_matches(set_op, before, &check) {
         return Err(CoreError::BlockMismatch {
             key: format!("{set_op:?}"),
             detail: format!(
@@ -2071,5 +2110,240 @@ mod tests {
                 .iter()
                 .any(|(op, _)| *op == AllowedOpcode::SetLightColor)
         );
+    }
+
+    #[test]
+    fn block_readback_matches_light_color_quirk_and_strict_bounds() {
+        // Non-SetLightColor opcodes stay strict byte-for-byte.
+        assert!(block_readback_matches(
+            AllowedOpcode::SetVibrateParam,
+            &[0x4b, 0x4b],
+            &[0x4b, 0x4b]
+        ));
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetVibrateParam,
+            &[0x4b, 0x4b],
+            &[0x4a, 0x4b]
+        ));
+
+        // Length and zone validation (zeroed payloads catch `||` -> `&&` mutant).
+        let panel_zero = [0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel_zero[..12],
+            &panel_zero[..12]
+        ));
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel_zero,
+            &panel_zero[..12]
+        ));
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel_zero[..12],
+            &panel_zero
+        ));
+        let mut invalid_zone = [0u8; 13];
+        invalid_zone[0] = 7;
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &invalid_zone,
+            &invalid_zone
+        ));
+
+        // Single-LED Panel zone (0x04): 0x3b -> 0x3a PASS, exact PASS, wrap 255 -> 0 PASS.
+        let panel =
+            |h: u8, s: u8, v: u8| -> [u8; 13] { [0x04, h, s, v, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0x3b, 0x4d, 0x5a),
+            &panel(0x3a, 0x4d, 0x5a)
+        ));
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0x00, 0x4d, 0x5a),
+            &panel(0x00, 0x4d, 0x5a)
+        ));
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0xaa, 0x64, 0x32),
+            &panel(0xaa, 0x64, 0x32)
+        ));
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0x01, 0x4d, 0x5a),
+            &panel(0x00, 0x4d, 0x5a)
+        ));
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0xff, 0x4d, 0x5a),
+            &panel(0x00, 0x4d, 0x5a)
+        ));
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0xff, 0x4d, 0x5a),
+            &panel(0xfe, 0x4d, 0x5a)
+        ));
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0xff, 0x4d, 0x5a),
+            &panel(0xff, 0x4d, 0x5a)
+        ));
+
+        // Reject out-of-tolerance hue drift, wrap from non-255, zone/S/V mismatch, and inactive LED noise.
+        for (exp, act) in [
+            (panel(0x3b, 0x4d, 0x5a), panel(0x39, 0x4d, 0x5a)), // -2
+            (panel(0x3b, 0x4d, 0x5a), panel(0x3c, 0x4d, 0x5a)), // +1
+            (panel(0x00, 0x4d, 0x5a), panel(0xff, 0x4d, 0x5a)), // 0 -> 255 forbidden
+            (panel(0x00, 0x4d, 0x5a), panel(0x01, 0x4d, 0x5a)), // 0 -> 1 forbidden
+            (panel(0xfe, 0x4d, 0x5a), panel(0x00, 0x4d, 0x5a)), // 254 -> 0 forbidden
+            (panel(0xff, 0x4d, 0x5a), panel(0x01, 0x4d, 0x5a)), // 255 -> 1 forbidden
+            (panel(0xff, 0x4d, 0x5a), panel(0xfd, 0x4d, 0x5a)), // 255 -> 253 forbidden
+            (panel(0x3b, 0x4d, 0x5a), panel(0x3b, 0x4e, 0x5a)), // S mismatch
+            (panel(0x3b, 0x4d, 0x5a), panel(0x3b, 0x4d, 0x59)), // V mismatch
+        ] {
+            assert!(
+                !block_readback_matches(AllowedOpcode::SetLightColor, &exp, &act),
+                "expected mismatch for {exp:?} vs {act:?}"
+            );
+        }
+        let mut wrong_zone = panel(0x3b, 0x4d, 0x5a);
+        wrong_zone[0] = 0x00;
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0x3b, 0x4d, 0x5a),
+            &wrong_zone
+        ));
+        let mut dirty_inactive = panel(0x3b, 0x4d, 0x5a);
+        dirty_inactive[4] = 0x01;
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &panel(0x3b, 0x4d, 0x5a),
+            &dirty_inactive
+        ));
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &dirty_inactive,
+            &panel(0x3b, 0x4d, 0x5a)
+        ));
+
+        // 4-LED Abxy zone (0x05): validate all 4 active LEDs strictly.
+        let abxy_exp = [0x05, 42, 100, 50, 59, 77, 90, 255, 80, 60, 128, 90, 40];
+        let abxy_ok = [0x05, 41, 100, 50, 58, 77, 90, 0, 80, 60, 127, 90, 40];
+        let mut abxy_bad_last = abxy_ok;
+        abxy_bad_last[10] = 126; // LED3 off by -2
+        assert!(block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &abxy_exp,
+            &abxy_ok
+        ));
+        assert!(!block_readback_matches(
+            AllowedOpcode::SetLightColor,
+            &abxy_exp,
+            &abxy_bad_last
+        ));
+    }
+
+    #[test]
+    fn write_rollback_and_restore_backup_handle_light_color_hue_truncation() {
+        struct HueQuirkLink {
+            inner: MockLink,
+            /// Optional fixed offset applied to Panel LED0 hue on `SetLightColor`.
+            override_hue: Option<u8>,
+            /// Optional override used on rollback read-back when `after` differed.
+            hue_fn: fn(u8) -> u8,
+        }
+        impl Link for HueQuirkLink {
+            fn connection_kind(&self) -> ConnectionKind {
+                self.inner.connection_kind()
+            }
+
+            fn request(&mut self, op: AllowedOpcode, payload: &[u8]) -> Result<Vec<u8>, CoreError> {
+                if op == AllowedOpcode::SetLightColor {
+                    let mut stored = payload.to_vec();
+                    if stored[0] == LightZone::Panel as u8 {
+                        stored[1] = self.override_hue.unwrap_or((self.hue_fn)(stored[1]));
+                    }
+                    self.inner.writes.push((op, payload.to_vec()));
+                    self.inner.blocks.insert(
+                        MockLink::key_for(AllowedOpcode::GetLightColor, &[stored[0]]),
+                        stored,
+                    );
+                    return Ok(vec![0x00]);
+                }
+                self.inner.request(op, payload)
+            }
+
+            fn read_raw_report(
+                &mut self,
+                timeout: std::time::Duration,
+            ) -> Result<Option<[u8; crate::protocol::IN_REPORT_LEN]>, CoreError> {
+                self.inner.read_raw_report(timeout)
+            }
+        }
+
+        // Exact live T4NPro FW quirk: 0x3b -> 0x3a, 0x3a -> 0x39, 0xff -> 0x00.
+        let fw_trunc = |h: u8| -> u8 { if h == 0 || h == u8::MAX { 0 } else { h - 1 } };
+
+        // 1) write_verify_or_rollback accepts 0x3b -> 0x3a.
+        let mut link = HueQuirkLink {
+            inner: MockLink::new_default(),
+            override_hue: None,
+            hue_fn: fw_trunc,
+        };
+        let panel_before = vec![0x04, 0x3a, 0x4d, 0x5a, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let panel_target = vec![0x04, 0x3b, 0x4d, 0x5a, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let after = write_verify_or_rollback(
+            &mut link,
+            "light_color-04",
+            AllowedOpcode::GetLightColor,
+            &[0x04],
+            AllowedOpcode::SetLightColor,
+            &panel_before,
+            &panel_target,
+        )
+        .unwrap();
+        assert_eq!(after[1], 0x3a);
+
+        // 2) rollback_block accepts non-idempotent 0x3a -> 0x39 read-back without RollbackFailed.
+        rollback_block(
+            &mut link,
+            AllowedOpcode::GetLightColor,
+            &[0x04],
+            AllowedOpcode::SetLightColor,
+            &panel_before,
+        )
+        .unwrap();
+
+        // 3) Out-of-tolerance hue drift (0x39 for 0x3b) triggers VerifyMismatch + clean rollback.
+        let mut drift_link = HueQuirkLink {
+            inner: MockLink::new_default(),
+            override_hue: Some(0x39),
+            hue_fn: fw_trunc,
+        };
+        let err = write_verify_or_rollback(
+            &mut drift_link,
+            "light_color-04",
+            AllowedOpcode::GetLightColor,
+            &[0x04],
+            AllowedOpcode::SetLightColor,
+            &panel_before,
+            &panel_target,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::VerifyMismatch { .. }));
+
+        // 4) restore_backup of light_color/04 with 0x3b succeeds under FW hue truncation.
+        let mut restore_link = HueQuirkLink {
+            inner: MockLink::new_default(),
+            override_hue: None,
+            hue_fn: fw_trunc,
+        };
+        let mut backup = read_snapshot(&mut restore_link.inner, false).unwrap();
+        backup
+            .blocks
+            .insert("light_color/04".to_owned(), to_hex(&panel_target));
+        let report = restore_backup(&mut restore_link, &backup, NO_BACKUP, false).unwrap();
+        assert_eq!(report.changed_blocks, vec!["light_color/04".to_owned()]);
     }
 }

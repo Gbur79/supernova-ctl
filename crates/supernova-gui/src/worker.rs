@@ -1472,10 +1472,7 @@ impl WorkerRunner {
                     })
                     .map_err(|e| tx_err(&format!("Light zone {} write failed", lc.zone), e))?;
                     Ok(Some(WorkerEvent::OpOk {
-                        message: format!(
-                            "Applied LED zone {} (WireHue exact, read-back OK)",
-                            lc.zone
-                        ),
+                        message: format!("Applied LED zone {} (RMW + read-back OK)", lc.zone),
                         dirty: res.changed,
                     }))
                 });

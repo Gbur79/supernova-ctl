@@ -784,7 +784,7 @@ pub fn pad_read_only_note(pad: &AssignedPad, demo: bool) -> Option<&'static str>
         }
     } else if pad.is_busy {
         if pad.is_gui_busy {
-            Some("Mode: Busy (GUI holds this controller)")
+            Some("Mode: Read-only (telemetry synced from GUI)")
         } else {
             Some("Mode: Busy (device lock held)")
         }
@@ -1958,7 +1958,7 @@ mod tests {
         assert!(!gui_busy_pad.can_write);
         assert_eq!(
             pad_read_only_note(gui_busy_pad, false),
-            Some("Mode: Busy (GUI holds this controller)")
+            Some("Mode: Read-only (telemetry synced from GUI)")
         );
 
         let unverified_snap = TraySnapshot {
@@ -2210,7 +2210,7 @@ mod tests {
         );
         let (title, desc) = build_pad_tooltip_text(gui_pad, false, None);
         assert_eq!(title, "Pad 1 (PadAlpha) — 97% • GUI Active");
-        assert!(desc.contains("Mode: Busy (GUI holds this controller)"));
+        assert!(desc.contains("Mode: Read-only (telemetry synced from GUI)"));
         assert!(desc.contains("Battery: 97%"));
 
         let lock_with_bat_snap = TraySnapshot {
@@ -2233,7 +2233,7 @@ mod tests {
         assert_eq!(title, "Pad 1 (PadAlpha) — 97% • Busy");
         assert!(desc.contains("Mode: Busy (device lock held)"));
         assert!(desc.contains("Battery: 97%"));
-        assert!(!desc.contains("GUI holds this controller"));
+        assert!(!desc.contains("telemetry synced from GUI"));
 
         let lock_no_bat_snap = TraySnapshot {
             connected: true,
@@ -2276,7 +2276,7 @@ mod tests {
         );
         let (title, desc) = build_pad_tooltip_text(gui_no_bat_pad, false, None);
         assert_eq!(title, "Pad 1 (PadAlpha) — GUI Active");
-        assert!(desc.contains("Mode: Busy (GUI holds this controller)"));
+        assert!(desc.contains("Mode: Read-only (telemetry synced from GUI)"));
         assert!(!desc.contains("Battery:"));
 
         let gui_charging_no_pct_snap = TraySnapshot {
@@ -2332,7 +2332,7 @@ mod tests {
         assert!(assigned[0].is_gui_busy);
         assert_eq!(
             pad_read_only_note(&assigned[0], false),
-            Some("Mode: Busy (GUI holds this controller)")
+            Some("Mode: Read-only (telemetry synced from GUI)")
         );
 
         // Open idle GUI (busy=false) with absent/malformed MAC synthesizes "xinput" as "primary".

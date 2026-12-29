@@ -4335,10 +4335,11 @@ mod tests {
             let unsaved_sz = unsaved.size();
             assert!(pill_sz.width > 0.0 && pill_sz.height > 0.0);
             assert!(
-                pill_pos.x + pill_sz.width <= w + 0.5,
-                "App version pill clips right edge at {w}x{h}: {} + {} > {w}",
+                pill_pos.x + pill_sz.width <= w - 8.0,
+                "App version pill violates right padding at {w}x{h}: {} + {} > {}",
                 pill_pos.x,
-                pill_sz.width
+                pill_sz.width,
+                w - 8.0
             );
             assert!(
                 tab6_right <= tab7.absolute_position().x + 0.5,
@@ -4346,8 +4347,8 @@ mod tests {
                 tab7.absolute_position().x
             );
             assert!(
-                tab7_right <= unsaved_pos.x + 0.5,
-                "7. Overview overlaps RAM unsaved pill at {w}x{h}: {tab7_right} > {}",
+                unsaved_pos.x - tab7_right >= 16.0,
+                "7. Overview spacer gap < 16px at {w}x{h}: {} - {tab7_right} < 16.0",
                 unsaved_pos.x
             );
             assert!(
@@ -4375,13 +4376,27 @@ mod tests {
             );
             apply_view_to_ui(&ui, &view, true);
             let pill = find_elem(&ui, "app-version-pill");
+            let tab7 = find_elem(&ui, "tab-overview-btn");
+            let unsaved = find_elem(&ui, "ram-unsaved-pill");
             let banner = find_elem(&ui, "update-banner");
             let dismiss_btn = find_elem(&ui, "update-banner-dismiss-btn");
             let details_btn = find_elem(&ui, "update-banner-details-btn");
             let install_btn = find_elem(&ui, "update-banner-install-btn");
+            let pill_pos = pill.absolute_position();
+            let pill_sz = pill.size();
+            let tab7_right = tab7.absolute_position().x + tab7.size().width;
+            let unsaved_pos = unsaved.absolute_position();
             assert!(
-                pill.absolute_position().x + pill.size().width <= w + 0.5,
-                "update pill clips right edge at {w}x{h}"
+                pill_pos.x + pill_sz.width <= w - 8.0,
+                "update pill violates right padding at {w}x{h}: {} + {} > {}",
+                pill_pos.x,
+                pill_sz.width,
+                w - 8.0
+            );
+            assert!(
+                unsaved_pos.x - tab7_right >= 16.0,
+                "update state 7. Overview spacer gap < 16px at {w}x{h}: {} - {tab7_right} < 16.0",
+                unsaved_pos.x
             );
             assert!(
                 (banner.size().height - 34.0).abs() < 0.5,

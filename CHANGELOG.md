@@ -5,6 +5,19 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-29
+
+Hotfix release for live `T4NPro` `WireHue` read-back truncation, Ubuntu CI `920×620` tab-bar geometry, and tray IPC read-only status copy.
+
+### Fixed
+- `supernova-core::ops`: added `wire_hue_readback_matches` and `block_readback_matches` helpers and wired them into both `write_verify_or_rollback` and `rollback_block`. Matches live `T4NPro` (`V1.2.4`, `3537:100e`) integer degree round-trip (`WireHue` `-1` truncation for probed values `{1, 42, 58, 59, 128, 254}`, exact on `0`/`170`, `255 -> 0` wrap) while keeping `zone`, `s`, `v`, and zeroed inactive LED bytes strict and keeping all non-`SetLightColor` opcodes byte-for-byte exact. Fixes `Identify Pad` failures and non-idempotent `WireHue` rollbacks across `rgb color`, `restore_backup`, profiles, and sync.
+- `supernova-gui`: reduced `TabButton` horizontal padding from `14px` to `10px` (`+56px` margin across 7 tabs) to fix the `920×620` Ubuntu CI pill clip (`839 + 83 > 920`); hardened `headless_update_geometry_at_min_and_default_sizes` to assert `pill_right <= w - 8.0` and `unsaved_x - tab7_right >= 16.0` in both idle and update-available states.
+
+### Changed
+- `supernova-gui::worker`: updated LED zone write status message from `"WireHue exact, read-back OK"` to `"RMW + read-back OK"`.
+- `supernova-tray`: updated GUI-synced read-only mode copy from `"Mode: Busy (GUI holds this controller)"` to `"Mode: Read-only (telemetry synced from GUI)"` and aligned all unit tests.
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.4.2`.
+
 ## [0.4.1] - 2026-12-29
 
 Hardening release for `doctor usb`, `doctor latency`, `doctor calibration`, and subprocess pipe handling.
