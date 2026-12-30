@@ -5,6 +5,22 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-30
+
+Diagnostic Overview telemetry truth, link-quality grading, RAM-only A/B baseline pinning, passive `sysfs` warnings, and zero-jitter layout hardening.
+
+### Added
+- `supernova-gui::overview`: deterministic `LinkQualityGrade` (`WAITING`, `EXCELLENT`, `FAIR`, `SPIKES`) and `LinkQualityReport` (`missed_slots` `> 1.5× p50`, `burst_pairs` `< 4.0 ms`, `tail_spread_us`, `max_active_us`) displayed in the `TabOverview` header pill and enriched KPI sub-labels.
+- `supernova-gui`: RAM-only, OPSEC-clean `Pin Baseline` A/B comparison (`USB-C 3537:100e` / `Dongle 3537:103e`, zero MAC/serial/disk persistence) that survives disconnect/reconnect and `Reset Stats`.
+- `supernova-gui::overview`: passive `sysfs` topology warnings (`hub_hops` indirect hub indicator and `power=auto` USB autosuspend warning in amber), explicit separation of USB descriptor cap (`EP cap: 1000 Hz`), `0x0A/0x03` stream rate, and `evdev` (`doctor latency`), merged `Vendor HID` row, and the Hall rim `~12–14%` circularity RMSE note.
+
+### Fixed
+- `supernova-gui`: eliminated the `9 Hz` polling rate drop on idle `0x0A/0x03` heartbeats and transient RMW writes via $O(1)$ `DiagIntervalRing::active_hz()`, `is_idle_throttled()`, and lossless `pause_stream_for_tx()` / `on_stream_resumed()` transitions in `StreamLease`; synchronized top-bar `poll-hz-pill` and `samples_sub` (`live` / `idle (~10 Hz) • gaps` / `off • gaps`).
+- `supernova-gui`: locked `KpiTile`, `Overview` `RAW AXES & IMU` / `PRESSED BUTTONS`, `Tester` `LIVE PRESSED BUTTONS` / `ANALOG & IMU SNAPSHOT`, `Hz` pills, and footer `live-hz-text` widths (`min-width: 0px; preferred-width: 0px; overflow: elide`) to prevent horizontal layout jitter during live telemetry updates, backed by headless Slint geometry regression tests at `920×620` and `1280×830`.
+
+### Changed
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.4.3`.
+
 ## [0.4.2] - 2026-12-29
 
 Hotfix release for live `T4NPro` `WireHue` read-back truncation, Ubuntu CI `920×620` tab-bar geometry, and tray IPC read-only status copy.

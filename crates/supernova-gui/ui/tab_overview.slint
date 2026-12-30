@@ -93,13 +93,18 @@ component CompactTriggerBar inherits HorizontalLayout {
 
 export component TabOverview inherits BlueprintPanel {
     in property <string> hz-text: "0 Hz";
-    in property <string> endpoint-max-short: "EP max: —";
+    in property <string> endpoint-max-short: "EP cap: —";
+    in property <string> link-quality-text: "LINK: WAITING";
+    in property <int> link-quality-grade: 0;
+    in property <string> pin-btn-text: "Pin Baseline";
+    in property <bool> baseline-active: false;
+    in property <string> baseline-delta-text: "";
     in property <string> delay-value: "—";
     in property <string> delay-sub: "Waiting for samples";
     in property <string> jitter-value: "—";
-    in property <string> jitter-sub: "ring 0/256 • idle 0";
+    in property <string> jitter-sub: "ring 0/256 • miss 0 • burst 0";
     in property <string> samples-value: "0";
-    in property <string> samples-sub: "0x0A/0x03 • idle";
+    in property <string> samples-sub: "0x0A/0x03 • off • gaps 0";
 
     // Dual 1:1 tiny-skia Rgb8Pixel radar images
     in property <image> left-radar-image;
@@ -111,10 +116,11 @@ export component TabOverview inherits BlueprintPanel {
 
     // USB / HID descriptor metadata
     in property <string> vid-pid-text: "3537:100e";
-    in property <string> usage-page-text: "0xFFA0";
-    in property <string> report-lens-text: "OUT 32 B / IN 64 B";
+    in property <string> vendor-hid-text: "0xFFA0 • OUT 32 B / IN 64 B";
     in property <string> link-text: "—";
     in property <string> power-text: "—";
+    in property <bool> hub-warn: false;
+    in property <bool> power-warn: false;
     in property <string> nodes-text: "—";
     in property <string> endpoint-max-text: "—";
     in property <string> source-note: "sysfs read-only";
@@ -138,6 +144,7 @@ export component TabOverview inherits BlueprintPanel {
 
     callback refresh-usb();
     callback reset-stats();
+    callback toggle-pin();
 
     // Header row (fixed height, vertical-stretch: 0)
     HorizontalLayout {
@@ -151,22 +158,49 @@ export component TabOverview inherits BlueprintPanel {
             color: Theme.text-primary;
             vertical-alignment: center;
         }
-        VerticalLayout { alignment: center; StatusPill { text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
-        VerticalLayout { alignment: center; StatusPill { text: "0x0A/0x03"; fg: Theme.text-label; } }
+        VerticalLayout { alignment: center; StatusPill { min-width: 60px; text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+        VerticalLayout {
+            alignment: center;
+            link-quality-pill := StatusPill {
+                text: root.link-quality-text;
+                fg: root.link-quality-grade == 1
+                    ? Theme.green
+                    : root.link-quality-grade == 2
+                        ? Theme.accent
+                        : root.link-quality-grade == 3
+                            ? Theme.amber
+                            : Theme.text-label;
+                bg: root.link-quality-grade == 1
+                    ? Theme.green-soft
+                    : root.link-quality-grade == 2
+                        ? Theme.accent-soft
+                        : root.link-quality-grade == 3
+                            ? Theme.amber-soft
+                            : Theme.bg-control;
+                border-col: root.link-quality-grade == 1
+                    ? Theme.green.with-alpha(0.5)
+                    : root.link-quality-grade == 2
+                        ? Theme.accent-mid
+                        : root.link-quality-grade == 3
+                            ? Theme.amber.with-alpha(0.5)
+                            : Theme.border;
+            }
+        }
         VerticalLayout { alignment: center; StatusPill { text: "ZERO-GL"; fg: Theme.green; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.5); } }
         Rectangle { horizontal-stretch: 1; background: transparent; }
-        VerticalLayout { alignment: center; ActionButton { text: "Refresh USB"; btn-height: 24px; clicked => { root.refresh-usb(); } } }
-        VerticalLayout { alignment: center; ActionButton { text: "Reset Stats"; btn-height: 24px; clicked => { root.reset-stats(); } } }
+        VerticalLayout { alignment: center; pin-baseline-btn := ActionButton { text: root.pin-btn-text; active: root.baseline-active; btn-height: 24px; clicked => { root.toggle-pin(); } } }
+        VerticalLayout { alignment: center; refresh-usb-btn := ActionButton { text: "Refresh USB"; btn-height: 24px; clicked => { root.refresh-usb(); } } }
+        VerticalLayout { alignment: center; reset-stats-btn := ActionButton { text: "Reset Stats"; btn-height: 24px; clicked => { root.reset-stats(); } } }
     }
 
     // Bento Row 1: KPI tiles
     HorizontalLayout {
         spacing: 10px;
         vertical-stretch: 0;
-        KpiTile { title: "POLLING (0x0A/0x03)"; value: root.hz-text; sub: root.endpoint-max-short; value-color: Theme.accent; }
-        KpiTile { title: "DELAY (P50 / MEAN)"; value: root.delay-value; sub: root.delay-sub; value-color: Theme.text-primary; }
-        KpiTile { title: "JITTER (σ)"; value: root.jitter-value; sub: root.jitter-sub; value-color: Theme.green; }
-        KpiTile { title: "SAMPLES"; value: root.samples-value; sub: root.samples-sub; value-color: Theme.accent; }
+        kpi-polling-tile := KpiTile { title: "POLLING (0x0A/0x03)"; value: root.hz-text; sub: root.endpoint-max-short; value-color: Theme.accent; }
+        kpi-delay-tile := KpiTile { title: "DELAY (P50 / MEAN)"; value: root.delay-value; sub: root.delay-sub; value-color: Theme.text-primary; }
+        kpi-jitter-tile := KpiTile { title: "JITTER (σ)"; value: root.jitter-value; sub: root.jitter-sub; value-color: Theme.green; }
+        kpi-samples-tile := KpiTile { title: "SAMPLES"; value: root.samples-value; sub: root.samples-sub; value-color: Theme.accent; }
     }
 
     // Bento Row 2: Dual 1:1 Radar + USB/HID & Layout/Rumble cards
@@ -177,6 +211,9 @@ export component TabOverview inherits BlueprintPanel {
         dual-radar-card := Card {
             horizontal-stretch: 1.3;
             vertical-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            clip: true;
 
             HorizontalLayout {
                 height: 24px;
@@ -268,12 +305,25 @@ export component TabOverview inherits BlueprintPanel {
                     }
                 }
             }
+
+            Text {
+                text: root.baseline-active
+                    ? root.baseline-delta-text
+                    : "Hall rim note: ~12–14% circularity RMSE is normal raw 0x0A/0x03 outer corner margin.";
+                font-size: Theme.fs-meta;
+                font-family: root.baseline-active ? Theme.font-mono : "";
+                color: root.baseline-active ? Theme.accent : Theme.text-muted;
+                overflow: elide;
+                vertical-stretch: 0;
+            }
         }
 
         VerticalLayout {
             spacing: 10px;
             horizontal-stretch: 1.0;
             vertical-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
 
             usb-meta-card := Card {
                 vertical-stretch: 1;
@@ -286,16 +336,15 @@ export component TabOverview inherits BlueprintPanel {
                         color: Theme.text-primary;
                     }
                     MetaRow { label: "VID:PID"; value: root.vid-pid-text; value-color: Theme.accent; }
-                    MetaRow { label: "Usage Page"; value: root.usage-page-text; }
-                    MetaRow { label: "Report Lengths"; value: root.report-lens-text; }
-                    MetaRow { label: "Link / Topology"; value: root.link-text; }
-                    MetaRow { label: "Power / Config"; value: root.power-text; }
+                    MetaRow { label: "Vendor HID"; value: root.vendor-hid-text; }
+                    MetaRow { label: "Link / Topology"; value: root.link-text; value-color: root.hub-warn ? Theme.amber : Theme.text-primary; }
+                    MetaRow { label: "Power / Policy"; value: root.power-text; value-color: root.power-warn ? Theme.amber : Theme.text-primary; }
                     MetaRow { label: "Kernel Nodes"; value: root.nodes-text; }
                     MetaRow { label: "USB EP Max Rate"; value: root.endpoint-max-text; value-color: Theme.green; }
                     Text {
                         text: root.source-note;
                         font-size: Theme.fs-meta;
-                        color: Theme.text-muted;
+                        color: (root.hub-warn || root.power-warn) ? Theme.amber : Theme.text-muted;
                         overflow: elide;
                     }
                 }
@@ -342,8 +391,10 @@ export component TabOverview inherits BlueprintPanel {
             spacing: 16px;
             vertical-stretch: 0;
 
-            VerticalLayout {
+            raw-axes-col := VerticalLayout {
                 horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
                 spacing: 2px;
                 Text { text: "RAW AXES & IMU"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
                 Text { text: root.raw-ls-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
@@ -352,11 +403,14 @@ export component TabOverview inherits BlueprintPanel {
                 Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.imu-accent; overflow: elide; }
             }
 
-            VerticalLayout {
+            pressed-buttons-col := VerticalLayout {
                 horizontal-stretch: 0.7;
+                min-width: 0px;
+                preferred-width: 0px;
                 spacing: 2px;
                 Text { text: "PRESSED BUTTONS"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
                 Text {
+                    min-width: 0px;
                     text: root.pressed-buttons-text;
                     font-size: Theme.fs-body;
                     font-family: Theme.font-mono;

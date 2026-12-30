@@ -55,8 +55,9 @@ use supernova_core::update::{
 use supernova_core::{PID_DONGLE, PID_WIRED, POLLING_HZ};
 
 use crate::overview::{
-    OVERVIEW_RADAR_SIZE, UsbOverviewMeta, format_circularity_badge, format_layout_summary,
-    format_overview_kpis, format_raw_axes, format_triggers_and_rumble,
+    OVERVIEW_RADAR_SIZE, PinnedOverviewBaseline, UsbOverviewMeta, format_baseline_delta,
+    format_circularity_badge, format_layout_summary, format_overview_kpis, format_raw_axes,
+    format_triggers_and_rumble,
 };
 use crate::pad_stage::{PadStageFrame, PadStageRenderer};
 use crate::render::{
@@ -282,8 +283,10 @@ struct RadarFrameKey {
 struct OverviewKpiKey {
     total_samples: u64,
     stream_active: bool,
+    idle_throttled: bool,
     ring_len: usize,
     idle_gaps: u64,
+    pinned_active: bool,
 }
 
 struct UiController {
@@ -314,6 +317,8 @@ struct UiController {
     active_motion_drag_pt: Option<usize>,
     last_seq: u64,
     last_hz_rounded: i32,
+    last_poll_hz_pill: Option<i32>,
+    last_idle_throttled: Option<bool>,
     last_radar_key: Option<RadarFrameKey>,
     last_kpi_pos: Option<(u8, u8)>,
     last_kpi_trail: Option<usize>,
@@ -327,6 +332,7 @@ struct UiController {
     last_overview_right_key: Option<RadarFrameKey>,
     last_overview_kpi_key: Option<OverviewKpiKey>,
     overview_usb: Option<UsbOverviewMeta>,
+    overview_pinned_baseline: Option<PinnedOverviewBaseline>,
     imu_renderer: Option<ImuPlotRenderer>,
     stick_curve_renderer: Option<ResponseCurveRenderer>,
     trig_curve_renderer: Option<ResponseCurveRenderer>,
@@ -365,6 +371,8 @@ impl UiController {
 
     fn clear_render_caches(&mut self) {
         self.last_hz_rounded = -1;
+        self.last_poll_hz_pill = None;
+        self.last_idle_throttled = None;
         self.last_radar_key = None;
         self.last_kpi_pos = None;
         self.last_kpi_trail = None;
@@ -375,7 +383,7 @@ impl UiController {
         self.overview_usb = None;
     }
 
-    fn sync_stream_lease(&self, ui: Option<&AppWindow>) {
+    fn sync_stream_lease(&mut self, ui: Option<&AppWindow>) {
         let effective = if self.wants_live_stream() {
             self.stream_mode
         } else {
@@ -397,7 +405,10 @@ impl UiController {
                 StateReportMode::Mapped => "Stream: Mapped",
             }));
             if !active {
+                self.last_poll_hz_pill = None;
+                self.last_idle_throttled = None;
                 app.set_live_hz_text(SharedString::from("0 Hz"));
+                app.set_poll_hz_pill(SharedString::from(format!("{POLLING_HZ} Hz")));
             }
         }
     }
@@ -1459,7 +1470,7 @@ impl UiController {
         self.last_tick_at = now;
 
         // Time-based trail decay runs even when 0x0A/0x03 throttles down to ~10 Hz on idle dongle.
-        let (seq, latest, hz, expired) = {
+        let (seq, latest, hz, expired, is_idle_throttled, stream_active, ring_len) = {
             let Ok(mut live) = self.worker.live_arc().lock() else {
                 return;
             };
@@ -1468,13 +1479,24 @@ impl UiController {
             } else {
                 false
             };
-            (live.seq, live.latest, live.hz_estimate, expired)
+            (
+                live.seq,
+                live.latest,
+                live.hz_estimate,
+                expired,
+                live.is_idle_throttled(now),
+                live.stream_active,
+                live.diag_intervals.active_len(),
+            )
         };
 
-        if seq == self.last_seq && !expired {
+        let idle_changed =
+            self.active_tab == Tab::Overview && self.last_idle_throttled != Some(is_idle_throttled);
+        if seq == self.last_seq && !expired && !idle_changed {
             return;
         }
         self.last_seq = seq;
+        self.last_idle_throttled = Some(is_idle_throttled);
 
         if let Some(sample) = latest {
             self.smoothed.step_toward(sample, dt);
@@ -1483,6 +1505,16 @@ impl UiController {
         if hz_rounded != self.last_hz_rounded {
             self.last_hz_rounded = hz_rounded;
             ui.set_live_hz_text(SharedString::from(format!("{hz_rounded} Hz")));
+        }
+        let desired_poll_hz = if stream_active && ring_len >= 8 && hz_rounded > 0 {
+            Some(hz_rounded)
+        } else {
+            None
+        };
+        if desired_poll_hz != self.last_poll_hz_pill {
+            self.last_poll_hz_pill = desired_poll_hz;
+            let pill_val = desired_poll_hz.unwrap_or(i32::from(POLLING_HZ));
+            ui.set_poll_hz_pill(SharedString::from(format!("{pill_val} Hz")));
         }
 
         // Update ONLY widgets belonging to the active tab.
@@ -1561,15 +1593,42 @@ impl UiController {
             UsbOverviewMeta::collect_live(st.connection, active_hidraw.as_deref())
         };
         ui.set_overview_vid_pid_text(SharedString::from(meta.vid_pid_text.as_str()));
-        ui.set_overview_usage_page_text(SharedString::from(meta.usage_page_text.as_str()));
-        ui.set_overview_report_lens_text(SharedString::from(meta.report_lens_text.as_str()));
+        ui.set_overview_vendor_hid_text(SharedString::from(meta.vendor_hid_text.as_str()));
         ui.set_overview_link_text(SharedString::from(meta.link_text.as_str()));
         ui.set_overview_power_text(SharedString::from(meta.power_text.as_str()));
+        ui.set_overview_hub_warn(meta.hub_warn);
+        ui.set_overview_power_warn(meta.power_warn);
         ui.set_overview_nodes_text(SharedString::from(meta.nodes_text.as_str()));
         ui.set_overview_endpoint_max_text(SharedString::from(meta.endpoint_max_hz_text.as_str()));
         ui.set_overview_endpoint_max_short(SharedString::from(meta.endpoint_max_hz_short.as_str()));
         ui.set_overview_source_note(SharedString::from(meta.source_note.as_str()));
         self.overview_usb = Some(meta);
+    }
+
+    fn push_overview_pin_state_to_ui(
+        &self,
+        ui: &AppWindow,
+        stats: Option<&supernova_core::latency::IntervalStats>,
+    ) {
+        if let Some(pin) = &self.overview_pinned_baseline {
+            ui.set_overview_pin_btn_text(SharedString::from("Clear Pin"));
+            ui.set_overview_baseline_active(true);
+            let delta = match stats {
+                Some(s) => format_baseline_delta(pin, s),
+                None => format!(
+                    "vs Pin ({}: {:.0} Hz, {:.1} ms, {:.0} µs) → collecting active samples…",
+                    pin.label,
+                    pin.active_hz,
+                    pin.mean_us / 1000.0,
+                    pin.jitter_us
+                ),
+            };
+            ui.set_overview_baseline_delta_text(SharedString::from(delta));
+        } else {
+            ui.set_overview_pin_btn_text(SharedString::from("Pin Baseline"));
+            ui.set_overview_baseline_active(false);
+            ui.set_overview_baseline_delta_text(SharedString::default());
+        }
     }
 
     fn push_overview_static_to_ui(&mut self, ui: &AppWindow) {
@@ -1582,6 +1641,13 @@ impl UiController {
             ui.set_overview_triggers_config_summary(SharedString::from(trig_cfg));
             ui.set_overview_rumble_summary(SharedString::from(rumble_cfg));
         }
+        let stats = self
+            .worker
+            .live_arc()
+            .lock()
+            .ok()
+            .and_then(|live| live.diag_intervals.summarize());
+        self.push_overview_pin_state_to_ui(ui, stats.as_ref());
     }
 
     fn render_overview_from_live(&mut self, ui: &AppWindow) {
@@ -1671,26 +1737,33 @@ impl UiController {
                 None
             };
 
+            let now = Instant::now();
+            let idle_throttled = live.is_idle_throttled(now);
             let kpi_key = OverviewKpiKey {
                 total_samples: live.total_samples,
                 stream_active: live.stream_active,
+                idle_throttled,
                 ring_len: live.diag_intervals.active_len(),
                 idle_gaps: live.diag_intervals.idle_gaps(),
+                pinned_active: self.overview_pinned_baseline.is_some(),
             };
             let kpi_update = if self.last_overview_kpi_key != Some(kpi_key) {
                 let no_drift = supernova_core::calibration::RestDriftReport::skipped();
                 let stats = live.diag_intervals.summarize();
+                let report = live.diag_intervals.link_quality(stats);
                 let kpis = format_overview_kpis(
                     stats,
+                    &report,
                     kpi_key.ring_len,
                     kpi_key.idle_gaps,
                     kpi_key.total_samples,
                     kpi_key.stream_active,
+                    idle_throttled,
                 );
                 let ls_badge =
                     format_circularity_badge(&live.ls_sector_cal.finalize(no_drift.clone()));
                 let rs_badge = format_circularity_badge(&live.rs_sector_cal.finalize(no_drift));
-                Some((kpi_key, s, kpis, ls_badge, rs_badge))
+                Some((kpi_key, s, stats, report, kpis, ls_badge, rs_badge))
             } else {
                 None
             };
@@ -1704,7 +1777,7 @@ impl UiController {
             ui.set_overview_right_radar_image(img);
         }
 
-        if let Some((kpi_key, raw_sample, kpis, ls_badge, rs_badge)) = kpi_update {
+        if let Some((kpi_key, raw_sample, stats, report, kpis, ls_badge, rs_badge)) = kpi_update {
             self.last_overview_kpi_key = Some(kpi_key);
             ui.set_total_samples_text(SharedString::from(kpis.samples_value));
             ui.set_overview_samples_sub(SharedString::from(kpis.samples_sub));
@@ -1712,6 +1785,9 @@ impl UiController {
             ui.set_overview_delay_sub(SharedString::from(kpis.delay_sub));
             ui.set_overview_jitter_value(SharedString::from(kpis.jitter_value));
             ui.set_overview_jitter_sub(SharedString::from(kpis.jitter_sub));
+            ui.set_overview_link_quality_text(SharedString::from(report.grade.pill_text()));
+            ui.set_overview_link_quality_grade(report.grade.as_i32());
+            self.push_overview_pin_state_to_ui(ui, stats.as_ref());
             ui.set_overview_ls_circ_text(SharedString::from(ls_badge));
             ui.set_overview_rs_circ_text(SharedString::from(rs_badge));
 
@@ -2048,6 +2124,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         active_motion_drag_pt: None,
         last_seq: u64::MAX,
         last_hz_rounded: -1,
+        last_poll_hz_pill: None,
+        last_idle_throttled: None,
         last_radar_key: None,
         last_kpi_pos: None,
         last_kpi_trail: None,
@@ -2061,6 +2139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_overview_right_key: None,
         last_overview_kpi_key: None,
         overview_usb: None,
+        overview_pinned_baseline: None,
         imu_renderer: None,
         stick_curve_renderer: ResponseCurveRenderer::default_curve(),
         trig_curve_renderer: ResponseCurveRenderer::default_curve(),
@@ -2501,7 +2580,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             g.last_radar_key = None;
             g.last_kpi_trail = None;
             g.last_kpi_circ = None;
+            g.last_hz_rounded = -1;
+            g.last_poll_hz_pill = None;
             if let Some(app) = w.upgrade() {
+                app.set_live_hz_text(SharedString::from("0 Hz"));
+                app.set_poll_hz_pill(SharedString::from(format!("{POLLING_HZ} Hz")));
                 g.render_radar_from_live(&app);
             }
         });
@@ -3900,8 +3983,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             g.last_overview_left_key = None;
             g.last_overview_right_key = None;
             g.last_overview_kpi_key = None;
+            g.last_hz_rounded = -1;
+            g.last_poll_hz_pill = None;
             if let Some(app) = w.upgrade() {
+                app.set_live_hz_text(SharedString::from("0 Hz"));
+                app.set_poll_hz_pill(SharedString::from(format!("{POLLING_HZ} Hz")));
                 g.render_overview_from_live(&app);
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_overview_toggle_pin(move || {
+            let mut g = c.borrow_mut();
+            if g.overview_pinned_baseline.is_some() {
+                g.overview_pinned_baseline = None;
+                g.last_overview_kpi_key = None;
+                if let Some(app) = w.upgrade() {
+                    g.push_overview_pin_state_to_ui(&app, None);
+                    g.render_overview_from_live(&app);
+                }
+                return;
+            }
+            let conn = g
+                .status
+                .as_ref()
+                .map_or(ConnectionKind::WiredUsbC, |st| st.connection);
+            let snap = g.worker.live_arc().lock().ok().and_then(|live| {
+                let active_len = live.diag_intervals.active_len();
+                let stats = live.diag_intervals.summarize()?;
+                if active_len < 8 {
+                    return None;
+                }
+                let report = live.diag_intervals.link_quality(Some(stats));
+                let active_hz = live
+                    .diag_intervals
+                    .active_hz()
+                    .unwrap_or(stats.report_rate_hz as f32);
+                Some((
+                    PinnedOverviewBaseline::from_snapshot(conn, active_hz, &stats, report.grade),
+                    stats,
+                ))
+            });
+            if let Some((pin, stats)) = snap {
+                g.overview_pinned_baseline = Some(pin);
+                g.last_overview_kpi_key = None;
+                if let Some(app) = w.upgrade() {
+                    g.push_overview_pin_state_to_ui(&app, Some(&stats));
+                    g.render_overview_from_live(&app);
+                }
+            } else if let Some(app) = w.upgrade() {
+                app.set_last_op_error(false);
+                app.set_last_op_text(SharedString::from(
+                    "Collect at least 8 active samples before pinning baseline",
+                ));
             }
         });
     }
@@ -4524,16 +4660,140 @@ mod tests {
                 );
             }
 
+            // Header action buttons (Pin Baseline, Refresh USB, Reset Stats) must fit inside width.
+            for btn_id in ["pin-baseline-btn", "refresh-usb-btn", "reset-stats-btn"] {
+                let (_, _, btn_r, _) = find_card(btn_id);
+                assert!(
+                    btn_r <= w + 0.5,
+                    "{btn_id} clips right edge at {w}x{h}: {btn_r} > {w}"
+                );
+            }
+
+            // KPI tiles must keep strictly invariant equal widths across short vs long values.
+            let kpi_ids = [
+                "kpi-polling-tile",
+                "kpi-delay-tile",
+                "kpi-jitter-tile",
+                "kpi-samples-tile",
+            ];
+            let kpi_rect = |id: &str| {
+                let (l, _, r, _) = find_card(id);
+                (l, r - l)
+            };
+            ui.set_live_hz_text(SharedString::from("9 Hz"));
+            ui.set_overview_endpoint_max_short(SharedString::from("EP cap: —"));
+            ui.set_overview_delay_value(SharedString::from("—"));
+            ui.set_overview_delay_sub(SharedString::from("Wait"));
+            ui.set_overview_jitter_value(SharedString::from("0 µs"));
+            ui.set_overview_jitter_sub(SharedString::from("ring 0/256"));
+            ui.set_total_samples_text(SharedString::from("1"));
+            ui.set_overview_samples_sub(SharedString::from("live"));
+            let short_rects: Vec<(f32, f32)> = kpi_ids.iter().map(|id| kpi_rect(id)).collect();
+
+            ui.set_live_hz_text(SharedString::from("125 Hz"));
+            ui.set_overview_endpoint_max_short(SharedString::from("EP cap: 1000 Hz"));
+            ui.set_overview_delay_value(SharedString::from("10.0 / 10.1 ms"));
+            ui.set_overview_delay_sub(SharedString::from("p99 14.0 • tail +4.0 • max 16.0 ms"));
+            ui.set_overview_jitter_value(SharedString::from("1877 µs"));
+            ui.set_overview_jitter_sub(SharedString::from("ring 256/256 • miss 12 • burst 3"));
+            ui.set_total_samples_text(SharedString::from("14977"));
+            ui.set_overview_samples_sub(SharedString::from("0x0A/0x03 • idle (~10 Hz) • gaps 99"));
+            let long_rects: Vec<(f32, f32)> = kpi_ids.iter().map(|id| kpi_rect(id)).collect();
+
+            for (i, id) in kpi_ids.iter().enumerate() {
+                assert!(
+                    (short_rects[i].0 - long_rects[i].0).abs() < 0.5
+                        && (short_rects[i].1 - long_rects[i].1).abs() < 0.5,
+                    "{id} shifted/resized at {w}x{h}: {:?} -> {:?}",
+                    short_rects[i],
+                    long_rects[i]
+                );
+                assert!(
+                    (long_rects[i].1 - long_rects[0].1).abs() < 1.0,
+                    "{id} width unequal to polling tile at {w}x{h}: {} vs {}",
+                    long_rects[i].1,
+                    long_rects[0].1
+                );
+            }
+
+            // Overview raw-axes / pressed-buttons columns must not shift on live text changes.
+            ui.set_accel_text(SharedString::from("0, 0, 0"));
+            ui.set_gyro_text(SharedString::from("0, 0, 0"));
+            ui.set_pressed_buttons_text(SharedString::from("None"));
+            let raw_short = kpi_rect("raw-axes-col");
+            let btn_short = kpi_rect("pressed-buttons-col");
+            ui.set_accel_text(SharedString::from("-32768, -16330, 32767"));
+            ui.set_gyro_text(SharedString::from("-12450, 8820, -6410"));
+            ui.set_pressed_buttons_text(SharedString::from(
+                "A  +  B  +  X  +  Y  +  LB  +  RB  +  L4  +  R4",
+            ));
+            let raw_long = kpi_rect("raw-axes-col");
+            let btn_long = kpi_rect("pressed-buttons-col");
+            assert!(
+                (raw_short.0 - raw_long.0).abs() < 0.5
+                    && (raw_short.1 - raw_long.1).abs() < 0.5
+                    && (btn_short.0 - btn_long.0).abs() < 0.5
+                    && (btn_short.1 - btn_long.1).abs() < 0.5,
+                "Overview raw/pressed columns shifted at {w}x{h}: raw {:?}->{:?}, btn {:?}->{:?}",
+                raw_short,
+                raw_long,
+                btn_short,
+                btn_long
+            );
+
+            // Tab 5 (6. Tester): LIVE PRESSED BUTTONS and ANALOG & IMU SNAPSHOT must stay rock-solid.
+            ui.set_active_tab(5);
+            let find_tester = |id: &str| {
+                let el = i_slint_backend_testing::ElementHandle::find_by_element_id(
+                    &ui,
+                    &format!("TabTester::{id}"),
+                )
+                .next()
+                .unwrap_or_else(|| panic!("missing TabTester::{id}"));
+                let p = el.absolute_position();
+                let s = el.size();
+                (p.x, s.width)
+            };
+            ui.set_accel_text(SharedString::from("0, 0, 0"));
+            ui.set_gyro_text(SharedString::from("0, 0, 0"));
+            ui.set_pressed_buttons_text(SharedString::from("None"));
+            let tb_short = find_tester("tester-buttons-card");
+            let ta_short = find_tester("tester-analog-card");
+            ui.set_accel_text(SharedString::from("-32768, -16330, 32767"));
+            ui.set_gyro_text(SharedString::from("-12450, 8820, -6410"));
+            ui.set_pressed_buttons_text(SharedString::from(
+                "A  +  B  +  X  +  Y  +  LB  +  RB  +  L4  +  R4",
+            ));
+            let tb_long = find_tester("tester-buttons-card");
+            let ta_long = find_tester("tester-analog-card");
+            assert!(
+                (tb_short.0 - tb_long.0).abs() < 0.5
+                    && (tb_short.1 - tb_long.1).abs() < 0.5
+                    && (ta_short.0 - ta_long.0).abs() < 0.5
+                    && (ta_short.1 - ta_long.1).abs() < 0.5,
+                "TabTester cards shifted at {w}x{h}: btn {:?}->{:?}, analog {:?}->{:?}",
+                tb_short,
+                tb_long,
+                ta_short,
+                ta_long
+            );
+            ui.set_active_tab(6);
+
             let refresh_hits = Rc::new(Cell::new(0));
             let reset_hits = Rc::new(Cell::new(0));
+            let pin_hits = Rc::new(Cell::new(0));
             let rf_c = Rc::clone(&refresh_hits);
             let rs_c = Rc::clone(&reset_hits);
+            let pin_c = Rc::clone(&pin_hits);
             ui.on_overview_refresh_usb(move || rf_c.set(rf_c.get() + 1));
             ui.on_overview_reset_stats(move || rs_c.set(rs_c.get() + 1));
+            ui.on_overview_toggle_pin(move || pin_c.set(pin_c.get() + 1));
             ui.invoke_overview_refresh_usb();
             ui.invoke_overview_reset_stats();
+            ui.invoke_overview_toggle_pin();
             assert_eq!(refresh_hits.get(), 1);
             assert_eq!(reset_hits.get(), 1);
+            assert_eq!(pin_hits.get(), 1);
         }
 
         let mut left = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE).expect("left radar");

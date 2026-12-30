@@ -32,7 +32,7 @@ Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super 
 - **4. Motion:** live IMU waveform (`°/s` & `g`, RHS `X=Right / Y=Fwd / Z=Up`, `med3` `accel_x` glitch filter), host-side per-MAC gyroscope bias auto-zero (`supernova-ctl motion bias show|measure|clear`), and gyroscope mapping/curve settings (`0x04/0x01–04`).
 - **5. Power & RGB:** grip/trigger vibration (`0x06/0x01–02`) with safe test pulse and 4-zone `WireHue` RGB (`0x07/0x01–04`).
 - **6. Tester & Backups:** live `0x0A/0x03` (`125 Hz`) frame inspector, MAC/FW identity, and JSON backup/diff/restore (`Save to Pad: 0x08/03`). When the GUI holds a live tab, `supernova-ctl fleet list`/`status` automatically fall back to cached IPC telemetry and `supernova-ctl info --allow-cached` opts in to cached identity/battery reads.
-- **7. Overview:** ZERO-GL bento diagnostic dashboard combining dual `220×220` 1:1 `Rgb8Pixel` stick radars, rolling `evdev` polling/delay/jitter/sample KPIs, read-only USB/HID metadata, layout/trigger/rumble overview, and raw axis/IMU readouts.
+- **7. Overview:** ZERO-GL bento diagnostic dashboard combining dual `220×220` 1:1 `Rgb8Pixel` stick radars, O(1) active `0x0A/0x03` polling/delay/jitter/sample KPIs with `Link Quality` grading (`EXCELLENT`/`FAIR`/`SPIKES`) and anomaly counters (`miss`/`burst`/`tail`), RAM-only `Pin Baseline` A/B transport comparison, read-only `sysfs` USB/HID metadata with hub-hop & `power=auto` autosuspend warnings (explicitly separating USB EP cap, `0x0A/0x03` stream, and `evdev` `doctor latency`), layout/trigger/rumble overview, and raw axis/IMU readouts.
 
 ## Diagnostics & Gaming Profiles (CLI)
 

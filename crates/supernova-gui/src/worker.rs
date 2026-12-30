@@ -681,9 +681,10 @@ impl WorkerRunner {
             self.lease.mark_hw_applied(mode);
             self.update_status_snapshot(|s| s.busy = enable);
             if let Ok(mut live) = self.live.lock() {
-                if enable {
-                    live.stream_active = true;
-                    live.seq = live.seq.wrapping_add(1);
+                if self.lease.is_active() {
+                    live.on_stream_resumed(Instant::now());
+                } else if tx_active {
+                    live.pause_stream_for_tx();
                 } else {
                     live.mark_stream_off();
                 }
@@ -740,8 +741,9 @@ impl WorkerRunner {
 
         if let Ok(mut live) = self.live.lock() {
             if self.lease.is_active() {
-                live.stream_active = true;
-                live.seq = live.seq.wrapping_add(1);
+                live.on_stream_resumed(Instant::now());
+            } else if tx_active {
+                live.pause_stream_for_tx();
             } else {
                 live.mark_stream_off();
             }
@@ -1837,12 +1839,105 @@ mod tests {
         lease.mark_hw_applied(LiveStreamMode::Raw);
         assert!(should_hold_transport(lease.is_active(), false, false));
 
+        // Verify SharedLiveState lossless TX pause + resume behavior matching apply_hw_stream_with_tx.
+        let mut live = SharedLiveState::default();
+        let t0 = Instant::now();
+        let sample = LiveState {
+            ls_x: 128,
+            ls_y: 128,
+            rs_x: 128,
+            rs_y: 128,
+            lt: 0,
+            rt: 0,
+            btn_b10: 0,
+            btn_b11: 0,
+            btn_b12: 0,
+            btn_b13: 0,
+            btn_b14: 0,
+            accel: [0; 3],
+            gyro: [0; 3],
+        };
+        live.on_stream_resumed(t0);
+        for i in 0..=16u64 {
+            live.push_sample(sample, None, t0 + Duration::from_millis(i * 8));
+        }
+        assert_eq!(live.diag_intervals.active_len(), 16);
+        assert!((live.hz_estimate - 125.0).abs() < 0.1);
+        live.pause_stream_for_tx();
+        assert!(!live.stream_active);
+        assert_eq!(live.diag_intervals.active_len(), 16);
+        assert!((live.hz_estimate - 125.0).abs() < 0.1);
+        live.on_stream_resumed(t0 + Duration::from_millis(300));
+        assert!(live.stream_active);
+        live.push_sample(sample, None, t0 + Duration::from_millis(302));
+        assert_eq!(live.diag_intervals.idle_gaps(), 0);
+        live.mark_stream_off();
+        assert!(!live.stream_active);
+        assert_eq!(live.diag_intervals.active_len(), 0);
+
         assert_eq!(
             lease.set_desired(LiveStreamMode::Off),
             Some(LiveStreamMode::Off)
         );
         lease.mark_hw_applied(LiveStreamMode::Off);
         assert!(!should_hold_transport(lease.is_active(), false, false));
+
+        // Direct WorkerRunner::apply_hw_stream_with_tx test in demo mode.
+        static TEST_INTERRUPT: AtomicBool = AtomicBool::new(false);
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, _evt_rx) = mpsc::channel();
+        let live_arc = Arc::new(Mutex::new(SharedLiveState::default()));
+        let snap_arc = Arc::new(Mutex::new(StatusSnapshot::default()));
+        let mut runner = WorkerRunner {
+            cmd_rx,
+            evt_tx,
+            live: Arc::clone(&live_arc),
+            status_snapshot: snap_arc,
+            interrupt: &TEST_INTERRUPT,
+            wake_ui: Arc::new(|| {}),
+            demo: true,
+            selected_device: None,
+            active_fw_compat: None,
+            active_fw_str: None,
+            active_mac: None,
+            active_hidraw_path: None,
+            active_usb_phys: None,
+            allow_unverified_fw: false,
+            session_connected: true,
+            transport: None,
+            lease: StreamLease::new(),
+            session_backup_done: false,
+            device_cache: DeviceStateCache::default(),
+            update_busy: Arc::new(AtomicBool::new(false)),
+            pulse_deadline: None,
+            last_status_poll_at: Instant::now(),
+            demo_start: Instant::now(),
+            last_demo_tick: Instant::now(),
+        };
+        runner.apply_hw_stream_with_tx(LiveStreamMode::Raw, false);
+        assert!(runner.lease.is_active());
+        assert!(live_arc.lock().expect("live").stream_active);
+        {
+            let mut l = live_arc.lock().expect("live");
+            for i in 0..=10u64 {
+                l.push_sample(sample, None, t0 + Duration::from_millis(i * 8));
+            }
+        }
+        runner.apply_hw_stream_with_tx(LiveStreamMode::Off, true);
+        assert!(!runner.lease.is_active());
+        {
+            let l = live_arc.lock().expect("live");
+            assert!(!l.stream_active);
+            assert_eq!(l.diag_intervals.active_len(), 10);
+        }
+        runner.apply_hw_stream_with_tx(LiveStreamMode::Raw, false);
+        assert!(live_arc.lock().expect("live").stream_active);
+        runner.apply_hw_stream_with_tx(LiveStreamMode::Off, false);
+        {
+            let l = live_arc.lock().expect("live");
+            assert!(!l.stream_active);
+            assert_eq!(l.diag_intervals.active_len(), 0);
+        }
     }
 
     #[test]

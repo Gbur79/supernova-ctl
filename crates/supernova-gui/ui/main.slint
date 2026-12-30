@@ -239,12 +239,17 @@ export component AppWindow inherits Window {
     in property <[string]> raw-frames: [];
 
     // Tab 6: 7. Overview (P4 Diagnostic Overview bento)
-    in property <string> overview-endpoint-max-short: "EP max: —";
+    in property <string> overview-endpoint-max-short: "EP cap: —";
+    in property <string> overview-link-quality-text: "LINK: WAITING";
+    in property <int> overview-link-quality-grade: 0;
+    in property <string> overview-pin-btn-text: "Pin Baseline";
+    in property <bool> overview-baseline-active: false;
+    in property <string> overview-baseline-delta-text: "";
     in property <string> overview-delay-value: "—";
     in property <string> overview-delay-sub: "Waiting for samples";
     in property <string> overview-jitter-value: "—";
-    in property <string> overview-jitter-sub: "ring 0/256 • idle 0";
-    in property <string> overview-samples-sub: "0x0A/0x03 • idle";
+    in property <string> overview-jitter-sub: "ring 0/256 • miss 0 • burst 0";
+    in property <string> overview-samples-sub: "0x0A/0x03 • off • gaps 0";
     in property <image> overview-left-radar-image;
     in property <image> overview-right-radar-image;
     in property <string> overview-ls-pos-text: "X: 128  Y: 128";
@@ -252,10 +257,11 @@ export component AppWindow inherits Window {
     in property <string> overview-ls-circ-text: "No samples";
     in property <string> overview-rs-circ-text: "No samples";
     in property <string> overview-vid-pid-text: "3537:100e";
-    in property <string> overview-usage-page-text: "0xFFA0";
-    in property <string> overview-report-lens-text: "OUT 32 B / IN 64 B";
+    in property <string> overview-vendor-hid-text: "0xFFA0 • OUT 32 B / IN 64 B";
     in property <string> overview-link-text: "—";
     in property <string> overview-power-text: "—";
+    in property <bool> overview-hub-warn: false;
+    in property <bool> overview-power-warn: false;
     in property <string> overview-nodes-text: "—";
     in property <string> overview-endpoint-max-text: "—";
     in property <string> overview-source-note: "sysfs read-only";
@@ -528,6 +534,7 @@ export component AppWindow inherits Window {
     callback tester-clear-log();
     callback overview-refresh-usb();
     callback overview-reset-stats();
+    callback overview-toggle-pin();
     callback fleet-device-selected(int);
     callback open-rename-modal();
     callback save-pad-profile(string, int, int);
@@ -642,7 +649,7 @@ export component AppWindow inherits Window {
                 }
                 VerticalLayout {
                     alignment: center;
-                    StatusPill { text: root.poll-hz-pill; fg: Theme.text-label; }
+                    StatusPill { min-width: 58px; text: root.poll-hz-pill; fg: Theme.text-label; }
                 }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -1226,6 +1233,11 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     hz-text: root.live-hz-text;
                     endpoint-max-short: root.overview-endpoint-max-short;
+                    link-quality-text: root.overview-link-quality-text;
+                    link-quality-grade: root.overview-link-quality-grade;
+                    pin-btn-text: root.overview-pin-btn-text;
+                    baseline-active: root.overview-baseline-active;
+                    baseline-delta-text: root.overview-baseline-delta-text;
                     delay-value: root.overview-delay-value;
                     delay-sub: root.overview-delay-sub;
                     jitter-value: root.overview-jitter-value;
@@ -1239,10 +1251,11 @@ export component AppWindow inherits Window {
                     ls-circ-text: root.overview-ls-circ-text;
                     rs-circ-text: root.overview-rs-circ-text;
                     vid-pid-text: root.overview-vid-pid-text;
-                    usage-page-text: root.overview-usage-page-text;
-                    report-lens-text: root.overview-report-lens-text;
+                    vendor-hid-text: root.overview-vendor-hid-text;
                     link-text: root.overview-link-text;
                     power-text: root.overview-power-text;
+                    hub-warn: root.overview-hub-warn;
+                    power-warn: root.overview-power-warn;
                     nodes-text: root.overview-nodes-text;
                     endpoint-max-text: root.overview-endpoint-max-text;
                     source-note: root.overview-source-note;
@@ -1261,6 +1274,7 @@ export component AppWindow inherits Window {
                     pressed-buttons-text: root.pressed-buttons-text;
                     refresh-usb => { root.overview-refresh-usb(); }
                     reset-stats => { root.overview-reset-stats(); }
+                    toggle-pin => { root.overview-toggle-pin(); }
                 }
             }
 
@@ -1794,6 +1808,7 @@ export component AppWindow inherits Window {
                 }
 
                 Text {
+                    width: 52px;
                     text: root.stream-effective-active ? root.live-hz-text : "0 Hz";
                     font-size: Theme.fs-meta;
                     font-family: Theme.font-mono;

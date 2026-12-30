@@ -1,6 +1,6 @@
 # Maintainer: Gbur79 <331660511+Gbur79@users.noreply.github.com>
 pkgname=supernova-ctl
-pkgver=0.4.2
+pkgver=0.4.3
 pkgrel=1
 pkgdesc='Linux configurator (CLI, ZERO-GL Slint GUI, and SNI tray) for the GameSir Super Nova (T4NPro) controller'
 arch=('x86_64')

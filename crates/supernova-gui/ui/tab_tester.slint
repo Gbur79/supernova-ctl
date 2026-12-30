@@ -37,7 +37,7 @@ export component TabTester inherits BlueprintPanel {
         vertical-stretch: 0;
         spacing: 8px;
         Text { text: "6. HARDWARE TESTER & PACKET INSPECTOR"; font-size: Theme.fs-title; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
-        VerticalLayout { alignment: center; StatusPill { text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
+        VerticalLayout { alignment: center; StatusPill { min-width: 60px; text: root.hz-text; fg: Theme.accent; bg: Theme.accent-soft; border-col: Theme.accent-mid; } }
         VerticalLayout { alignment: center; StatusPill { text: "0x0A/0x03"; fg: Theme.text-label; } }
         Rectangle { horizontal-stretch: 1; background: transparent; }
         VerticalLayout { alignment: center; SegmentButton { text: "Raw"; selected: root.stream-mode == 1; btn-height: 24px; clicked => { root.set-stream-mode(1); } } }
@@ -60,10 +60,15 @@ export component TabTester inherits BlueprintPanel {
         spacing: 10px;
         vertical-stretch: 0;
 
-        Card {
+        tester-buttons-card := Card {
             horizontal-stretch: 1.2;
+            min-width: 0px;
+            preferred-width: 0px;
+            min-height: 92px;
+            clip: true;
             Text { text: "LIVE PRESSED BUTTONS"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
             Text {
+                min-width: 0px;
                 text: root.pressed-buttons-text;
                 font-size: 14px;
                 font-family: Theme.font-mono;
@@ -72,12 +77,16 @@ export component TabTester inherits BlueprintPanel {
             }
         }
 
-        Card {
+        tester-analog-card := Card {
             horizontal-stretch: 1.0;
+            min-width: 0px;
+            preferred-width: 0px;
+            min-height: 92px;
+            clip: true;
             Text { text: "ANALOG & IMU SNAPSHOT"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
-            Text { text: root.sticks-summary-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; }
-            Text { text: root.triggers-summary-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; }
-            Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.imu-accent; }
+            Text { text: root.sticks-summary-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
+            Text { text: root.triggers-summary-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; overflow: elide; }
+            Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.imu-accent; overflow: elide; }
         }
     }
 

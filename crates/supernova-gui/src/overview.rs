@@ -37,6 +37,50 @@ pub const OVERVIEW_RADAR_SIZE: u32 = 220;
 /// Fixed ring-buffer capacity for recent active inter-sample `dt` intervals (in µs).
 pub const INTERVAL_RING_CAP: usize = 256;
 
+/// Active intervals shorter than 4.0 ms indicate coalesced/burst USB or radio packet arrivals.
+pub const BURST_PAIR_THRESHOLD_US: u64 = 4_000;
+
+/// Link-quality classification derived deterministically from active `0x0A/0x03` intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkQualityGrade {
+    Waiting,
+    Excellent,
+    Fair,
+    Spikes,
+}
+
+impl LinkQualityGrade {
+    #[must_use]
+    pub const fn pill_text(self) -> &'static str {
+        match self {
+            Self::Waiting => "LINK: WAITING",
+            Self::Excellent => "LINK: EXCELLENT",
+            Self::Fair => "LINK: FAIR",
+            Self::Spikes => "LINK: SPIKES",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Waiting => 0,
+            Self::Excellent => 1,
+            Self::Fair => 2,
+            Self::Spikes => 3,
+        }
+    }
+}
+
+/// Deterministic link-quality anomaly report computed over the active `DiagIntervalRing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkQualityReport {
+    pub grade: LinkQualityGrade,
+    pub missed_slots: usize,
+    pub burst_pairs: usize,
+    pub tail_spread_us: u64,
+    pub max_active_us: u64,
+}
+
 /// Bounded ring-buffer of active inter-sample arrival intervals (`CLOCK_MONOTONIC` via `Instant`).
 ///
 /// Separates idle gaps (`dt > IDLE_GAP_THRESHOLD_US`) from active jitter without unbounded allocation.
@@ -44,6 +88,8 @@ pub const INTERVAL_RING_CAP: usize = 256;
 pub struct DiagIntervalRing {
     last_ts: Option<Instant>,
     samples_us: VecDeque<u64>,
+    sum_us: u128,
+    last_active_at: Option<Instant>,
     idle_gaps: u64,
     active_total: u64,
 }
@@ -60,6 +106,8 @@ impl DiagIntervalRing {
         Self {
             last_ts: None,
             samples_us: VecDeque::with_capacity(INTERVAL_RING_CAP),
+            sum_us: 0,
+            last_active_at: None,
             idle_gaps: 0,
             active_total: 0,
         }
@@ -68,8 +116,19 @@ impl DiagIntervalRing {
     pub fn reset(&mut self) {
         self.last_ts = None;
         self.samples_us.clear();
+        self.sum_us = 0;
+        self.last_active_at = None;
         self.idle_gaps = 0;
         self.active_total = 0;
+    }
+
+    pub fn clear_last_timestamp(&mut self) {
+        self.last_ts = None;
+    }
+
+    #[must_use]
+    pub fn last_active_at(&self) -> Option<Instant> {
+        self.last_active_at
     }
 
     /// Records a monotonic arrival timestamp from the acquisition thread.
@@ -84,12 +143,26 @@ impl DiagIntervalRing {
                 self.idle_gaps = self.idle_gaps.saturating_add(1);
                 return;
             }
-            if self.samples_us.len() == INTERVAL_RING_CAP {
-                self.samples_us.pop_front();
+            if self.samples_us.len() == INTERVAL_RING_CAP
+                && let Some(evicted) = self.samples_us.pop_front()
+            {
+                self.sum_us = self.sum_us.saturating_sub(u128::from(evicted));
             }
             self.samples_us.push_back(dt_us);
+            self.sum_us = self.sum_us.saturating_add(u128::from(dt_us));
+            self.last_active_at = Some(now);
             self.active_total = self.active_total.saturating_add(1);
         }
+    }
+
+    /// O(1) active polling rate estimate (`1_000_000 / mean_active_dt_us`), allocation-free.
+    #[must_use]
+    pub fn active_hz(&self) -> Option<f32> {
+        if self.samples_us.is_empty() {
+            return None;
+        }
+        let mean_us = self.sum_us as f64 / self.samples_us.len() as f64;
+        Some((1_000_000.0 / mean_us) as f32)
     }
 
     #[must_use]
@@ -116,20 +189,153 @@ impl DiagIntervalRing {
         buf.extend_from_slice(b);
         summarize_intervals(&buf)
     }
+
+    /// Computes missed slots, burst pairs, tail spread, and overall link grade from active samples.
+    #[must_use]
+    pub fn link_quality(&self, stats: Option<IntervalStats>) -> LinkQualityReport {
+        let active_len = self.samples_us.len();
+        let Some(s) = stats else {
+            return LinkQualityReport {
+                grade: LinkQualityGrade::Waiting,
+                missed_slots: 0,
+                burst_pairs: 0,
+                tail_spread_us: 0,
+                max_active_us: 0,
+            };
+        };
+        let tail_spread_us = s.p99_us.saturating_sub(s.p50_us);
+        let max_active_us = s.max_us;
+        if active_len < 8 {
+            return LinkQualityReport {
+                grade: LinkQualityGrade::Waiting,
+                missed_slots: 0,
+                burst_pairs: 0,
+                tail_spread_us,
+                max_active_us,
+            };
+        }
+        let miss_threshold = s.p50_us.saturating_mul(3) / 2;
+        let missed_slots = self
+            .samples_us
+            .iter()
+            .filter(|&&dt| dt > miss_threshold)
+            .count();
+        let burst_pairs = self
+            .samples_us
+            .iter()
+            .filter(|&&dt| dt < BURST_PAIR_THRESHOLD_US)
+            .count();
+        let grade = if s.jitter_us > 3_500.0
+            || tail_spread_us > 8_000
+            || max_active_us > 25_000
+            || missed_slots.saturating_mul(20) > active_len
+            || burst_pairs > 4
+        {
+            LinkQualityGrade::Spikes
+        } else if s.jitter_us <= 500.0
+            && tail_spread_us <= 1_500
+            && missed_slots == 0
+            && burst_pairs == 0
+        {
+            LinkQualityGrade::Excellent
+        } else {
+            LinkQualityGrade::Fair
+        };
+        LinkQualityReport {
+            grade,
+            missed_slots,
+            burst_pairs,
+            tail_spread_us,
+            max_active_us,
+        }
+    }
+}
+
+/// Counts intermediate USB hub hops in a sysfs `port_path` (e.g. `"1-3"` -> 0, `"1-4.2"` -> 1).
+#[must_use]
+pub fn hub_hops(port_path: &str) -> usize {
+    match port_path.split_once('-') {
+        Some((_, rest)) => rest.bytes().filter(|&b| b == b'.').count(),
+        None => 0,
+    }
+}
+
+/// OPSEC-clean RAM-only baseline snapshot for live A/B comparison across transports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinnedOverviewBaseline {
+    pub label: String,
+    pub active_hz: f32,
+    pub p50_us: u64,
+    pub mean_us: f64,
+    pub p99_us: u64,
+    pub jitter_us: f64,
+    pub grade: LinkQualityGrade,
+}
+
+impl PinnedOverviewBaseline {
+    #[must_use]
+    pub fn from_snapshot(
+        conn: ConnectionKind,
+        active_hz: f32,
+        stats: &IntervalStats,
+        grade: LinkQualityGrade,
+    ) -> Self {
+        Self {
+            label: baseline_label_for_connection(conn),
+            active_hz,
+            p50_us: stats.p50_us,
+            mean_us: stats.mean_us,
+            p99_us: stats.p99_us,
+            jitter_us: stats.jitter_us,
+            grade,
+        }
+    }
+}
+
+/// Builds a sanitized transport + VID:PID label (never MAC, serial, or `hid_uniq`).
+#[must_use]
+pub fn baseline_label_for_connection(conn: ConnectionKind) -> String {
+    match conn {
+        ConnectionKind::WiredUsbC => format!("USB-C {VENDOR_ID:04x}:{PID_WIRED:04x}"),
+        ConnectionKind::Dongle24Ghz => format!("Dongle {VENDOR_ID:04x}:{PID_DONGLE:04x}"),
+    }
+}
+
+/// Formats a compact 1-line A/B comparison against a pinned RAM-only baseline.
+#[must_use]
+pub fn format_baseline_delta(pin: &PinnedOverviewBaseline, current: &IntervalStats) -> String {
+    let pin_hz = f64::from(pin.active_hz);
+    let pin_mean_ms = pin.mean_us / 1000.0;
+    let cur_mean_ms = current.mean_us / 1000.0;
+    let dhz = current.report_rate_hz - pin_hz;
+    let dmean_ms = cur_mean_ms - pin_mean_ms;
+    let dj_us = current.jitter_us - pin.jitter_us;
+    let ratio = current.jitter_us.max(1.0) / pin.jitter_us.max(1.0);
+    let j_ratio = if ratio >= 10.0 {
+        format!("{ratio:.0}×")
+    } else {
+        format!("{ratio:.1}×")
+    };
+    format!(
+        "vs Pin ({}: {:.0} Hz, {:.1} ms, {:.0} µs) → Δ {:+.0} Hz • {:+.1} ms delay • {} jitter ({:+.0} µs)",
+        pin.label, pin_hz, pin_mean_ms, pin.jitter_us, dhz, dmean_ms, j_ratio, dj_us,
+    )
 }
 
 /// Cached read-only USB/HID descriptor metadata displayed in the Overview bento grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbOverviewMeta {
     pub vid_pid_text: String,
-    pub usage_page_text: String,
-    pub report_lens_text: String,
+    pub vendor_hid_text: String,
     pub link_text: String,
     pub power_text: String,
     pub nodes_text: String,
     pub endpoint_max_hz_text: String,
     pub endpoint_max_hz_short: String,
     pub source_note: String,
+    pub hub_warn: bool,
+    pub power_warn: bool,
+    pub has_warning: bool,
 }
 
 impl UsbOverviewMeta {
@@ -145,35 +351,64 @@ impl UsbOverviewMeta {
             .b_num_interfaces
             .map_or_else(|| "—".to_owned(), |n| format!("{n} if"));
         let power = dev.power_control.as_deref().unwrap_or("—");
+        let hops = hub_hops(&dev.port_path);
+        let hub_warn = hops > 0;
+        let power_warn = dev.power_control.as_deref() == Some("auto");
+        let has_warning = hub_warn || power_warn;
+        let hub_suffix = match hops {
+            0 => String::new(),
+            1 => " (⚠ via 1 hub)".to_owned(),
+            n => format!(" (⚠ via {n} hubs)"),
+        };
         let mut nodes = Vec::with_capacity(dev.hidraw_nodes.len() + dev.input_events.len());
         nodes.extend(dev.hidraw_nodes.iter().cloned());
         nodes.extend(dev.input_events.iter().cloned());
         let nodes_text = if nodes.is_empty() {
             "—".to_owned()
+        } else if !dev.input_events.is_empty() {
+            format!("{} (evdev rate: doctor latency)", nodes.join(", "))
         } else {
             nodes.join(", ")
         };
         let (ep_full, ep_short) = match ep {
             Some(info) => (
                 format!(
-                    "{:.0} Hz ({}, bInterval={})",
+                    "{:.0} Hz ({}, bInterval={} • USB cap)",
                     info.max_hz, info.endpoint_name, info.b_interval_hex
                 ),
-                format!("EP max: {:.0} Hz", info.max_hz),
+                format!("EP cap: {:.0} Hz", info.max_hz),
             ),
-            None => ("—".to_owned(), "EP max: —".to_owned()),
+            None => ("—".to_owned(), "EP cap: —".to_owned()),
         };
 
         Self {
             vid_pid_text: format!("{:04x}:{:04x}", dev.vid, dev.pid),
-            usage_page_text: format!("0x{CONFIG_USAGE_PAGE:04X}"),
-            report_lens_text: format!("OUT {OUT_REPORT_LEN} B / IN {IN_REPORT_LEN} B"),
-            link_text: format!("{mode} • {speed} • {} • {ifaces}", dev.port_path),
-            power_text: format!("power={power} • 0xFFA0={}", dev.has_ffa0_config),
+            vendor_hid_text: format!(
+                "0x{CONFIG_USAGE_PAGE:04X} • OUT {OUT_REPORT_LEN} B / IN {IN_REPORT_LEN} B"
+            ),
+            link_text: format!(
+                "{mode} • {speed} • {}{hub_suffix} • {ifaces}",
+                dev.port_path
+            ),
+            power_text: if power_warn {
+                format!(
+                    "power=auto (⚠ USB autosuspend) • 0xFFA0={}",
+                    dev.has_ffa0_config
+                )
+            } else {
+                format!("power={power} • 0xFFA0={}", dev.has_ffa0_config)
+            },
             nodes_text,
             endpoint_max_hz_text: ep_full,
             endpoint_max_hz_short: ep_short,
-            source_note: "sysfs read-only (zero hidraw/evdev hijack)".to_owned(),
+            source_note: if has_warning {
+                "sysfs read-only (⚠ review amber USB/power warnings above)".to_owned()
+            } else {
+                "sysfs read-only (zero hidraw/evdev hijack)".to_owned()
+            },
+            hub_warn,
+            power_warn,
+            has_warning,
         }
     }
 
@@ -185,8 +420,9 @@ impl UsbOverviewMeta {
         };
         Self {
             vid_pid_text: format!("{VENDOR_ID:04x}:{pid:04x}"),
-            usage_page_text: format!("0x{CONFIG_USAGE_PAGE:04X}"),
-            report_lens_text: format!("OUT {OUT_REPORT_LEN} B / IN {IN_REPORT_LEN} B"),
+            vendor_hid_text: format!(
+                "0x{CONFIG_USAGE_PAGE:04X} • OUT {OUT_REPORT_LEN} B / IN {IN_REPORT_LEN} B"
+            ),
             link_text: if demo {
                 format!("{mode} • 12M • sim")
             } else {
@@ -203,20 +439,23 @@ impl UsbOverviewMeta {
                 "—".to_owned()
             },
             endpoint_max_hz_text: if demo {
-                "1000 Hz (simulated ep_81)".to_owned()
+                "1000 Hz (simulated ep_81 • USB cap)".to_owned()
             } else {
                 "—".to_owned()
             },
             endpoint_max_hz_short: if demo {
-                "EP max: 1000 Hz (sim)".to_owned()
+                "EP cap: 1000 Hz (sim)".to_owned()
             } else {
-                "EP max: —".to_owned()
+                "EP cap: —".to_owned()
             },
             source_note: if demo {
                 "Simulated demo descriptor".to_owned()
             } else {
                 "Fallback descriptor (sysfs match not found)".to_owned()
             },
+            hub_warn: false,
+            power_warn: false,
+            has_warning: false,
         }
     }
 
@@ -284,10 +523,12 @@ pub struct OverviewKpiView {
 #[must_use]
 pub fn format_overview_kpis(
     stats: Option<IntervalStats>,
+    report: &LinkQualityReport,
     active_len: usize,
     idle_gaps: u64,
     total_samples: u64,
     stream_active: bool,
+    idle_throttled: bool,
 ) -> OverviewKpiView {
     let (delay_value, delay_sub, jitter_value, jitter_sub) = match stats {
         Some(s) => (
@@ -297,24 +538,30 @@ pub fn format_overview_kpis(
                 s.mean_us / 1000.0
             ),
             format!(
-                "p99 {:.1} ms • min {:.1} ms",
+                "p99 {:.1} • tail +{:.1} • max {:.1} ms",
                 s.p99_us as f64 / 1000.0,
-                s.min_us as f64 / 1000.0
+                report.tail_spread_us as f64 / 1000.0,
+                s.max_us as f64 / 1000.0
             ),
             format!("{:.0} µs", s.jitter_us),
-            format!("ring {active_len}/{INTERVAL_RING_CAP} • idle {idle_gaps}"),
+            format!(
+                "ring {active_len}/{INTERVAL_RING_CAP} • miss {} • burst {}",
+                report.missed_slots, report.burst_pairs
+            ),
         ),
         None => (
             "—".to_owned(),
             "Waiting for samples".to_owned(),
             "—".to_owned(),
-            format!("ring 0/{INTERVAL_RING_CAP} • idle {idle_gaps}"),
+            format!("ring 0/{INTERVAL_RING_CAP} • miss 0 • burst 0"),
         ),
     };
-    let samples_sub = if stream_active {
-        "0x0A/0x03 • live".to_owned()
+    let samples_sub = if !stream_active {
+        format!("0x0A/0x03 • off • gaps {idle_gaps}")
+    } else if idle_throttled {
+        format!("0x0A/0x03 • idle (~10 Hz) • gaps {idle_gaps}")
     } else {
-        "0x0A/0x03 • idle".to_owned()
+        format!("0x0A/0x03 • live • idle {idle_gaps}")
     };
     OverviewKpiView {
         delay_value,
@@ -471,9 +718,12 @@ mod tests {
     #[test]
     fn interval_ring_filters_idle_gaps_and_caps_capacity() {
         let mut ring = DiagIntervalRing::new();
+        assert!(ring.active_hz().is_none());
+        assert!(ring.last_active_at().is_none());
         let t0 = Instant::now();
         ring.push_timestamp(t0);
         assert!(ring.summarize().is_none());
+        assert!(ring.active_hz().is_none());
         assert_eq!(ring.active_len(), 0);
         assert_eq!(ring.idle_gaps(), 0);
 
@@ -481,26 +731,37 @@ mod tests {
         ring.push_timestamp(t0);
         assert_eq!(ring.active_total(), 0);
 
-        // Active 8 ms interval recorded.
+        // Active 8 ms interval recorded -> O(1) active_hz = 125 Hz.
         let t1 = t0 + Duration::from_micros(8_000);
         ring.push_timestamp(t1);
         assert_eq!(ring.active_len(), 1);
         assert_eq!(ring.active_total(), 1);
+        assert_eq!(ring.last_active_at(), Some(t1));
+        assert!((ring.active_hz().expect("active_hz") - 125.0).abs() < 0.01);
 
-        // Idle gap > 50 ms is counted separately, not included in jitter stats.
+        // Idle gap > 50 ms is counted separately, not included in jitter stats or last_active_at.
         let t2 = t1 + Duration::from_micros(IDLE_GAP_THRESHOLD_US + 1);
         ring.push_timestamp(t2);
         assert_eq!(ring.idle_gaps(), 1);
         assert_eq!(ring.active_len(), 1);
+        assert_eq!(ring.last_active_at(), Some(t1));
 
         // Exact boundary == IDLE_GAP_THRESHOLD_US counts as active.
         let t3 = t2 + Duration::from_micros(IDLE_GAP_THRESHOLD_US);
         ring.push_timestamp(t3);
         assert_eq!(ring.idle_gaps(), 1);
         assert_eq!(ring.active_len(), 2);
+        assert_eq!(ring.last_active_at(), Some(t3));
 
-        // Overflow stays strictly capped at INTERVAL_RING_CAP.
-        let mut cur = t3;
+        // Clear last timestamp prevents a pause gap from incrementing idle_gaps.
+        ring.clear_last_timestamp();
+        let t_after_pause = t3 + Duration::from_millis(200);
+        ring.push_timestamp(t_after_pause);
+        assert_eq!(ring.idle_gaps(), 1);
+        assert_eq!(ring.active_len(), 2);
+
+        // Overflow stays strictly capped at INTERVAL_RING_CAP and pop_front subtracts evicted sum_us.
+        let mut cur = t_after_pause;
         for _ in 0..(INTERVAL_RING_CAP + 20) {
             cur += Duration::from_micros(8_000);
             ring.push_timestamp(cur);
@@ -509,12 +770,219 @@ mod tests {
         let stats = ring.summarize().expect("stats");
         assert!((stats.p50_us as i64 - 8_000).abs() == 0);
         assert!((stats.jitter_us).abs() < 1e-6);
+        assert!((ring.active_hz().expect("full ring active_hz") - 125.0).abs() < 0.01);
+
+        // Verify wrap-around sum_us eviction accuracy when interval length changes.
+        for _ in 0..INTERVAL_RING_CAP {
+            cur += Duration::from_micros(10_000);
+            ring.push_timestamp(cur);
+        }
+        assert!((ring.active_hz().expect("100 Hz after wrap") - 100.0).abs() < 0.01);
 
         ring.reset();
         assert_eq!(ring.active_len(), 0);
         assert_eq!(ring.idle_gaps(), 0);
         assert_eq!(ring.active_total(), 0);
+        assert!(ring.last_active_at().is_none());
+        assert!(ring.active_hz().is_none());
         assert!(ring.summarize().is_none());
+    }
+
+    #[test]
+    fn link_quality_grade_covers_all_states_and_exact_boundaries() {
+        let mut ring = DiagIntervalRing::new();
+        assert_eq!(ring.link_quality(None).grade, LinkQualityGrade::Waiting);
+        assert_eq!(LinkQualityGrade::Waiting.pill_text(), "LINK: WAITING");
+        assert_eq!(LinkQualityGrade::Waiting.as_i32(), 0);
+
+        let t0 = Instant::now();
+        ring.push_timestamp(t0);
+        let mut cur = t0;
+        for _ in 0..7 {
+            cur += Duration::from_micros(8_000);
+            ring.push_timestamp(cur);
+        }
+        assert_eq!(ring.active_len(), 7);
+        assert_eq!(
+            ring.link_quality(ring.summarize()).grade,
+            LinkQualityGrade::Waiting
+        );
+
+        // 8 samples at steady 8 ms -> Excellent.
+        cur += Duration::from_micros(8_000);
+        ring.push_timestamp(cur);
+        let q_exc = ring.link_quality(ring.summarize());
+        assert_eq!(q_exc.grade, LinkQualityGrade::Excellent);
+        assert_eq!(LinkQualityGrade::Excellent.pill_text(), "LINK: EXCELLENT");
+        assert_eq!(LinkQualityGrade::Excellent.as_i32(), 1);
+        assert_eq!(q_exc.missed_slots, 0);
+        assert_eq!(q_exc.burst_pairs, 0);
+
+        // Direct boundary checks on LinkQualityReport thresholds.
+        let mk_ring_with = |dts: &[u64]| -> DiagIntervalRing {
+            let mut r = DiagIntervalRing::new();
+            let mut t = Instant::now();
+            r.push_timestamp(t);
+            for &dt in dts {
+                t += Duration::from_micros(dt);
+                r.push_timestamp(t);
+            }
+            r
+        };
+        let mk_stats = |jitter_us: f64, p50_us: u64, p99_us: u64, max_us: u64| IntervalStats {
+            report_rate_hz: 1_000_000.0 / (p50_us as f64),
+            jitter_us,
+            p50_us,
+            p99_us,
+            min_us: p50_us,
+            mean_us: p50_us as f64,
+            max_us,
+        };
+
+        // Exact Excellent boundary: jitter == 500.0, tail_spread == 1_500, missed == 0, burst == 0.
+        let steady_20 = mk_ring_with(&[10_000; 20]);
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(500.0, 10_000, 11_500, 11_500)))
+                .grade,
+            LinkQualityGrade::Excellent
+        );
+        // Just over Excellent -> Fair (jitter == 500.1, tail_spread == 1_501).
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(500.1, 10_000, 11_500, 11_500)))
+                .grade,
+            LinkQualityGrade::Fair
+        );
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(500.0, 10_000, 11_501, 11_501)))
+                .grade,
+            LinkQualityGrade::Fair
+        );
+        assert_eq!(LinkQualityGrade::Fair.pill_text(), "LINK: FAIR");
+        assert_eq!(LinkQualityGrade::Fair.as_i32(), 2);
+
+        // Exact Fair -> Spikes boundaries (3500.0 vs 3500.1, 8000 vs 8001, 25000 vs 25001).
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(3_500.0, 10_000, 18_000, 25_000)))
+                .grade,
+            LinkQualityGrade::Fair
+        );
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(3_500.1, 10_000, 18_000, 25_000)))
+                .grade,
+            LinkQualityGrade::Spikes
+        );
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(1_000.0, 10_000, 18_001, 25_000)))
+                .grade,
+            LinkQualityGrade::Spikes
+        );
+        assert_eq!(
+            steady_20
+                .link_quality(Some(mk_stats(1_000.0, 10_000, 12_000, 25_001)))
+                .grade,
+            LinkQualityGrade::Spikes
+        );
+        assert_eq!(LinkQualityGrade::Spikes.pill_text(), "LINK: SPIKES");
+        assert_eq!(LinkQualityGrade::Spikes.as_i32(), 3);
+
+        // Missed slots boundary: > 1.5 * p50 (15_000 exact is NOT missed; 15_001 IS missed).
+        // 1 missed out of 20 (5% -> 1*20 == 20 -> Fair); 2 missed out of 20 (>5% -> Spikes).
+        let mut dts_exact = vec![10_000; 19];
+        dts_exact.push(15_000);
+        let r_exact = mk_ring_with(&dts_exact);
+        let q_exact = r_exact.link_quality(Some(mk_stats(600.0, 10_000, 11_000, 15_000)));
+        assert_eq!(q_exact.missed_slots, 0);
+
+        let mut dts_1_miss = vec![10_000; 19];
+        dts_1_miss.push(15_001);
+        let r_1_miss = mk_ring_with(&dts_1_miss);
+        let q_1_miss = r_1_miss.link_quality(Some(mk_stats(600.0, 10_000, 11_000, 15_001)));
+        assert_eq!(q_1_miss.missed_slots, 1);
+        assert_eq!(q_1_miss.grade, LinkQualityGrade::Fair);
+
+        let mut dts_2_miss = vec![10_000; 18];
+        dts_2_miss.extend([15_001, 15_001]);
+        let r_2_miss = mk_ring_with(&dts_2_miss);
+        let q_2_miss = r_2_miss.link_quality(Some(mk_stats(600.0, 10_000, 11_000, 15_001)));
+        assert_eq!(q_2_miss.missed_slots, 2);
+        assert_eq!(q_2_miss.grade, LinkQualityGrade::Spikes);
+
+        // Burst pairs boundary: < 4_000 (4_000 is NOT burst; 3_999 IS burst). 4 -> Fair, 5 -> Spikes.
+        let mut dts_4_burst = vec![10_000; 15];
+        dts_4_burst.push(4_000);
+        dts_4_burst.extend([3_999; 4]);
+        let r_4_burst = mk_ring_with(&dts_4_burst);
+        let q_4_burst = r_4_burst.link_quality(Some(mk_stats(600.0, 10_000, 11_000, 10_000)));
+        assert_eq!(q_4_burst.burst_pairs, 4);
+        assert_eq!(q_4_burst.grade, LinkQualityGrade::Fair);
+
+        let mut dts_5_burst = vec![10_000; 15];
+        dts_5_burst.extend([3_999; 5]);
+        let r_5_burst = mk_ring_with(&dts_5_burst);
+        let q_5_burst = r_5_burst.link_quality(Some(mk_stats(600.0, 10_000, 11_000, 10_000)));
+        assert_eq!(q_5_burst.burst_pairs, 5);
+        assert_eq!(q_5_burst.grade, LinkQualityGrade::Spikes);
+    }
+
+    #[test]
+    fn hub_hops_and_baseline_delta_format_cleanly() {
+        assert_eq!(hub_hops("1-2"), 0);
+        assert_eq!(hub_hops("1-4.2"), 1);
+        assert_eq!(hub_hops("3-1.2.4"), 2);
+        assert_eq!(hub_hops("usb1"), 0);
+        assert_eq!(hub_hops(""), 0);
+
+        let usbc_stats = IntervalStats {
+            report_rate_hz: 125.0,
+            jitter_us: 13.0,
+            p50_us: 8_000,
+            p99_us: 8_050,
+            min_us: 7_950,
+            mean_us: 8_000.0,
+            max_us: 8_100,
+        };
+        let pin = PinnedOverviewBaseline::from_snapshot(
+            ConnectionKind::WiredUsbC,
+            125.0,
+            &usbc_stats,
+            LinkQualityGrade::Excellent,
+        );
+        assert_eq!(pin.label, "USB-C 3537:100e");
+        assert_eq!(
+            baseline_label_for_connection(ConnectionKind::Dongle24Ghz),
+            "Dongle 3537:103e"
+        );
+
+        let dongle_stats = IntervalStats {
+            report_rate_hz: 93.0,
+            jitter_us: 1978.0,
+            p50_us: 10_000,
+            p99_us: 14_100,
+            min_us: 3_500,
+            mean_us: 10_752.6,
+            max_us: 16_000,
+        };
+        let delta = format_baseline_delta(&pin, &dongle_stats);
+        assert!(delta.contains("vs Pin (USB-C 3537:100e: 125 Hz, 8.0 ms, 13 µs)"));
+        assert!(delta.contains("-32 Hz"));
+        assert!(delta.contains("+2.8 ms delay"));
+        assert!(delta.contains("152× jitter (+1965 µs)"));
+
+        // Sub-1µs guard prevents division-by-zero blowup.
+        let mut tiny_pin = pin.clone();
+        tiny_pin.jitter_us = 0.0;
+        let small_curr = IntervalStats {
+            jitter_us: 5.0,
+            ..usbc_stats
+        };
+        let tiny_delta = format_baseline_delta(&tiny_pin, &small_curr);
+        assert!(tiny_delta.contains("5.0× jitter"));
     }
 
     #[test]
@@ -543,19 +1011,59 @@ mod tests {
         };
         let meta = UsbOverviewMeta::from_topology_device(&d_wired, Some(&ep));
         assert_eq!(meta.vid_pid_text, "3537:100e");
-        assert_eq!(meta.usage_page_text, "0xFFA0");
-        assert_eq!(meta.report_lens_text, "OUT 32 B / IN 64 B");
+        assert_eq!(meta.vendor_hid_text, "0xFFA0 • OUT 32 B / IN 64 B");
         assert!(meta.link_text.contains("USB-C Wired"));
         assert!(meta.link_text.contains("12M"));
         assert!(meta.link_text.contains("3 if"));
+        assert!(!meta.hub_warn);
+        assert!(!meta.power_warn);
+        assert!(!meta.has_warning);
         assert!(meta.power_text.contains("power=on"));
-        assert_eq!(meta.nodes_text, "hidraw6, event19");
+        assert_eq!(
+            meta.nodes_text,
+            "hidraw6, event19 (evdev rate: doctor latency)"
+        );
         assert!(meta.endpoint_max_hz_text.contains("1000 Hz"));
-        assert_eq!(meta.endpoint_max_hz_short, "EP max: 1000 Hz");
+        assert!(meta.endpoint_max_hz_text.contains("USB cap"));
+        assert_eq!(meta.endpoint_max_hz_short, "EP cap: 1000 Hz");
+
+        // Sysfs warning cases: indirect hub only, power=auto only, and combined.
+        let mut hub_only = d_wired.clone();
+        hub_only.port_path = "1-4.2".to_owned();
+        let meta_hub_only = UsbOverviewMeta::from_topology_device(&hub_only, Some(&ep));
+        assert!(meta_hub_only.hub_warn);
+        assert!(!meta_hub_only.power_warn);
+        assert!(meta_hub_only.has_warning);
+
+        let mut pwr_only = d_wired.clone();
+        pwr_only.power_control = Some("auto".to_owned());
+        let meta_pwr_only = UsbOverviewMeta::from_topology_device(&pwr_only, Some(&ep));
+        assert!(!meta_pwr_only.hub_warn);
+        assert!(meta_pwr_only.power_warn);
+        assert!(meta_pwr_only.has_warning);
+
+        let mut warned = d_wired.clone();
+        warned.port_path = "1-4.2".to_owned();
+        warned.power_control = Some("auto".to_owned());
+        let meta_warn = UsbOverviewMeta::from_topology_device(&warned, Some(&ep));
+        assert!(meta_warn.hub_warn);
+        assert!(meta_warn.power_warn);
+        assert!(meta_warn.has_warning);
+        assert!(meta_warn.link_text.contains("(⚠ via 1 hub)"));
+        assert!(
+            meta_warn
+                .power_text
+                .contains("power=auto (⚠ USB autosuspend)")
+        );
+
+        warned.port_path = "1-4.2.1".to_owned();
+        let meta_2hubs = UsbOverviewMeta::from_topology_device(&warned, None);
+        assert!(meta_2hubs.link_text.contains("(⚠ via 2 hubs)"));
 
         let meta_no_ep = UsbOverviewMeta::from_topology_device(&d_dongle, None);
         assert!(meta_no_ep.link_text.contains("Dongle 2.4G"));
         assert_eq!(meta_no_ep.endpoint_max_hz_text, "—");
+        assert_eq!(meta_no_ep.endpoint_max_hz_short, "EP cap: —");
 
         let mut bare = sample_topo(0x9999, "hidraw1", "event1");
         bare.speed = None;
@@ -575,7 +1083,7 @@ mod tests {
         let demo = UsbOverviewMeta::fallback_for_connection(ConnectionKind::Dongle24Ghz, true);
         assert_eq!(demo.vid_pid_text, "3537:103e");
         assert!(demo.source_note.contains("demo"));
-        assert_eq!(demo.endpoint_max_hz_short, "EP max: 1000 Hz (sim)");
+        assert_eq!(demo.endpoint_max_hz_short, "EP cap: 1000 Hz (sim)");
 
         let live_fb = UsbOverviewMeta::fallback_for_connection(ConnectionKind::WiredUsbC, false);
         assert_eq!(live_fb.vid_pid_text, "3537:100e");
@@ -584,12 +1092,19 @@ mod tests {
 
     #[test]
     fn kpi_and_circularity_badges_format_all_states() {
-        let idle = format_overview_kpis(None, 0, 2, 10, false);
+        let empty_report = LinkQualityReport {
+            grade: LinkQualityGrade::Waiting,
+            missed_slots: 0,
+            burst_pairs: 0,
+            tail_spread_us: 0,
+            max_active_us: 0,
+        };
+        let idle = format_overview_kpis(None, &empty_report, 0, 2, 10, false, false);
         assert_eq!(idle.delay_value, "—");
         assert_eq!(idle.jitter_value, "—");
-        assert_eq!(idle.jitter_sub, "ring 0/256 • idle 2");
+        assert_eq!(idle.jitter_sub, "ring 0/256 • miss 0 • burst 0");
         assert_eq!(idle.samples_value, "10");
-        assert_eq!(idle.samples_sub, "0x0A/0x03 • idle");
+        assert_eq!(idle.samples_sub, "0x0A/0x03 • off • gaps 2");
 
         let stats = IntervalStats {
             report_rate_hz: 125.0,
@@ -600,12 +1115,22 @@ mod tests {
             mean_us: 8_100.0,
             max_us: 11_000,
         };
-        let active = format_overview_kpis(Some(stats), 128, 3, 500, true);
+        let report = LinkQualityReport {
+            grade: LinkQualityGrade::Fair,
+            missed_slots: 1,
+            burst_pairs: 2,
+            tail_spread_us: 2_200,
+            max_active_us: 11_000,
+        };
+        let active = format_overview_kpis(Some(stats), &report, 128, 3, 500, true, false);
         assert_eq!(active.delay_value, "8.0 / 8.1 ms");
-        assert_eq!(active.delay_sub, "p99 10.2 ms • min 7.5 ms");
+        assert_eq!(active.delay_sub, "p99 10.2 • tail +2.2 • max 11.0 ms");
         assert_eq!(active.jitter_value, "412 µs");
-        assert_eq!(active.jitter_sub, "ring 128/256 • idle 3");
-        assert_eq!(active.samples_sub, "0x0A/0x03 • live");
+        assert_eq!(active.jitter_sub, "ring 128/256 • miss 1 • burst 2");
+        assert_eq!(active.samples_sub, "0x0A/0x03 • live • idle 3");
+
+        let throttled = format_overview_kpis(Some(stats), &report, 128, 4, 510, true, true);
+        assert_eq!(throttled.samples_sub, "0x0A/0x03 • idle (~10 Hz) • gaps 4");
 
         let drift = RestDriftReport::skipped();
         let empty = CircularityTracker::new("left").finalize(drift.clone());

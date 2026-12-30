@@ -432,7 +432,7 @@ pub struct SharedLiveState {
     pub accel_history: VecDeque<[i16; 3]>,
     pub gyro_history: VecDeque<[i16; 3]>,
     pub raw_frames: VecDeque<String>,
-    window_start: Instant,
+    window_start: Option<Instant>,
     window_count: u32,
 }
 
@@ -463,7 +463,7 @@ impl Default for SharedLiveState {
             accel_history: VecDeque::with_capacity(IMU_HISTORY_CAP),
             gyro_history: VecDeque::with_capacity(IMU_HISTORY_CAP),
             raw_frames: VecDeque::with_capacity(RAW_LOG_CAP),
-            window_start: Instant::now(),
+            window_start: None,
             window_count: 0,
         }
     }
@@ -550,16 +550,55 @@ impl SharedLiveState {
             self.raw_frames.push_back(to_hex(&bytes[..28]));
         }
 
-        self.window_count = self.window_count.saturating_add(1);
-        let elapsed = now.duration_since(self.window_start);
-        if elapsed >= Duration::from_millis(1000) {
-            let sample_hz = (self.window_count as f32) / elapsed.as_secs_f32();
-            self.hz_estimate = if self.hz_estimate <= 0.0 {
-                sample_hz
-            } else {
-                self.hz_estimate * 0.65 + sample_hz * 0.35
-            };
-            self.window_start = now;
+        if let Some(active_hz) = self.diag_intervals.active_hz() {
+            self.hz_estimate = active_hz;
+            self.window_start = Some(now);
+            self.window_count = 0;
+        } else {
+            self.window_count = self.window_count.saturating_add(1);
+            let start = *self.window_start.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= Duration::from_millis(1000) {
+                let sample_hz = (self.window_count as f32) / elapsed.as_secs_f32();
+                self.hz_estimate = if self.hz_estimate <= 0.0 {
+                    sample_hz
+                } else {
+                    self.hz_estimate * 0.65 + sample_hz * 0.35
+                };
+                self.window_start = Some(now);
+                self.window_count = 0;
+            }
+        }
+    }
+
+    /// Returns `true` when the live stream is active and previously produced active samples,
+    /// but firmware `0x0A/0x03` is currently throttled to idle heartbeats (`> 250 ms` since last active `dt <= 50 ms`).
+    #[must_use]
+    pub fn is_idle_throttled(&self, now: Instant) -> bool {
+        self.stream_active
+            && self
+                .diag_intervals
+                .last_active_at()
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(250))
+    }
+
+    /// Pauses live acquisition for a transient RMW/heartbeat config transaction without
+    /// discarding the 256-sample `diag_intervals` ring or `hz_estimate`.
+    pub fn pause_stream_for_tx(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.stream_active = false;
+        self.window_start = None;
+        self.window_count = 0;
+        self.diag_intervals.clear_last_timestamp();
+    }
+
+    /// Resumes live acquisition cleanly, clearing `last_ts` so pause duration never becomes an idle gap.
+    pub fn on_stream_resumed(&mut self, now: Instant) {
+        if !self.stream_active {
+            self.seq = self.seq.wrapping_add(1);
+            self.stream_active = true;
+            self.diag_intervals.clear_last_timestamp();
+            self.window_start = Some(now);
             self.window_count = 0;
         }
     }
@@ -594,6 +633,9 @@ impl SharedLiveState {
 
     pub fn reset_trails_and_stats(&mut self) {
         self.seq = self.seq.wrapping_add(1);
+        self.hz_estimate = 0.0;
+        self.window_start = None;
+        self.window_count = 0;
         self.ls_trail.clear();
         self.rs_trail.clear();
         self.ls_trail_times.clear();
@@ -620,6 +662,7 @@ impl SharedLiveState {
         self.seq = self.seq.wrapping_add(1);
         self.stream_active = false;
         self.hz_estimate = 0.0;
+        self.window_start = None;
         self.window_count = 0;
         self.diag_intervals.reset();
         self.accel_x_filter.reset();
@@ -979,9 +1022,9 @@ mod tests {
     }
 
     #[test]
-    fn hz_estimate_uses_1s_ema_smoothing() {
+    fn hz_estimate_tracks_active_hz_and_survives_tx_pause_and_idle_throttle() {
         let mut live = SharedLiveState::default();
-        let t0 = live.window_start;
+        let t0 = Instant::now();
         let sample = LiveState {
             ls_x: 128,
             ls_y: 128,
@@ -997,22 +1040,92 @@ mod tests {
             accel: [0; 3],
             gyro: [0; 3],
         };
-        // Window 1: 100 samples in 1.0 s -> seeds hz_estimate = 100.0.
-        for i in 1..=100u64 {
-            live.push_sample(sample, None, t0 + Duration::from_millis(i * 10));
-        }
-        assert!((live.hz_estimate - 100.0).abs() < 1.0);
+        live.on_stream_resumed(t0);
+        assert!(live.stream_active);
+        assert!(!live.is_idle_throttled(t0));
 
-        // Window 2: 80 samples in 1.0 s -> EMA: 100 * 0.65 + 80 * 0.35 = 93.0.
-        let t1 = t0 + Duration::from_millis(1000);
-        for i in 1..=80u64 {
-            live.push_sample(sample, None, t1 + Duration::from_micros(i * 12_500));
+        // 100 active intervals of 8.0 ms (125 Hz).
+        let mut cur = t0;
+        for i in 0..=100u64 {
+            cur = t0 + Duration::from_millis(i * 8);
+            live.push_sample(sample, None, cur);
         }
+        assert_eq!(live.diag_intervals.active_len(), 100);
+        assert!((live.hz_estimate - 125.0).abs() < 0.05);
+        assert!(!live.is_idle_throttled(cur + Duration::from_millis(250)));
+        assert!(live.is_idle_throttled(cur + Duration::from_millis(251)));
+
+        // Transient RMW TX pause (e.g. Applied LED zone 6, +120 ms) preserves ring & hz_estimate
+        // and does NOT create a spurious idle_gap on resume.
+        live.pause_stream_for_tx();
+        assert!(!live.stream_active);
+        assert_eq!(live.diag_intervals.active_len(), 100);
+        assert!((live.hz_estimate - 125.0).abs() < 0.05);
+
+        let t_resume = cur + Duration::from_millis(120);
+        live.on_stream_resumed(t_resume);
+        assert!(live.stream_active);
+        // First sample after resume sets baseline timestamp without inflating idle_gaps.
+        live.push_sample(sample, None, t_resume + Duration::from_millis(1));
+        assert_eq!(live.diag_intervals.idle_gaps(), 0);
+
+        // Pad goes idle: firmware throttles 0x0A/0x03 to 110 ms (~9 Hz) heartbeats.
+        // Only real >50 ms idle intervals increment idle_gaps; hz_estimate stays 125.0 Hz!
+        let mut t_idle = t_resume + Duration::from_millis(1);
+        for _ in 0..10 {
+            t_idle += Duration::from_millis(110);
+            live.push_sample(sample, None, t_idle);
+        }
+        assert_eq!(live.diag_intervals.idle_gaps(), 10);
+        assert_eq!(live.diag_intervals.active_len(), 100);
         assert!(
-            (live.hz_estimate - 93.0).abs() < 1.5,
-            "unexpected EMA hz: {}",
+            (live.hz_estimate - 125.0).abs() < 0.05,
+            "idle throttling must not drop hz_estimate to 9 Hz, got {}",
             live.hz_estimate
         );
+        assert!(live.is_idle_throttled(t_idle));
+
+        // Reset clears stats and hz_estimate; mark_stream_off clears everything.
+        live.reset_trails_and_stats();
+        assert!((live.hz_estimate - 0.0).abs() < 1e-6);
+        assert_eq!(live.diag_intervals.active_len(), 0);
+        live.mark_stream_off();
+        assert!(!live.stream_active);
+    }
+
+    #[test]
+    fn hz_estimate_fallback_uses_1s_ema_when_no_active_intervals() {
+        let mut live = SharedLiveState::default();
+        let t0 = Instant::now();
+        let sample = LiveState {
+            ls_x: 128,
+            ls_y: 128,
+            rs_x: 128,
+            rs_y: 128,
+            lt: 0,
+            rt: 0,
+            btn_b10: 0,
+            btn_b11: 0,
+            btn_b12: 0,
+            btn_b13: 0,
+            btn_b14: 0,
+            accel: [0; 3],
+            gyro: [0; 3],
+        };
+        // Intervals > 50 ms stay out of active ring, exercising the 1s EMA fallback cleanly.
+        // Use non-1.0s elapsed (1.08s) so division vs multiplication (/ -> *) is strictly caught.
+        for i in 0..=9u64 {
+            live.push_sample(sample, None, t0 + Duration::from_millis(i * 120));
+        }
+        assert_eq!(live.diag_intervals.active_len(), 0);
+        assert!((live.hz_estimate - (10.0 / 1.08)).abs() < 0.05);
+
+        let t1 = t0 + Duration::from_millis(1080);
+        for i in 1..=6u64 {
+            live.push_sample(sample, None, t1 + Duration::from_millis(i * 180));
+        }
+        let expected_ema = (10.0 / 1.08) * 0.65 + (6.0 / 1.08) * 0.35;
+        assert!((live.hz_estimate - expected_ema).abs() < 0.05);
     }
 
     #[test]
