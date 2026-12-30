@@ -1,7 +1,7 @@
 # supernova-ctl
 
-<img width="1444" height="802" alt="image" src="https://github.com/user-attachments/assets/bff18a31-24f9-4030-ac21-fcc7cc1b2cbf" />
-<img width="1284" height="862" alt="image" src="https://github.com/user-attachments/assets/63f07500-8859-47cc-ae42-5e9855394189" />
+<img width="1442" height="890" alt="image" src="https://github.com/user-attachments/assets/00ca4301-ecec-42a4-b66f-d020dc71a103" />
+<img width="1444" height="892" alt="image" src="https://github.com/user-attachments/assets/7b1f441f-c075-4bc0-b3e3-a630514ea430" />
 
 Linux configurator (CLI + ZERO-GL GUI + Multi-SNI tray) for the **GameSir Super Nova (T4NPro)** controller over USB-C (`3537:100e`) and the 2.4 GHz dongle (`3537:103e`).
 
