@@ -5,6 +5,19 @@ All notable changes to `supernova-ctl` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-30
+
+HiDPI 1:1 Overview radar scaling, zero-alloc interval statistics, per-pad sub-key state isolation, and invariant IMU/semantic UI theme tokens.
+
+### Fixed
+- `supernova-gui::overview`: switched `TabOverview` dual stick radars (`LS`/`RS`) to dynamic 1:1 HiDPI `radar-resized` scaling inside a `ScrollView` (`content-width: self.visible-width`) under a `1440×860` unified window envelope, with sub-key Overview state gating, session isolation across pad/reconnect switches, and `StreamLease` timer stop on `Stream Off`.
+- `supernova-gui::motion`: decoupled the `X` axis legend pill from dynamic `Theme.accent` (which collided with `Y` on Lime Slot 3) via invariant `Theme.imu-{x,y,z}` tokens (`#38BDF8`, `#22C55E`, `#C084FC`) synchronized with `render::IMU_AXIS_COLORS` and verified by `include_str!("../ui/theme.slint")` parity + pixel tests.
+
+### Changed
+- `supernova-core`: added zero-allocation `latency::summarize_intervals_in_place` and `calibration` edge-sample accessors (`edge_samples`, `has_samples`) to eliminate hot-path sorting allocations in live telemetry.
+- `supernova-gui`: added semantic theme tokens (`actuation-emerald`, `amber-accent`, `green-accent`, `red-accent`) across `tab_buttons.slint`, `main.slint` backup diff rows, and `pad_stage::ACTUATION_EMERALD_RGB` (with theme parity and ring geometry assertions), and normalized `tab_overview.slint` Bento Rows 1–3 indentation.
+- Bumped workspace version and Arch Linux packaging metadata (`packaging/PKGBUILD`, `packaging/.SRCINFO`) to `0.4.4`.
+
 ## [0.4.3] - 2026-12-30
 
 Diagnostic Overview telemetry truth, link-quality grading, RAM-only A/B baseline pinning, passive `sysfs` warnings, and zero-jitter layout hardening.

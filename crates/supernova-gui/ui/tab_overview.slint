@@ -1,4 +1,5 @@
 // Tab 7: Diagnostic Overview — Bento layout reusing live telemetry, USB topology, and circularity.
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     ActionButton,
@@ -113,6 +114,9 @@ export component TabOverview inherits BlueprintPanel {
     in property <string> rs-pos-text: "X: 128  Y: 128";
     in property <string> ls-circ-text: "No samples";
     in property <string> rs-circ-text: "No samples";
+    in property <int> ls-circ-grade: 0; // 0=muted, 1=green, 2=amber
+    in property <int> rs-circ-grade: 0;
+    in-out property <length> scroll-y: 0px;
 
     // USB / HID descriptor metadata
     in property <string> vid-pid-text: "3537:100e";
@@ -145,6 +149,7 @@ export component TabOverview inherits BlueprintPanel {
     callback refresh-usb();
     callback reset-stats();
     callback toggle-pin();
+    callback radar-resized(length);
 
     // Header row (fixed height, vertical-stretch: 0)
     HorizontalLayout {
@@ -193,229 +198,275 @@ export component TabOverview inherits BlueprintPanel {
         VerticalLayout { alignment: center; reset-stats-btn := ActionButton { text: "Reset Stats"; btn-height: 24px; clicked => { root.reset-stats(); } } }
     }
 
-    // Bento Row 1: KPI tiles
-    HorizontalLayout {
-        spacing: 10px;
-        vertical-stretch: 0;
-        kpi-polling-tile := KpiTile { title: "POLLING (0x0A/0x03)"; value: root.hz-text; sub: root.endpoint-max-short; value-color: Theme.accent; }
-        kpi-delay-tile := KpiTile { title: "DELAY (P50 / MEAN)"; value: root.delay-value; sub: root.delay-sub; value-color: Theme.text-primary; }
-        kpi-jitter-tile := KpiTile { title: "JITTER (σ)"; value: root.jitter-value; sub: root.jitter-sub; value-color: Theme.green; }
-        kpi-samples-tile := KpiTile { title: "SAMPLES"; value: root.samples-value; sub: root.samples-sub; value-color: Theme.accent; }
-    }
-
-    // Bento Row 2: Dual 1:1 Radar + USB/HID & Layout/Rumble cards
-    HorizontalLayout {
-        spacing: 10px;
+    overview-scroll := ScrollView {
         vertical-stretch: 1;
+        content-width: self.visible-width;
+        content-y <=> root.scroll-y;
 
-        dual-radar-card := Card {
-            horizontal-stretch: 1.3;
-            vertical-stretch: 1;
-            min-width: 0px;
-            preferred-width: 0px;
-            clip: true;
-
-            HorizontalLayout {
-                height: 24px;
-                vertical-stretch: 0;
-                Text {
-                    text: "DUAL STICK RADAR (1:1 Rgb8Pixel • 72×5°)";
-                    font-size: Theme.fs-label;
-                    font-weight: 600;
-                    color: Theme.text-primary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-                VerticalLayout { alignment: center; StatusPill { text: "≤ 60 Hz dirty-only"; fg: Theme.text-muted; } }
-            }
-
-            HorizontalLayout {
-                spacing: 14px;
-                vertical-stretch: 1;
-                alignment: center;
-
-                VerticalLayout {
-                    spacing: 4px;
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    Text {
-                        text: "LEFT STICK (LS)";
-                        font-size: Theme.fs-meta;
-                        font-weight: 700;
-                        color: Theme.text-label;
-                        horizontal-alignment: center;
-                    }
-                    overview-ls-radar := Image {
-                        width: 220px;
-                        height: 220px;
-                        horizontal-stretch: 0;
-                        vertical-stretch: 0;
-                        source: root.left-radar-image;
-                        image-fit: contain;
-                    }
-                    Text {
-                        text: root.ls-pos-text;
-                        font-size: Theme.fs-meta;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-primary;
-                        horizontal-alignment: center;
-                    }
-                    Text {
-                        text: root.ls-circ-text;
-                        font-size: Theme.fs-meta;
-                        font-family: Theme.font-mono;
-                        color: Theme.green;
-                        horizontal-alignment: center;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 4px;
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    Text {
-                        text: "RIGHT STICK (RS)";
-                        font-size: Theme.fs-meta;
-                        font-weight: 700;
-                        color: Theme.text-label;
-                        horizontal-alignment: center;
-                    }
-                    overview-rs-radar := Image {
-                        width: 220px;
-                        height: 220px;
-                        horizontal-stretch: 0;
-                        vertical-stretch: 0;
-                        source: root.right-radar-image;
-                        image-fit: contain;
-                    }
-                    Text {
-                        text: root.rs-pos-text;
-                        font-size: Theme.fs-meta;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-primary;
-                        horizontal-alignment: center;
-                    }
-                    Text {
-                        text: root.rs-circ-text;
-                        font-size: Theme.fs-meta;
-                        font-family: Theme.font-mono;
-                        color: Theme.green;
-                        horizontal-alignment: center;
-                    }
-                }
-            }
-
-            Text {
-                text: root.baseline-active
-                    ? root.baseline-delta-text
-                    : "Hall rim note: ~12–14% circularity RMSE is normal raw 0x0A/0x03 outer corner margin.";
-                font-size: Theme.fs-meta;
-                font-family: root.baseline-active ? Theme.font-mono : "";
-                color: root.baseline-active ? Theme.accent : Theme.text-muted;
-                overflow: elide;
-                vertical-stretch: 0;
-            }
-        }
-
-        VerticalLayout {
+        overview-content := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            height: max(self.preferred-height, overview-scroll.visible-height);
+            padding-right: 6px;
             spacing: 10px;
-            horizontal-stretch: 1.0;
-            vertical-stretch: 1;
-            min-width: 0px;
-            preferred-width: 0px;
 
-            usb-meta-card := Card {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: "USB / HID DESCRIPTOR";
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                    }
-                    MetaRow { label: "VID:PID"; value: root.vid-pid-text; value-color: Theme.accent; }
-                    MetaRow { label: "Vendor HID"; value: root.vendor-hid-text; }
-                    MetaRow { label: "Link / Topology"; value: root.link-text; value-color: root.hub-warn ? Theme.amber : Theme.text-primary; }
-                    MetaRow { label: "Power / Policy"; value: root.power-text; value-color: root.power-warn ? Theme.amber : Theme.text-primary; }
-                    MetaRow { label: "Kernel Nodes"; value: root.nodes-text; }
-                    MetaRow { label: "USB EP Max Rate"; value: root.endpoint-max-text; value-color: Theme.green; }
-                    Text {
-                        text: root.source-note;
-                        font-size: Theme.fs-meta;
-                        color: (root.hub-warn || root.power-warn) ? Theme.amber : Theme.text-muted;
-                        overflow: elide;
-                    }
-                }
-            }
-
-            layout-rumble-card := Card {
+            // Bento Row 1: KPI tiles
+            HorizontalLayout {
+                spacing: 10px;
                 vertical-stretch: 0;
+                kpi-polling-tile := KpiTile { title: "POLLING (0x0A/0x03)"; value: root.hz-text; sub: root.endpoint-max-short; value-color: Theme.accent; }
+                kpi-delay-tile := KpiTile { title: "DELAY (P50 / MEAN)"; value: root.delay-value; sub: root.delay-sub; value-color: Theme.text-primary; }
+                kpi-jitter-tile := KpiTile { title: "JITTER (σ)"; value: root.jitter-value; sub: root.jitter-sub; value-color: Theme.green; }
+                kpi-samples-tile := KpiTile { title: "SAMPLES"; value: root.samples-value; sub: root.samples-sub; value-color: Theme.accent; }
+            }
+
+            // Bento Row 2: Dual 1:1 Radar + USB/HID & Layout/Rumble cards
+            HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                dual-radar-card := Card {
+                    horizontal-stretch: 1.3;
+                    vertical-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    clip: true;
+
+                    HorizontalLayout {
+                        height: 24px;
+                        vertical-stretch: 0;
+                        Text {
+                            text: "DUAL STICK RADAR (1:1 Rgb8Pixel • 72×5°)";
+                            font-size: Theme.fs-label;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        VerticalLayout { alignment: center; StatusPill { text: "≤ 60 Hz dirty-only"; fg: Theme.text-muted; } }
+                    }
+
+                    dual-radar-area := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 196px;
+                        preferred-height: 282px;
+                        background: transparent;
+
+                        property <length> radar-sq: clamp(min((self.width - 14px) / 2, self.height - 62px), 132px, 220px);
+
+                        init => { root.radar-resized(self.radar-sq); }
+                        changed width => { root.radar-resized(self.radar-sq); }
+                        changed height => { root.radar-resized(self.radar-sq); }
+
+                        HorizontalLayout {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+                            spacing: 14px;
+                            alignment: center;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Text {
+                                    text: "LEFT STICK (LS)";
+                                    font-size: Theme.fs-meta;
+                                    font-weight: 700;
+                                    color: Theme.text-label;
+                                    horizontal-alignment: center;
+                                }
+                                overview-ls-radar := Image {
+                                    width: dual-radar-area.radar-sq;
+                                    height: dual-radar-area.radar-sq;
+                                    horizontal-stretch: 0;
+                                    vertical-stretch: 0;
+                                    source: root.left-radar-image;
+                                    image-fit: fill;
+                                }
+                                Text {
+                                    max-width: max(120px, (dual-radar-area.width - 14px) / 2);
+                                    text: root.ls-pos-text;
+                                    font-size: Theme.fs-meta;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                                ls-circ-text := Text {
+                                    max-width: max(120px, (dual-radar-area.width - 14px) / 2);
+                                    text: root.ls-circ-text;
+                                    font-size: Theme.fs-meta;
+                                    font-family: Theme.font-mono;
+                                    color: root.ls-circ-grade == 1
+                                        ? Theme.green
+                                        : root.ls-circ-grade == 2
+                                            ? Theme.amber
+                                            : Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Text {
+                                    text: "RIGHT STICK (RS)";
+                                    font-size: Theme.fs-meta;
+                                    font-weight: 700;
+                                    color: Theme.text-label;
+                                    horizontal-alignment: center;
+                                }
+                                overview-rs-radar := Image {
+                                    width: dual-radar-area.radar-sq;
+                                    height: dual-radar-area.radar-sq;
+                                    horizontal-stretch: 0;
+                                    vertical-stretch: 0;
+                                    source: root.right-radar-image;
+                                    image-fit: fill;
+                                }
+                                Text {
+                                    max-width: max(120px, (dual-radar-area.width - 14px) / 2);
+                                    text: root.rs-pos-text;
+                                    font-size: Theme.fs-meta;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                                rs-circ-text := Text {
+                                    max-width: max(120px, (dual-radar-area.width - 14px) / 2);
+                                    text: root.rs-circ-text;
+                                    font-size: Theme.fs-meta;
+                                    font-family: Theme.font-mono;
+                                    color: root.rs-circ-grade == 1
+                                        ? Theme.green
+                                        : root.rs-circ-grade == 2
+                                            ? Theme.amber
+                                            : Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.baseline-active
+                            ? root.baseline-delta-text
+                            : "Hall rim note: ~12–14% circularity RMSE is normal raw 0x0A/0x03 outer corner margin.";
+                        font-size: Theme.fs-meta;
+                        font-family: root.baseline-active ? Theme.font-mono : "";
+                        color: root.baseline-active ? Theme.accent : Theme.text-muted;
+                        overflow: elide;
+                        vertical-stretch: 0;
+                    }
+                }
+
                 VerticalLayout {
-                    spacing: 5px;
-                    Text {
-                        text: "LAYOUT, TRIGGERS & RUMBLE";
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
-                        color: Theme.text-primary;
+                    spacing: 10px;
+                    horizontal-stretch: 1.0;
+                    vertical-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+
+                    usb-meta-card := Card {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "USB / HID DESCRIPTOR";
+                                font-size: Theme.fs-label;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            MetaRow { label: "VID:PID"; value: root.vid-pid-text; value-color: Theme.accent; }
+                            MetaRow { label: "Vendor HID"; value: root.vendor-hid-text; }
+                            MetaRow { label: "Link / Topology"; value: root.link-text; value-color: root.hub-warn ? Theme.amber : Theme.text-primary; }
+                            MetaRow { label: "Power / Policy"; value: root.power-text; value-color: root.power-warn ? Theme.amber : Theme.text-primary; }
+                            MetaRow { label: "Kernel Nodes"; value: root.nodes-text; }
+                            MetaRow { label: "USB EP Max Rate"; value: root.endpoint-max-text; value-color: Theme.green; }
+                            Text {
+                                text: root.source-note;
+                                font-size: Theme.fs-meta;
+                                color: (root.hub-warn || root.power-warn) ? Theme.amber : Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
                     }
-                    MetaRow { label: "Face / D-Pad"; value: root.layout-summary; }
-                    CompactTriggerBar { label: "LT"; raw-value: root.lt-raw; norm-value: root.lt-norm; }
-                    CompactTriggerBar { label: "RT"; raw-value: root.rt-raw; norm-value: root.rt-norm; }
-                    Text {
-                        text: root.triggers-config-summary;
-                        font-size: Theme.fs-meta;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-label;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.rumble-summary;
-                        font-size: Theme.fs-meta;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-label;
-                        overflow: elide;
+
+                    layout-rumble-card := Card {
+                        vertical-stretch: 0;
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "LAYOUT, TRIGGERS & RUMBLE";
+                                font-size: Theme.fs-label;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            MetaRow { label: "Face / D-Pad"; value: root.layout-summary; }
+                            CompactTriggerBar { label: "LT"; raw-value: root.lt-raw; norm-value: root.lt-norm; }
+                            CompactTriggerBar { label: "RT"; raw-value: root.rt-raw; norm-value: root.rt-norm; }
+                            Text {
+                                text: root.triggers-config-summary;
+                                font-size: Theme.fs-meta;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.rumble-summary;
+                                font-size: Theme.fs-meta;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-label;
+                                overflow: elide;
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    // Bento Row 3: Raw axes & buttons readout
-    raw-axes-card := Card {
-        vertical-stretch: 0;
-        inner-padding: 10px;
+            // Bento Row 3: Raw axes & buttons readout
+            raw-axes-card := Card {
+                vertical-stretch: 0;
+                inner-padding: 10px;
 
-        HorizontalLayout {
-            spacing: 16px;
-            vertical-stretch: 0;
+                HorizontalLayout {
+                    spacing: 16px;
+                    vertical-stretch: 0;
 
-            raw-axes-col := VerticalLayout {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                preferred-width: 0px;
-                spacing: 2px;
-                Text { text: "RAW AXES & IMU"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
-                Text { text: root.raw-ls-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
-                Text { text: root.raw-rs-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
-                Text { text: root.raw-trig-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; overflow: elide; }
-                Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.imu-accent; overflow: elide; }
-            }
+                    raw-axes-col := VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        spacing: 2px;
+                        Text { text: "RAW AXES & IMU"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: root.raw-ls-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
+                        Text { text: root.raw-rs-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.text-primary; overflow: elide; }
+                        Text { text: root.raw-trig-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.accent; overflow: elide; }
+                        Text { text: "ACCEL: " + root.accel-text + "   GYRO: " + root.gyro-text; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.imu-accent; overflow: elide; }
+                    }
 
-            pressed-buttons-col := VerticalLayout {
-                horizontal-stretch: 0.7;
-                min-width: 0px;
-                preferred-width: 0px;
-                spacing: 2px;
-                Text { text: "PRESSED BUTTONS"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
-                Text {
-                    min-width: 0px;
-                    text: root.pressed-buttons-text;
-                    font-size: Theme.fs-body;
-                    font-family: Theme.font-mono;
-                    color: Theme.accent;
-                    wrap: word-wrap;
+                    pressed-buttons-col := VerticalLayout {
+                        horizontal-stretch: 0.7;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        spacing: 2px;
+                        Text { text: "PRESSED BUTTONS"; font-size: Theme.fs-label; font-weight: 600; color: Theme.text-primary; }
+                        Text {
+                            min-width: 0px;
+                            text: root.pressed-buttons-text;
+                            font-size: Theme.fs-body;
+                            font-family: Theme.font-mono;
+                            color: Theme.accent;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
         }

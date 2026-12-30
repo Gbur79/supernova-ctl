@@ -29,6 +29,7 @@ use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel,
     SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
+use supernova_core::calibration::RestDriftReport;
 use supernova_core::error::CoreError;
 use supernova_core::fleet::{
     FleetEntry, FleetRegistry, MAX_FLEET_SLOT, MIN_FLEET_SLOT, evaluate_fw_compat,
@@ -38,6 +39,7 @@ use supernova_core::imu::{
     BiasCalState, DEFAULT_BIAS_SAMPLES, accel_raw_to_g, format_bias_dps, gyro_raw_to_dps,
 };
 use supernova_core::ipc::{StatusSnapshot, now_epoch_ms, spawn_sibling_detached};
+use supernova_core::latency::summarize_intervals_in_place;
 use supernova_core::model::{
     ConnectionKind, DpadLayout, DpadMode, DpadType, KEY_L4, KEY_R4, LightMode, LiveState,
     MacroStep, MacroTick, MappingType, Percent, StateReportMode, StickShape, TURBO_MAX_HZ, WireHue,
@@ -55,15 +57,18 @@ use supernova_core::update::{
 use supernova_core::{PID_DONGLE, PID_WIRED, POLLING_HZ};
 
 use crate::overview::{
-    OVERVIEW_RADAR_SIZE, PinnedOverviewBaseline, UsbOverviewMeta, format_baseline_delta,
-    format_circularity_badge, format_layout_summary, format_overview_kpis, format_raw_axes,
-    format_triggers_and_rumble,
+    CircularityBadgeGrade, INTERVAL_RING_CAP, OVERVIEW_RADAR_SIZE, OverviewLinkGateKey,
+    OverviewRenderCache, PinnedOverviewBaseline, UsbOverviewMeta, circularity_badge_grade,
+    format_baseline_delta, format_circularity_badge, format_layout_summary,
+    format_overview_link_kpis, format_overview_samples_sub, format_raw_stick, format_raw_triggers,
+    format_triggers_and_rumble, link_quality_for_slice,
 };
 use crate::pad_stage::{PadStageFrame, PadStageRenderer};
 use crate::render::{
-    BLUEPRINT_BG_RGB, IMU_H, IMU_W, ImuPlotRenderer, PAD_DISPLAY_MAX_W, ResponseCurveRenderer,
-    StickRadarRenderer, apply_curve_preset, downscale_rgba_area_to_rgb8, hsv_to_rgb,
-    load_pad_base_override_at, move_control_point, nearest_control_point, pad_base_override_path,
+    BLUEPRINT_BG_RGB, IMU_H, IMU_W, ImuPlotRenderer, PAD_DISPLAY_MAX_W, RADAR_MAX_SIZE,
+    ResponseCurveRenderer, StickRadarRenderer, apply_curve_preset, downscale_rgba_area_to_rgb8,
+    hsv_to_rgb, load_pad_base_override_at, move_control_point, nearest_control_point,
+    pad_base_override_path,
 };
 use crate::state::{
     BackupEntry, EditableConfig, SmoothedInput, TRAIL_MAX_AGE, Tab, UI_ZONES, WorkerCmd,
@@ -102,17 +107,18 @@ fn truncate_hex(hex: &str, max_len: usize) -> String {
     }
 }
 
-fn ideal_window_size(tab: Tab) -> (f32, f32) {
-    // Aligned with compact chrome (-22px top bars, -8px tab padding = -30px vs previous 56/40/40 chrome).
-    match tab {
-        Tab::Buttons => (1440.0, 770.0),
-        Tab::Sticks => (1280.0, 830.0),
-        Tab::Triggers => (1280.0, 880.0),
-        Tab::Motion => (1410.0, 810.0),
-        Tab::PowerRgb => (1280.0, 795.0),
-        Tab::Tester => (1280.0, 690.0),
-        Tab::Overview => (1280.0, 830.0),
-    }
+fn compute_overview_radar_phys_size(logical_px: f32, scale_factor: f32) -> u32 {
+    let dpr = if scale_factor.is_finite() {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let lp = if logical_px.is_finite() {
+        logical_px.max(0.0)
+    } else {
+        OVERVIEW_RADAR_SIZE as f32
+    };
+    (lp * dpr).round().clamp(120.0, RADAR_MAX_SIZE as f32) as u32
 }
 
 const PROFILE_COLOR_PRESETS: [[u8; 3]; 5] = [
@@ -279,14 +285,63 @@ struct RadarFrameKey {
     outer_samples: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OverviewKpiKey {
-    total_samples: u64,
-    stream_active: bool,
-    idle_throttled: bool,
-    ring_len: usize,
-    idle_gaps: u64,
-    pinned_active: bool,
+#[must_use]
+fn should_run_live_stream(
+    connected: bool,
+    stream_mode: StateReportMode,
+    active_tab: Tab,
+    btn_live_preview: bool,
+) -> bool {
+    connected
+        && stream_mode != StateReportMode::Off
+        && (active_tab.needs_live_stream() || (active_tab == Tab::Buttons && btn_live_preview))
+}
+
+#[must_use]
+fn should_reset_circularity_for_mode(
+    prev_active: Option<StateReportMode>,
+    next: StateReportMode,
+) -> bool {
+    next != StateReportMode::Off && prev_active.is_some_and(|prev| prev != next)
+}
+
+fn reset_live_ui_fields(ui: &AppWindow) {
+    ui.set_total_samples_text(SharedString::from("0"));
+    ui.set_raw_frames(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    ui.set_pressed_buttons_text(SharedString::from("None"));
+    ui.set_sticks_summary_text(SharedString::from("LS(128,128)  RS(128,128)"));
+    ui.set_triggers_summary_text(SharedString::from("LT: 0   RT: 0"));
+    ui.set_accel_text(SharedString::from("0, 0, 0"));
+    ui.set_gyro_text(SharedString::from("0, 0, 0"));
+    ui.set_lt_raw(0);
+    ui.set_rt_raw(0);
+    ui.set_lt_norm(0.0);
+    ui.set_rt_norm(0.0);
+    ui.set_stick_pos_text(SharedString::from("X: 128  Y: 128"));
+    ui.set_stick_dz_kpi_sub(SharedString::from("0 / 128 pts"));
+    ui.set_stick_circ_text(SharedString::from("—"));
+    ui.set_stick_circ_sub(SharedString::from("Rotate outer rim"));
+    ui.set_stick_circ_color(Color::from_rgb_u8(0x8B, 0x94, 0x9E));
+    ui.set_motion_accel_g_text(SharedString::from("0.00, 0.00, 0.00 g"));
+    ui.set_motion_gyro_dps_text(SharedString::from("0.0, 0.0, 0.0 °/s"));
+    ui.set_overview_delay_value(SharedString::from("—"));
+    ui.set_overview_delay_sub(SharedString::from("Waiting for samples"));
+    ui.set_overview_jitter_value(SharedString::from("—"));
+    ui.set_overview_jitter_sub(SharedString::from(format!(
+        "ring 0/{INTERVAL_RING_CAP} • miss 0 • burst 0"
+    )));
+    ui.set_overview_samples_sub(SharedString::from("0x0A/0x03 • off • gaps 0"));
+    ui.set_overview_link_quality_text(SharedString::from("LINK: WAITING"));
+    ui.set_overview_link_quality_grade(0);
+    ui.set_overview_ls_pos_text(SharedString::from("X: 128  Y: 128"));
+    ui.set_overview_rs_pos_text(SharedString::from("X: 128  Y: 128"));
+    ui.set_overview_ls_circ_text(SharedString::from("No samples"));
+    ui.set_overview_rs_circ_text(SharedString::from("No samples"));
+    ui.set_overview_ls_circ_grade(CircularityBadgeGrade::Muted.as_i32());
+    ui.set_overview_rs_circ_grade(CircularityBadgeGrade::Muted.as_i32());
+    ui.set_overview_raw_ls_text(SharedString::from("LS raw (128, 128)  norm (+0.00, +0.00)"));
+    ui.set_overview_raw_rs_text(SharedString::from("RS raw (128, 128)  norm (+0.00, +0.00)"));
+    ui.set_overview_raw_trig_text(SharedString::from("LT   0/255 (  0%)   RT   0/255 (  0%)"));
 }
 
 struct UiController {
@@ -307,6 +362,7 @@ struct UiController {
     rgb_zone_idx: usize,
     rgb_led_idx: usize,
     stream_mode: StateReportMode,
+    last_active_stream_mode: Option<StateReportMode>,
     unsaved_changes: bool,
     auto_save: bool,
     pending_autosave_at: Option<Instant>,
@@ -328,9 +384,11 @@ struct UiController {
     radar: Option<StickRadarRenderer>,
     overview_left_radar: Option<StickRadarRenderer>,
     overview_right_radar: Option<StickRadarRenderer>,
+    overview_radar_logical_px: f32,
+    overview_radar_phys_size: u32,
     last_overview_left_key: Option<RadarFrameKey>,
     last_overview_right_key: Option<RadarFrameKey>,
-    last_overview_kpi_key: Option<OverviewKpiKey>,
+    overview_cache: OverviewRenderCache,
     overview_usb: Option<UsbOverviewMeta>,
     overview_pinned_baseline: Option<PinnedOverviewBaseline>,
     imu_renderer: Option<ImuPlotRenderer>,
@@ -364,12 +422,22 @@ struct UiController {
 
 impl UiController {
     fn wants_live_stream(&self) -> bool {
-        self.connected
-            && (self.active_tab.needs_live_stream()
-                || (self.active_tab == Tab::Buttons && self.btn_live_preview))
+        should_run_live_stream(
+            self.connected,
+            self.stream_mode,
+            self.active_tab,
+            self.btn_live_preview,
+        )
+    }
+
+    fn clear_overview_caches(&mut self) {
+        self.last_overview_left_key = None;
+        self.last_overview_right_key = None;
+        self.overview_cache.clear();
     }
 
     fn clear_render_caches(&mut self) {
+        self.last_seq = u64::MAX;
         self.last_hz_rounded = -1;
         self.last_poll_hz_pill = None;
         self.last_idle_throttled = None;
@@ -377,10 +445,15 @@ impl UiController {
         self.last_kpi_pos = None;
         self.last_kpi_trail = None;
         self.last_kpi_circ = None;
-        self.last_overview_left_key = None;
-        self.last_overview_right_key = None;
-        self.last_overview_kpi_key = None;
+        self.clear_overview_caches();
         self.overview_usb = None;
+    }
+
+    fn clear_live_readouts_in_ui(&mut self, ui: &AppWindow) {
+        reset_live_ui_fields(ui);
+        self.update_buttons_live_state(ui, None);
+        // Preserve overview_pinned_baseline across controller switches for A/B USB-C <-> Dongle comparison.
+        self.push_overview_pin_state_to_ui(ui, None);
     }
 
     fn sync_stream_lease(&mut self, ui: Option<&AppWindow>) {
@@ -460,12 +533,16 @@ impl UiController {
                     self.pending_autosave_at = None;
                     self.fw_write_unlocked = false;
                     self.active_gyro_bias = None;
+                    self.smoothed = SmoothedInput::default();
+                    self.last_active_stream_mode =
+                        (self.stream_mode != StateReportMode::Off).then_some(self.stream_mode);
                     if let Ok(mut live) = self.worker.live_arc().lock() {
-                        live.reset_imu_state();
+                        live.reset_session();
                     }
                     ui.set_motion_bias_busy(false);
                     self.push_motion_bias_to_ui(ui);
                     self.clear_render_caches();
+                    self.clear_live_readouts_in_ui(ui);
                     ui.set_fw_write_unlocked(false);
                     ui.set_disconnect_reason(SharedString::default());
                     ui.set_disconnect_hint(SharedString::default());
@@ -486,12 +563,16 @@ impl UiController {
                     self.pending_autosave_at = None;
                     self.fw_write_unlocked = false;
                     self.active_gyro_bias = None;
+                    self.smoothed = SmoothedInput::default();
+                    self.last_active_stream_mode =
+                        (self.stream_mode != StateReportMode::Off).then_some(self.stream_mode);
                     if let Ok(mut live) = self.worker.live_arc().lock() {
-                        live.reset_imu_state();
+                        live.reset_session();
                     }
                     ui.set_motion_bias_busy(false);
                     self.push_motion_bias_to_ui(ui);
                     self.clear_render_caches();
+                    self.clear_live_readouts_in_ui(ui);
                     ui.set_connected(false);
                     ui.set_fw_unverified(false);
                     ui.set_fw_write_unlocked(false);
@@ -1662,14 +1743,47 @@ impl UiController {
         let l_circ = l_curve.shape == StickShape::CircleRadial as u8;
         let r_circ = r_curve.shape == StickShape::CircleRadial as u8;
 
-        if self.overview_left_radar.is_none() {
-            self.overview_left_radar = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE);
+        let radar_phys = compute_overview_radar_phys_size(
+            self.overview_radar_logical_px,
+            ui.window().scale_factor(),
+        );
+        self.overview_radar_phys_size = radar_phys;
+        match self.overview_left_radar.as_mut() {
+            Some(r) => {
+                if r.resize(radar_phys) {
+                    self.last_overview_left_key = None;
+                }
+            }
+            None => {
+                self.overview_left_radar = StickRadarRenderer::new(radar_phys);
+            }
         }
-        if self.overview_right_radar.is_none() {
-            self.overview_right_radar = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE);
+        match self.overview_right_radar.as_mut() {
+            Some(r) => {
+                if r.resize(radar_phys) {
+                    self.last_overview_right_key = None;
+                }
+            }
+            None => {
+                self.overview_right_radar = StickRadarRenderer::new(radar_phys);
+            }
         }
 
-        let (l_img, r_img, kpi_update) = {
+        let now = Instant::now();
+        let pinned_active = self.overview_pinned_baseline.is_some();
+
+        // Phase 1: Under live_arc().lock(), copy ONLY lightweight snapshots/keys
+        // (zero formatting, zero finalize(), zero Slint setters).
+        let (
+            l_trail_snap,
+            r_trail_snap,
+            total_samples,
+            samples_sub_key,
+            link_snap,
+            ls_circ_tracker,
+            rs_circ_tracker,
+            raw_sample,
+        ) = {
             let Ok(live) = self.worker.live_arc().lock() else {
                 return;
             };
@@ -1679,7 +1793,7 @@ impl UiController {
 
             let l_key = RadarFrameKey {
                 stick: 0,
-                radar_size: OVERVIEW_RADAR_SIZE,
+                radar_size: radar_phys,
                 raw_x: ls_raw_x,
                 raw_y: ls_raw_y,
                 dz_begin: l_curve.points.begin_deadzone,
@@ -1691,25 +1805,14 @@ impl UiController {
                 trail_gen: live.ls_trail_gen,
                 outer_samples: live.ls_stats.outer_samples(),
             };
-            let l_img = if self.last_overview_left_key != Some(l_key) {
+            let l_trail_snap = (self.last_overview_left_key != Some(l_key)).then(|| {
                 self.last_overview_left_key = Some(l_key);
-                self.overview_left_radar.as_mut().map(|r| {
-                    r.render_frame_image(
-                        self.smoothed.ls_x,
-                        self.smoothed.ls_y,
-                        &live.ls_trail,
-                        l_curve.points.begin_deadzone,
-                        l_curve.points.end_deadzone,
-                        l_circ,
-                    )
-                })
-            } else {
-                None
-            };
+                live.ls_trail.clone()
+            });
 
             let r_key = RadarFrameKey {
                 stick: 1,
-                radar_size: OVERVIEW_RADAR_SIZE,
+                radar_size: radar_phys,
                 raw_x: rs_raw_x,
                 raw_y: rs_raw_y,
                 dz_begin: r_curve.points.begin_deadzone,
@@ -1721,66 +1824,114 @@ impl UiController {
                 trail_gen: live.rs_trail_gen,
                 outer_samples: live.rs_stats.outer_samples(),
             };
-            let r_img = if self.last_overview_right_key != Some(r_key) {
+            let r_trail_snap = (self.last_overview_right_key != Some(r_key)).then(|| {
                 self.last_overview_right_key = Some(r_key);
-                self.overview_right_radar.as_mut().map(|r| {
-                    r.render_frame_image(
-                        self.smoothed.rs_x,
-                        self.smoothed.rs_y,
-                        &live.rs_trail,
-                        r_curve.points.begin_deadzone,
-                        r_curve.points.end_deadzone,
-                        r_circ,
-                    )
-                })
-            } else {
-                None
-            };
+                live.rs_trail.clone()
+            });
 
-            let now = Instant::now();
             let idle_throttled = live.is_idle_throttled(now);
-            let kpi_key = OverviewKpiKey {
-                total_samples: live.total_samples,
-                stream_active: live.stream_active,
-                idle_throttled,
-                ring_len: live.diag_intervals.active_len(),
-                idle_gaps: live.diag_intervals.idle_gaps(),
-                pinned_active: self.overview_pinned_baseline.is_some(),
+            let ring_len = live.diag_intervals.active_len();
+            let active_total = live.diag_intervals.active_total();
+            let idle_gaps = live.diag_intervals.idle_gaps();
+            let link_key = OverviewLinkGateKey {
+                pinned_active,
+                ring_empty: ring_len == 0,
+                ring_warming: ring_len < 8,
             };
-            let kpi_update = if self.last_overview_kpi_key != Some(kpi_key) {
-                let no_drift = supernova_core::calibration::RestDriftReport::skipped();
-                let stats = live.diag_intervals.summarize();
-                let report = live.diag_intervals.link_quality(stats);
-                let kpis = format_overview_kpis(
-                    stats,
-                    &report,
-                    kpi_key.ring_len,
-                    kpi_key.idle_gaps,
-                    kpi_key.total_samples,
-                    kpi_key.stream_active,
-                    idle_throttled,
-                );
-                let ls_badge =
-                    format_circularity_badge(&live.ls_sector_cal.finalize(no_drift.clone()));
-                let rs_badge = format_circularity_badge(&live.rs_sector_cal.finalize(no_drift));
-                Some((kpi_key, s, stats, report, kpis, ls_badge, rs_badge))
-            } else {
-                None
-            };
-            (l_img, r_img, kpi_update)
+            let link_snap = self
+                .overview_cache
+                .should_update_link(link_key, active_total, now)
+                .then(|| {
+                    let mut buf = [0_u64; INTERVAL_RING_CAP];
+                    let n = live.diag_intervals.copy_active_intervals(&mut buf);
+                    (buf, n)
+                });
+
+            let ls_circ_key = (
+                live.ls_sector_cal.covered_sectors(),
+                live.ls_sector_cal.edge_samples(),
+                live.ls_sector_cal.has_samples(),
+            );
+            let ls_circ_tracker = self
+                .overview_cache
+                .should_update_ls_circ(ls_circ_key)
+                .then(|| live.ls_sector_cal.clone());
+
+            let rs_circ_key = (
+                live.rs_sector_cal.covered_sectors(),
+                live.rs_sector_cal.edge_samples(),
+                live.rs_sector_cal.has_samples(),
+            );
+            let rs_circ_tracker = self
+                .overview_cache
+                .should_update_rs_circ(rs_circ_key)
+                .then(|| live.rs_sector_cal.clone());
+
+            (
+                l_trail_snap,
+                r_trail_snap,
+                live.total_samples,
+                (live.stream_active, idle_throttled, idle_gaps),
+                link_snap,
+                ls_circ_tracker,
+                rs_circ_tracker,
+                s,
+            )
         };
 
-        if let Some(img) = l_img {
+        // Phase 2: All rendering, math, formatting, and Slint setters run AFTER releasing the lock.
+        if let Some(trail) = l_trail_snap
+            && let Some(img) = self.overview_left_radar.as_mut().map(|r| {
+                r.render_frame_image(
+                    self.smoothed.ls_x,
+                    self.smoothed.ls_y,
+                    &trail,
+                    l_curve.points.begin_deadzone,
+                    l_curve.points.end_deadzone,
+                    l_circ,
+                )
+            })
+        {
             ui.set_overview_left_radar_image(img);
         }
-        if let Some(img) = r_img {
+        if let Some(trail) = r_trail_snap
+            && let Some(img) = self.overview_right_radar.as_mut().map(|r| {
+                r.render_frame_image(
+                    self.smoothed.rs_x,
+                    self.smoothed.rs_y,
+                    &trail,
+                    r_curve.points.begin_deadzone,
+                    r_curve.points.end_deadzone,
+                    r_circ,
+                )
+            })
+        {
             ui.set_overview_right_radar_image(img);
         }
 
-        if let Some((kpi_key, raw_sample, stats, report, kpis, ls_badge, rs_badge)) = kpi_update {
-            self.last_overview_kpi_key = Some(kpi_key);
-            ui.set_total_samples_text(SharedString::from(kpis.samples_value));
-            ui.set_overview_samples_sub(SharedString::from(kpis.samples_sub));
+        if self
+            .overview_cache
+            .should_update_total_samples(total_samples)
+        {
+            ui.set_total_samples_text(SharedString::from(total_samples.to_string()));
+        }
+        let (stream_active, idle_throttled, idle_gaps) = samples_sub_key;
+        if self
+            .overview_cache
+            .should_update_samples_sub(samples_sub_key)
+        {
+            ui.set_overview_samples_sub(SharedString::from(format_overview_samples_sub(
+                stream_active,
+                idle_throttled,
+                idle_gaps,
+            )));
+        }
+
+        if let Some((mut buf, n)) = link_snap {
+            let slice = &mut buf[..n];
+            let stats = summarize_intervals_in_place(slice);
+            let report = link_quality_for_slice(slice, stats);
+            let kpis = format_overview_link_kpis(stats, &report, n);
             ui.set_overview_delay_value(SharedString::from(kpis.delay_value));
             ui.set_overview_delay_sub(SharedString::from(kpis.delay_sub));
             ui.set_overview_jitter_value(SharedString::from(kpis.jitter_value));
@@ -1788,26 +1939,46 @@ impl UiController {
             ui.set_overview_link_quality_text(SharedString::from(report.grade.pill_text()));
             ui.set_overview_link_quality_grade(report.grade.as_i32());
             self.push_overview_pin_state_to_ui(ui, stats.as_ref());
-            ui.set_overview_ls_circ_text(SharedString::from(ls_badge));
-            ui.set_overview_rs_circ_text(SharedString::from(rs_badge));
+        }
 
-            if let Some(s) = raw_sample {
+        if let Some(tracker) = ls_circ_tracker {
+            let report = tracker.finalize(RestDriftReport::skipped());
+            ui.set_overview_ls_circ_text(SharedString::from(format_circularity_badge(&report)));
+            ui.set_overview_ls_circ_grade(circularity_badge_grade(&report).as_i32());
+        }
+        if let Some(tracker) = rs_circ_tracker {
+            let report = tracker.finalize(RestDriftReport::skipped());
+            ui.set_overview_rs_circ_text(SharedString::from(format_circularity_badge(&report)));
+            ui.set_overview_rs_circ_grade(circularity_badge_grade(&report).as_i32());
+        }
+
+        if let Some(s) = raw_sample {
+            if self.overview_cache.should_update_ls((s.ls_x, s.ls_y)) {
                 ui.set_overview_ls_pos_text(SharedString::from(format!(
                     "X: {:3}  Y: {:3}",
                     s.ls_x, s.ls_y
                 )));
+                ui.set_overview_raw_ls_text(SharedString::from(format_raw_stick(
+                    "LS", s.ls_x, s.ls_y,
+                )));
+            }
+            if self.overview_cache.should_update_rs((s.rs_x, s.rs_y)) {
                 ui.set_overview_rs_pos_text(SharedString::from(format!(
                     "X: {:3}  Y: {:3}",
                     s.rs_x, s.rs_y
                 )));
+                ui.set_overview_raw_rs_text(SharedString::from(format_raw_stick(
+                    "RS", s.rs_x, s.rs_y,
+                )));
+            }
+            if self.overview_cache.should_update_triggers((s.lt, s.rt)) {
                 ui.set_lt_raw(i32::from(s.lt));
                 ui.set_rt_raw(i32::from(s.rt));
                 ui.set_lt_norm(f32::from(s.lt) / 255.0);
                 ui.set_rt_norm(f32::from(s.rt) / 255.0);
-                let (ls, rs, tr) = format_raw_axes(s);
-                ui.set_overview_raw_ls_text(SharedString::from(ls));
-                ui.set_overview_raw_rs_text(SharedString::from(rs));
-                ui.set_overview_raw_trig_text(SharedString::from(tr));
+                ui.set_overview_raw_trig_text(SharedString::from(format_raw_triggers(s.lt, s.rt)));
+            }
+            if self.overview_cache.should_update_imu((s.accel, s.gyro)) {
                 ui.set_accel_text(SharedString::from(format!(
                     "{}, {}, {}",
                     s.accel[0], s.accel[1], s.accel[2]
@@ -1816,6 +1987,11 @@ impl UiController {
                     "{}, {}, {}",
                     s.gyro[0], s.gyro[1], s.gyro[2]
                 )));
+            }
+            if self
+                .overview_cache
+                .should_update_buttons((s.btn_b10, s.btn_b11, s.btn_b12, s.btn_b13, s.btn_b14))
+            {
                 let pressed = s.pressed_buttons();
                 ui.set_pressed_buttons_text(SharedString::from(if pressed.is_empty() {
                     "None".to_owned()
@@ -2114,6 +2290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rgb_zone_idx: 1, // Panel (side strips)
         rgb_led_idx: 0,
         stream_mode: StateReportMode::Raw,
+        last_active_stream_mode: Some(StateReportMode::Raw),
         unsaved_changes: false,
         auto_save: false,
         pending_autosave_at: None,
@@ -2135,9 +2312,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         radar: StickRadarRenderer::default_radar(),
         overview_left_radar: None,
         overview_right_radar: None,
+        overview_radar_logical_px: OVERVIEW_RADAR_SIZE as f32,
+        overview_radar_phys_size: OVERVIEW_RADAR_SIZE,
         last_overview_left_key: None,
         last_overview_right_key: None,
-        last_overview_kpi_key: None,
+        overview_cache: OverviewRenderCache::default(),
         overview_usb: None,
         overview_pinned_baseline: None,
         imu_renderer: None,
@@ -2229,10 +2408,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 g.active_tab = tab_from_index(idx);
                 if let Some(app) = w.upgrade() {
                     g.sync_stream_lease(Some(&app));
-                    if !app.window().is_maximized() && !app.window().is_fullscreen() {
-                        let (tw, th) = ideal_window_size(g.active_tab);
-                        app.window().set_size(slint::LogicalSize::new(tw, th));
-                    }
                     match g.active_tab {
                         Tab::Buttons => {
                             g.push_buttons_config_to_ui(&app, None);
@@ -2247,9 +2422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Tab::Tester => {}
                         Tab::Overview => {
                             g.push_overview_static_to_ui(&app);
-                            g.last_overview_left_key = None;
-                            g.last_overview_right_key = None;
-                            g.last_overview_kpi_key = None;
+                            g.clear_overview_caches();
                             g.render_overview_from_live(&app);
                         }
                     }
@@ -2265,14 +2438,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let w = weak_for_wake.clone();
         ui.on_set_stream_mode(move |m| {
             let mode = stream_mode_from_index(m);
-            let mut g = c.borrow_mut();
-            g.stream_mode = mode;
-            if let Some(app) = w.upgrade() {
-                app.set_stream_mode(stream_mode_index(mode));
-                g.sync_stream_lease(Some(&app));
-            } else {
-                g.sync_stream_lease(None);
+            {
+                let mut g = c.borrow_mut();
+                let mode_switched =
+                    should_reset_circularity_for_mode(g.last_active_stream_mode, mode);
+                if mode != StateReportMode::Off {
+                    g.last_active_stream_mode = Some(mode);
+                }
+                if mode_switched {
+                    if let Ok(mut live) = g.worker.live_arc().lock() {
+                        live.reset_stick_circularity_stats();
+                    }
+                    g.last_radar_key = None;
+                    g.last_kpi_circ = None;
+                    g.last_overview_left_key = None;
+                    g.last_overview_right_key = None;
+                    g.overview_cache.clear_circularity();
+                } else if mode == StateReportMode::Off {
+                    if let Ok(mut live) = g.worker.live_arc().lock() {
+                        live.mark_stream_off();
+                    }
+                    g.overview_cache.invalidate_link();
+                }
+                g.stream_mode = mode;
+                if let Some(app) = w.upgrade() {
+                    app.set_stream_mode(stream_mode_index(mode));
+                    g.sync_stream_lease(Some(&app));
+                    if g.active_tab == Tab::Overview {
+                        g.render_overview_from_live(&app);
+                    } else if mode_switched && g.active_tab == Tab::Sticks {
+                        g.render_radar_from_live(&app);
+                    }
+                } else {
+                    g.sync_stream_lease(None);
+                }
             }
+            UiController::sync_live_timer(&c, &w);
         });
     }
     {
@@ -3980,9 +4181,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut live) = g.worker.live_arc().lock() {
                 live.reset_trails_and_stats();
             }
-            g.last_overview_left_key = None;
-            g.last_overview_right_key = None;
-            g.last_overview_kpi_key = None;
+            g.clear_overview_caches();
+            g.last_radar_key = None;
+            g.last_kpi_pos = None;
+            g.last_kpi_trail = None;
+            g.last_kpi_circ = None;
             g.last_hz_rounded = -1;
             g.last_poll_hz_pill = None;
             if let Some(app) = w.upgrade() {
@@ -3999,7 +4202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut g = c.borrow_mut();
             if g.overview_pinned_baseline.is_some() {
                 g.overview_pinned_baseline = None;
-                g.last_overview_kpi_key = None;
+                g.overview_cache.invalidate_link();
                 if let Some(app) = w.upgrade() {
                     g.push_overview_pin_state_to_ui(&app, None);
                     g.render_overview_from_live(&app);
@@ -4028,7 +4231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             if let Some((pin, stats)) = snap {
                 g.overview_pinned_baseline = Some(pin);
-                g.last_overview_kpi_key = None;
+                g.overview_cache.invalidate_link();
                 if let Some(app) = w.upgrade() {
                     g.push_overview_pin_state_to_ui(&app, Some(&stats));
                     g.render_overview_from_live(&app);
@@ -4038,6 +4241,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.set_last_op_text(SharedString::from(
                     "Collect at least 8 active samples before pinning baseline",
                 ));
+            }
+        });
+    }
+    {
+        let c = Rc::clone(&ctrl);
+        let w = weak_for_wake.clone();
+        ui.on_overview_radar_resized(move |logical_px| {
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let phys = compute_overview_radar_phys_size(logical_px, app.window().scale_factor());
+            let mut g = c.borrow_mut();
+            g.overview_radar_logical_px = logical_px;
+            let size_changed = g.overview_radar_phys_size != phys;
+            g.overview_radar_phys_size = phys;
+            let l_resized = g
+                .overview_left_radar
+                .as_mut()
+                .is_some_and(|r| r.resize(phys));
+            let r_resized = g
+                .overview_right_radar
+                .as_mut()
+                .is_some_and(|r| r.resize(phys));
+            if l_resized {
+                g.last_overview_left_key = None;
+            }
+            if r_resized {
+                g.last_overview_right_key = None;
+            }
+            if (size_changed || l_resized || r_resized) && g.active_tab == Tab::Overview {
+                g.render_overview_from_live(&app);
             }
         });
     }
@@ -4397,22 +4631,72 @@ mod tests {
     }
 
     #[test]
-    fn ideal_window_sizes_match_compact_chrome() {
-        let all_tabs = [
-            (Tab::Buttons, (1440.0, 770.0)),
-            (Tab::Sticks, (1280.0, 830.0)),
-            (Tab::Triggers, (1280.0, 880.0)),
-            (Tab::Motion, (1410.0, 810.0)),
-            (Tab::PowerRgb, (1280.0, 795.0)),
-            (Tab::Tester, (1280.0, 690.0)),
-            (Tab::Overview, (1280.0, 830.0)),
-        ];
-        for (tab, expected) in all_tabs {
-            let (w, h) = ideal_window_size(tab);
-            assert_eq!((w, h), expected, "unexpected size for {tab:?}");
-            assert!(w >= 920.0 && h >= 620.0, "{tab:?} below min window size");
+    fn unified_envelope_window_fits_all_tabs_and_1440p() {
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        ui.show().expect("headless show");
+        let logical = ui
+            .window()
+            .size()
+            .to_logical(ui.window().scale_factor().max(1.0));
+        assert_eq!((logical.width, logical.height), (1440.0, 860.0));
+        assert!(
+            logical.width >= 920.0 && logical.height >= 620.0,
+            "unified size below min size"
+        );
+        assert!(
+            logical.width <= 1600.0 && logical.height <= 900.0,
+            "unified size must fit 1440p @ 1.5x safely"
+        );
+
+        ui.set_connected(true);
+        ui.set_unsaved_changes(true);
+        ui.set_update_banner_visible(true);
+        ui.set_update_banner_text(SharedString::from("Update available: v0.5.0"));
+        ui.set_pad_tabs(ModelRc::new(VecModel::from(vec![PadTabItem {
+            slot: 1,
+            label: SharedString::from("Pad 1 • Primary"),
+            meta: SharedString::from("USB-C • V1.2.4"),
+            accent: color_from_rgb(slot_accent_rgb(1), 0xFF),
+            accent_soft: color_from_rgb(slot_accent_rgb(1), 0x29),
+            fw_warn: false,
+            active: true,
+        }])));
+
+        for (w, h) in [(920.0_f32, 620.0_f32), (1440.0_f32, 860.0_f32)] {
+            ui.window().set_size(slint::LogicalSize::new(w, h));
+            for tab in 0..7 {
+                ui.set_active_tab(tab);
+                ui.invoke_tab_changed(tab);
+                let pill = find_elem(&ui, "app-version-pill");
+                let tab7 = find_elem(&ui, "tab-overview-btn");
+                let unsaved = find_elem(&ui, "ram-unsaved-pill");
+                let banner = find_elem(&ui, "update-banner");
+                let save_btn = find_elem(&ui, "header-save-btn");
+
+                let pill_right = pill.absolute_position().x + pill.size().width;
+                let tab7_right = tab7.absolute_position().x + tab7.size().width;
+                let unsaved_left = unsaved.absolute_position().x;
+                assert!(
+                    pill_right <= w - 8.0,
+                    "tab {tab} pill clips right edge at {w}x{h}: {pill_right}"
+                );
+                assert!(
+                    unsaved_left - tab7_right >= 16.0,
+                    "tab {tab} nav spacer < 16px at {w}x{h}"
+                );
+                assert!(
+                    (banner.size().height - 34.0).abs() < 0.5,
+                    "tab {tab} banner height wrong at {w}x{h}"
+                );
+                if w >= 1280.0 {
+                    assert!(
+                        save_btn.absolute_position().x + save_btn.size().width <= w + 0.5,
+                        "tab {tab} header save button clips at {w}x{h}"
+                    );
+                }
+            }
         }
-        assert_eq!(ideal_window_size(Tab::Sticks), (1280.0, 830.0));
     }
 
     fn apply_view_to_ui(ui: &AppWindow, view: &update_ui::UpdateUiView, preview: bool) {
@@ -4600,33 +4884,247 @@ mod tests {
     }
 
     #[test]
-    fn headless_overview_bento_geometry_and_callbacks() {
+    fn headless_tester_columns_stay_fixed_on_live_updates() {
+        use i_slint_backend_testing::ElementRoot as _;
+        use std::collections::HashMap;
+        use std::ops::ControlFlow;
+
+        let t0 = Instant::now();
         ensure_headless_platform();
         let ui = AppWindow::new().expect("headless AppWindow::new");
         ui.set_connected(true);
-        ui.set_active_tab(6);
+        ui.set_active_tab(5);
 
-        let find_card = |id: &str| {
-            let el = i_slint_backend_testing::ElementHandle::find_by_element_id(
-                &ui,
-                &format!("TabOverview::{id}"),
-            )
-            .next()
-            .unwrap_or_else(|| panic!("missing TabOverview::{id}"));
-            let p = el.absolute_position();
-            let s = el.size();
-            assert!(s.width > 0.0 && s.height > 0.0, "{id} zero-sized: {s:?}");
-            (p.x, p.y, p.x + s.width, p.y + s.height)
-        };
+        let mut handles: HashMap<&'static str, i_slint_backend_testing::ElementHandle> =
+            HashMap::with_capacity(2);
+        ui.root_element().visit_descendants(|el| {
+            if let Some(id) = el.id()
+                && let Some(short) = id.as_str().strip_prefix("TabTester::")
+                && matches!(short, "tester-buttons-card" | "tester-analog-card")
+            {
+                let key = if short == "tester-buttons-card" {
+                    "tester-buttons-card"
+                } else {
+                    "tester-analog-card"
+                };
+                handles.entry(key).or_insert(el);
+                if handles.len() == 2 {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        let btn_el = handles
+            .get("tester-buttons-card")
+            .expect("tester-buttons-card");
+        let ana_el = handles
+            .get("tester-analog-card")
+            .expect("tester-analog-card");
 
         for (w, h) in [(920.0_f32, 620.0_f32), (1280.0_f32, 830.0_f32)] {
             ui.window().set_size(slint::LogicalSize::new(w, h));
-            let (radar_l, radar_t, radar_r, radar_b) = find_card("dual-radar-card");
-            let (usb_l, usb_t, usb_r, usb_b) = find_card("usb-meta-card");
-            let (lay_l, lay_t, lay_r, lay_b) = find_card("layout-rumble-card");
-            let (raw_l, raw_t, raw_r, raw_b) = find_card("raw-axes-card");
+            ui.set_accel_text(SharedString::from("0, 0, 0"));
+            ui.set_gyro_text(SharedString::from("0, 0, 0"));
+            ui.set_pressed_buttons_text(SharedString::from("None"));
+            let tb_short = (btn_el.absolute_position().x, btn_el.size().width);
+            let ta_short = (ana_el.absolute_position().x, ana_el.size().width);
 
-            // Horizontal bounds and non-overlapping column/row invariants at both sizes.
+            ui.set_accel_text(SharedString::from("-32768, -16330, 32767"));
+            ui.set_gyro_text(SharedString::from("-12450, 8820, -6410"));
+            ui.set_pressed_buttons_text(SharedString::from(
+                "A  +  B  +  X  +  Y  +  LB  +  RB  +  L4  +  R4",
+            ));
+            let tb_long = (btn_el.absolute_position().x, btn_el.size().width);
+            let ta_long = (ana_el.absolute_position().x, ana_el.size().width);
+            assert!(
+                (tb_short.0 - tb_long.0).abs() < 0.5
+                    && (tb_short.1 - tb_long.1).abs() < 0.5
+                    && (ta_short.0 - ta_long.0).abs() < 0.5
+                    && (ta_short.1 - ta_long.1).abs() < 0.5,
+                "TabTester cards shifted at {w}x{h}: btn {:?}->{:?}, analog {:?}->{:?}",
+                tb_short,
+                tb_long,
+                ta_short,
+                ta_long
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "headless tester column test exceeded 2 s: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn headless_overview_bento_geometry_and_callbacks() {
+        use i_slint_backend_testing::ElementRoot as _;
+        use std::collections::HashMap;
+        use std::ops::ControlFlow;
+
+        let t0 = Instant::now();
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        ui.set_connected(true);
+        ui.set_pad_tabs(ModelRc::new(VecModel::from(vec![
+            PadTabItem {
+                slot: 1,
+                label: SharedString::from("Pad 1 • Primary"),
+                meta: SharedString::from("USB-C • V1.2.4"),
+                accent: color_from_rgb(slot_accent_rgb(1), 0xFF),
+                accent_soft: color_from_rgb(slot_accent_rgb(1), 0x29),
+                fw_warn: false,
+                active: true,
+            },
+            PadTabItem {
+                slot: 2,
+                label: SharedString::from("Pad 2 • Spare"),
+                meta: SharedString::from("Dongle • V1.2.4"),
+                accent: color_from_rgb(slot_accent_rgb(2), 0xFF),
+                accent_soft: color_from_rgb(slot_accent_rgb(2), 0x29),
+                fw_warn: false,
+                active: false,
+            },
+        ])));
+        ui.set_update_banner_visible(true);
+        ui.set_update_banner_text(SharedString::from("Update available: v0.5.0"));
+        ui.set_active_tab(6);
+        ui.window().set_size(slint::LogicalSize::new(1280.0, 830.0));
+
+        let radar_cb_hits = Rc::new(Cell::new(0_u32));
+        let last_radar_logical = Rc::new(Cell::new(0.0_f32));
+        let radar_cb_c = Rc::clone(&radar_cb_hits);
+        let radar_l_c = Rc::clone(&last_radar_logical);
+        ui.on_overview_radar_resized(move |logical_px| {
+            radar_cb_c.set(radar_cb_c.get() + 1);
+            radar_l_c.set(logical_px);
+        });
+
+        let wanted_ids = [
+            "overview-scroll",
+            "overview-content",
+            "dual-radar-card",
+            "usb-meta-card",
+            "layout-rumble-card",
+            "raw-axes-card",
+            "raw-axes-col",
+            "pressed-buttons-col",
+            "overview-ls-radar",
+            "overview-rs-radar",
+            "pin-baseline-btn",
+            "refresh-usb-btn",
+            "reset-stats-btn",
+            "kpi-polling-tile",
+            "kpi-delay-tile",
+            "kpi-jitter-tile",
+            "kpi-samples-tile",
+        ];
+        let mut handles: HashMap<&'static str, i_slint_backend_testing::ElementHandle> =
+            HashMap::with_capacity(wanted_ids.len());
+        ui.root_element().visit_descendants(|el| {
+            if let Some(id) = el.id()
+                && let Some(short) = id.as_str().strip_prefix("TabOverview::")
+                && let Some(&key) = wanted_ids.iter().find(|&&w| w == short)
+                && !handles.contains_key(key)
+            {
+                handles.insert(key, el);
+                if handles.len() == wanted_ids.len() {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        for &key in &wanted_ids {
+            assert!(handles.contains_key(key), "missing TabOverview::{key}");
+        }
+        let rect = |key: &str| -> (f32, f32, f32, f32) {
+            let el = &handles[key];
+            let p = el.absolute_position();
+            let s = el.size();
+            assert!(s.width > 0.0 && s.height > 0.0, "{key} zero-sized: {s:?}");
+            (p.x, p.y, p.x + s.width, p.y + s.height)
+        };
+
+        let kpi_ids = [
+            "kpi-polling-tile",
+            "kpi-delay-tile",
+            "kpi-jitter-tile",
+            "kpi-samples-tile",
+        ];
+
+        // Verify worst-case vertical stack (pad-tabs 34px + update-banner 34px) at 1280x830 and 920x620.
+        let cases = [(1280.0_f32, 830.0_f32, false), (920.0_f32, 620.0_f32, true)];
+        for (idx, (w, h, resize_needed)) in cases.into_iter().enumerate() {
+            if idx > 0 {
+                ui.set_overview_scroll_y(0.0);
+            }
+            if resize_needed {
+                ui.window().set_size(slint::LogicalSize::new(w, h));
+            }
+            let (scroll_l, scroll_t, scroll_r, scroll_b) = rect("overview-scroll");
+            let (content_l, content_t, content_r, content_b) = rect("overview-content");
+            let (radar_l, radar_t, radar_r, _) = rect("dual-radar-card");
+            let (usb_l, usb_t, usb_r, usb_b) = rect("usb-meta-card");
+            let (lay_l, lay_t, lay_r, _) = rect("layout-rumble-card");
+
+            let bottom_limit = h - 28.0 + 0.5;
+            assert!(
+                scroll_l >= 0.0 && scroll_t >= 0.0 && scroll_r <= w + 0.5,
+                "overview-scroll out of horizontal/top bounds at {w}x{h}"
+            );
+            assert!(
+                scroll_b <= bottom_limit,
+                "overview-scroll overflows footer at {w}x{h}: {scroll_b} > {bottom_limit}"
+            );
+            assert!(
+                content_l >= scroll_l - 0.5 && content_r <= scroll_r + 0.5,
+                "overview-content exceeds scroll horizontal bounds at {w}x{h}: content=[{content_l}, {content_r}] vs scroll=[{scroll_l}, {scroll_r}]"
+            );
+            assert!(
+                content_t >= scroll_t - 0.5,
+                "overview-content top above scroll top at {w}x{h}: content_t={content_t} < scroll_t={scroll_t}"
+            );
+
+            // Dual radar Image elements stay square within [132, 220] logical px.
+            let (ls_l, ls_t, ls_r, ls_b) = rect("overview-ls-radar");
+            let (rs_l, rs_t, rs_r, rs_b) = rect("overview-rs-radar");
+            let ls_w = ls_r - ls_l;
+            let ls_h = ls_b - ls_t;
+            let rs_w = rs_r - rs_l;
+            let rs_h = rs_b - rs_t;
+            assert!(
+                (ls_w - ls_h).abs() < 0.5 && (131.5..=220.5).contains(&ls_w),
+                "LS radar non-square or out of range at {w}x{h}: {ls_w}x{ls_h}"
+            );
+            assert!(
+                (rs_w - rs_h).abs() < 0.5 && (ls_w - rs_w).abs() < 0.5,
+                "RS radar mismatch at {w}x{h}: {rs_w}x{rs_h} vs {ls_w}x{ls_h}"
+            );
+
+            // Header action buttons (Pin Baseline, Refresh USB, Reset Stats) must fit inside width.
+            for btn_id in ["pin-baseline-btn", "refresh-usb-btn", "reset-stats-btn"] {
+                let (_, _, btn_r, _) = rect(btn_id);
+                assert!(
+                    btn_r <= w + 0.5,
+                    "{btn_id} clips right edge at {w}x{h}: {btn_r} > {w}"
+                );
+            }
+
+            // Scroll to bottom when viewport is smaller than content (e.g. 920x620) so Row 3 is visible.
+            let overflow = ((content_b - content_t) - (scroll_b - scroll_t)).max(0.0);
+            if h >= 830.0 {
+                assert!(
+                    overflow <= 0.5,
+                    "Overview unexpectedly requires scrolling at {w}x{h}: overflow={overflow}"
+                );
+            }
+            if overflow > 0.5 {
+                ui.set_overview_scroll_y(-overflow);
+            }
+            let (_, radar_t_scrolled, _, radar_b_scrolled) = rect("dual-radar-card");
+            let (_, _, _, lay_b_scrolled) = rect("layout-rumble-card");
+            let (raw_l, raw_t, raw_r, raw_b) = rect("raw-axes-card");
+
+            // Horizontal bounds and non-overlapping column/row invariants at all sizes.
             for (name, l, t, r) in [
                 ("dual-radar-card", radar_l, radar_t, radar_r),
                 ("usb-meta-card", usb_l, usb_t, usb_r),
@@ -4634,7 +5132,7 @@ mod tests {
                 ("raw-axes-card", raw_l, raw_t, raw_r),
             ] {
                 assert!(
-                    l >= 0.0 && t >= 0.0 && r <= w + 0.5,
+                    l >= 0.0 && (t >= 0.0 || overflow > 0.5) && r <= w + 0.5,
                     "{name} out of horizontal/top bounds at {w}x{h}: l={l}, t={t}, r={r}"
                 );
             }
@@ -4647,169 +5145,350 @@ mod tests {
                 "usb-meta-card overlaps layout-rumble-card at {w}x{h}: {usb_b} > {lay_t}"
             );
             assert!(
-                radar_b <= raw_t + 0.5 && lay_b <= raw_t + 0.5,
-                "Row 2 overlaps raw-axes-card at {w}x{h}: ({radar_b}, {lay_b}) > {raw_t}"
+                radar_b_scrolled <= raw_t + 0.5 && lay_b_scrolled <= raw_t + 0.5,
+                "Row 2 overlaps raw-axes-card at {w}x{h}: ({radar_b_scrolled}, {lay_b_scrolled}) > {raw_t} (radar_t_scrolled={radar_t_scrolled})"
             );
-
-            // At ideal window height (1280x830), all 4 bento cards must clear the ~28px footer.
-            if w >= 1280.0 {
-                let bottom_limit = h - 28.0 + 0.5;
-                assert!(
-                    raw_b <= bottom_limit,
-                    "raw-axes-card clipped at {w}x{h}: {raw_b} > {bottom_limit}"
-                );
-            }
-
-            // Header action buttons (Pin Baseline, Refresh USB, Reset Stats) must fit inside width.
-            for btn_id in ["pin-baseline-btn", "refresh-usb-btn", "reset-stats-btn"] {
-                let (_, _, btn_r, _) = find_card(btn_id);
-                assert!(
-                    btn_r <= w + 0.5,
-                    "{btn_id} clips right edge at {w}x{h}: {btn_r} > {w}"
-                );
-            }
-
-            // KPI tiles must keep strictly invariant equal widths across short vs long values.
-            let kpi_ids = [
-                "kpi-polling-tile",
-                "kpi-delay-tile",
-                "kpi-jitter-tile",
-                "kpi-samples-tile",
-            ];
-            let kpi_rect = |id: &str| {
-                let (l, _, r, _) = find_card(id);
-                (l, r - l)
-            };
-            ui.set_live_hz_text(SharedString::from("9 Hz"));
-            ui.set_overview_endpoint_max_short(SharedString::from("EP cap: —"));
-            ui.set_overview_delay_value(SharedString::from("—"));
-            ui.set_overview_delay_sub(SharedString::from("Wait"));
-            ui.set_overview_jitter_value(SharedString::from("0 µs"));
-            ui.set_overview_jitter_sub(SharedString::from("ring 0/256"));
-            ui.set_total_samples_text(SharedString::from("1"));
-            ui.set_overview_samples_sub(SharedString::from("live"));
-            let short_rects: Vec<(f32, f32)> = kpi_ids.iter().map(|id| kpi_rect(id)).collect();
-
-            ui.set_live_hz_text(SharedString::from("125 Hz"));
-            ui.set_overview_endpoint_max_short(SharedString::from("EP cap: 1000 Hz"));
-            ui.set_overview_delay_value(SharedString::from("10.0 / 10.1 ms"));
-            ui.set_overview_delay_sub(SharedString::from("p99 14.0 • tail +4.0 • max 16.0 ms"));
-            ui.set_overview_jitter_value(SharedString::from("1877 µs"));
-            ui.set_overview_jitter_sub(SharedString::from("ring 256/256 • miss 12 • burst 3"));
-            ui.set_total_samples_text(SharedString::from("14977"));
-            ui.set_overview_samples_sub(SharedString::from("0x0A/0x03 • idle (~10 Hz) • gaps 99"));
-            let long_rects: Vec<(f32, f32)> = kpi_ids.iter().map(|id| kpi_rect(id)).collect();
-
-            for (i, id) in kpi_ids.iter().enumerate() {
-                assert!(
-                    (short_rects[i].0 - long_rects[i].0).abs() < 0.5
-                        && (short_rects[i].1 - long_rects[i].1).abs() < 0.5,
-                    "{id} shifted/resized at {w}x{h}: {:?} -> {:?}",
-                    short_rects[i],
-                    long_rects[i]
-                );
-                assert!(
-                    (long_rects[i].1 - long_rects[0].1).abs() < 1.0,
-                    "{id} width unequal to polling tile at {w}x{h}: {} vs {}",
-                    long_rects[i].1,
-                    long_rects[0].1
-                );
-            }
-
-            // Overview raw-axes / pressed-buttons columns must not shift on live text changes.
-            ui.set_accel_text(SharedString::from("0, 0, 0"));
-            ui.set_gyro_text(SharedString::from("0, 0, 0"));
-            ui.set_pressed_buttons_text(SharedString::from("None"));
-            let raw_short = kpi_rect("raw-axes-col");
-            let btn_short = kpi_rect("pressed-buttons-col");
-            ui.set_accel_text(SharedString::from("-32768, -16330, 32767"));
-            ui.set_gyro_text(SharedString::from("-12450, 8820, -6410"));
-            ui.set_pressed_buttons_text(SharedString::from(
-                "A  +  B  +  X  +  Y  +  LB  +  RB  +  L4  +  R4",
-            ));
-            let raw_long = kpi_rect("raw-axes-col");
-            let btn_long = kpi_rect("pressed-buttons-col");
             assert!(
-                (raw_short.0 - raw_long.0).abs() < 0.5
-                    && (raw_short.1 - raw_long.1).abs() < 0.5
-                    && (btn_short.0 - btn_long.0).abs() < 0.5
-                    && (btn_short.1 - btn_long.1).abs() < 0.5,
-                "Overview raw/pressed columns shifted at {w}x{h}: raw {:?}->{:?}, btn {:?}->{:?}",
-                raw_short,
-                raw_long,
-                btn_short,
-                btn_long
+                raw_b <= bottom_limit,
+                "raw-axes-card clips footer at {w}x{h}: {raw_b} > {bottom_limit}"
             );
 
-            // Tab 5 (6. Tester): LIVE PRESSED BUTTONS and ANALOG & IMU SNAPSHOT must stay rock-solid.
-            ui.set_active_tab(5);
-            let find_tester = |id: &str| {
-                let el = i_slint_backend_testing::ElementHandle::find_by_element_id(
-                    &ui,
-                    &format!("TabTester::{id}"),
-                )
-                .next()
-                .unwrap_or_else(|| panic!("missing TabTester::{id}"));
-                let p = el.absolute_position();
-                let s = el.size();
-                (p.x, s.width)
-            };
-            ui.set_accel_text(SharedString::from("0, 0, 0"));
-            ui.set_gyro_text(SharedString::from("0, 0, 0"));
-            ui.set_pressed_buttons_text(SharedString::from("None"));
-            let tb_short = find_tester("tester-buttons-card");
-            let ta_short = find_tester("tester-analog-card");
-            ui.set_accel_text(SharedString::from("-32768, -16330, 32767"));
-            ui.set_gyro_text(SharedString::from("-12450, 8820, -6410"));
-            ui.set_pressed_buttons_text(SharedString::from(
-                "A  +  B  +  X  +  Y  +  LB  +  RB  +  L4  +  R4",
-            ));
-            let tb_long = find_tester("tester-buttons-card");
-            let ta_long = find_tester("tester-analog-card");
-            assert!(
-                (tb_short.0 - tb_long.0).abs() < 0.5
-                    && (tb_short.1 - tb_long.1).abs() < 0.5
-                    && (ta_short.0 - ta_long.0).abs() < 0.5
-                    && (ta_short.1 - ta_long.1).abs() < 0.5,
-                "TabTester cards shifted at {w}x{h}: btn {:?}->{:?}, analog {:?}->{:?}",
-                tb_short,
-                tb_long,
-                ta_short,
-                ta_long
-            );
-            ui.set_active_tab(6);
+            if idx == 1 {
+                // Overview raw-axes / pressed-buttons columns must not shift on live text changes (already scrolled).
+                ui.set_accel_text(SharedString::from("0, 0, 0"));
+                ui.set_gyro_text(SharedString::from("0, 0, 0"));
+                ui.set_pressed_buttons_text(SharedString::from("None"));
+                let raw_short = {
+                    let (l, _, r, _) = rect("raw-axes-col");
+                    (l, r - l)
+                };
+                let btn_short = {
+                    let (l, _, r, _) = rect("pressed-buttons-col");
+                    (l, r - l)
+                };
+                ui.set_accel_text(SharedString::from("-32768, -16330, 32767"));
+                ui.set_gyro_text(SharedString::from("-12450, 8820, -6410"));
+                ui.set_pressed_buttons_text(SharedString::from(
+                    "A  +  B  +  X  +  Y  +  LB  +  RB  +  L4  +  R4",
+                ));
+                let raw_long = {
+                    let (l, _, r, _) = rect("raw-axes-col");
+                    (l, r - l)
+                };
+                let btn_long = {
+                    let (l, _, r, _) = rect("pressed-buttons-col");
+                    (l, r - l)
+                };
+                assert!(
+                    (raw_short.0 - raw_long.0).abs() < 0.5
+                        && (raw_short.1 - raw_long.1).abs() < 0.5
+                        && (btn_short.0 - btn_long.0).abs() < 0.5
+                        && (btn_short.1 - btn_long.1).abs() < 0.5,
+                    "Overview raw/pressed columns shifted at {w}x{h}: raw {:?}->{:?}, btn {:?}->{:?}",
+                    raw_short,
+                    raw_long,
+                    btn_short,
+                    btn_long
+                );
 
-            let refresh_hits = Rc::new(Cell::new(0));
-            let reset_hits = Rc::new(Cell::new(0));
-            let pin_hits = Rc::new(Cell::new(0));
-            let rf_c = Rc::clone(&refresh_hits);
-            let rs_c = Rc::clone(&reset_hits);
-            let pin_c = Rc::clone(&pin_hits);
-            ui.on_overview_refresh_usb(move || rf_c.set(rf_c.get() + 1));
-            ui.on_overview_reset_stats(move || rs_c.set(rs_c.get() + 1));
-            ui.on_overview_toggle_pin(move || pin_c.set(pin_c.get() + 1));
-            ui.invoke_overview_refresh_usb();
-            ui.invoke_overview_reset_stats();
-            ui.invoke_overview_toggle_pin();
-            assert_eq!(refresh_hits.get(), 1);
-            assert_eq!(reset_hits.get(), 1);
-            assert_eq!(pin_hits.get(), 1);
+                // KPI tiles must keep strictly invariant equal widths across short vs long values.
+                ui.set_overview_scroll_y(0.0);
+                ui.set_live_hz_text(SharedString::from("9 Hz"));
+                ui.set_overview_endpoint_max_short(SharedString::from("EP cap: —"));
+                ui.set_overview_delay_value(SharedString::from("—"));
+                ui.set_overview_delay_sub(SharedString::from("Wait"));
+                ui.set_overview_jitter_value(SharedString::from("0 µs"));
+                ui.set_overview_jitter_sub(SharedString::from("ring 0/256"));
+                ui.set_total_samples_text(SharedString::from("1"));
+                ui.set_overview_samples_sub(SharedString::from("live"));
+                let short_rects: Vec<(f32, f32)> = kpi_ids
+                    .iter()
+                    .map(|id| {
+                        let (l, _, r, _) = rect(id);
+                        (l, r - l)
+                    })
+                    .collect();
+
+                ui.set_live_hz_text(SharedString::from("125 Hz"));
+                ui.set_overview_endpoint_max_short(SharedString::from("EP cap: 1000 Hz"));
+                ui.set_overview_delay_value(SharedString::from("10.0 / 10.1 ms"));
+                ui.set_overview_delay_sub(SharedString::from("p99 14.0 • tail +4.0 • max 16.0 ms"));
+                ui.set_overview_jitter_value(SharedString::from("1877 µs"));
+                ui.set_overview_jitter_sub(SharedString::from("ring 256/256 • miss 12 • burst 3"));
+                ui.set_total_samples_text(SharedString::from("14977"));
+                ui.set_overview_samples_sub(SharedString::from(
+                    "0x0A/0x03 • idle (~10 Hz) • gaps 99",
+                ));
+                let long_rects: Vec<(f32, f32)> = kpi_ids
+                    .iter()
+                    .map(|id| {
+                        let (l, _, r, _) = rect(id);
+                        (l, r - l)
+                    })
+                    .collect();
+
+                for (i, id) in kpi_ids.iter().enumerate() {
+                    assert!(
+                        (short_rects[i].0 - long_rects[i].0).abs() < 0.5
+                            && (short_rects[i].1 - long_rects[i].1).abs() < 0.5,
+                        "{id} shifted/resized at {w}x{h}: {:?} -> {:?}",
+                        short_rects[i],
+                        long_rects[i]
+                    );
+                    assert!(
+                        (long_rects[i].1 - long_rects[0].1).abs() < 1.0,
+                        "{id} width unequal to polling tile at {w}x{h}: {} vs {}",
+                        long_rects[i].1,
+                        long_rects[0].1
+                    );
+                }
+            }
         }
 
+        let refresh_hits = Rc::new(Cell::new(0));
+        let reset_hits = Rc::new(Cell::new(0));
+        let pin_hits = Rc::new(Cell::new(0));
+        let rf_c = Rc::clone(&refresh_hits);
+        let rs_c = Rc::clone(&reset_hits);
+        let pin_c = Rc::clone(&pin_hits);
+        ui.on_overview_refresh_usb(move || rf_c.set(rf_c.get() + 1));
+        ui.on_overview_reset_stats(move || rs_c.set(rs_c.get() + 1));
+        ui.on_overview_toggle_pin(move || pin_c.set(pin_c.get() + 1));
+        ui.invoke_overview_refresh_usb();
+        ui.invoke_overview_reset_stats();
+        ui.invoke_overview_toggle_pin();
+        assert_eq!(refresh_hits.get(), 1);
+        assert_eq!(reset_hits.get(), 1);
+        assert_eq!(pin_hits.get(), 1);
+
+        assert!(radar_cb_hits.get() >= 1);
+        assert!(last_radar_logical.get() >= 132.0);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "headless overview geometry test exceeded 2 s: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn headless_overview_bento_without_banner_geometry() {
+        use i_slint_backend_testing::ElementRoot as _;
+        use std::collections::HashMap;
+        use std::ops::ControlFlow;
+
+        let t0 = Instant::now();
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        ui.set_connected(true);
+        ui.set_pad_tabs(ModelRc::new(VecModel::from(vec![PadTabItem {
+            slot: 1,
+            label: SharedString::from("Pad 1 • Primary"),
+            meta: SharedString::from("USB-C • V1.2.4"),
+            accent: color_from_rgb(slot_accent_rgb(1), 0xFF),
+            accent_soft: color_from_rgb(slot_accent_rgb(1), 0x29),
+            fw_warn: false,
+            active: true,
+        }])));
+        ui.set_update_banner_visible(false);
+        ui.set_active_tab(6);
+        ui.window().set_size(slint::LogicalSize::new(1280.0, 830.0));
+
+        let wanted = [
+            "overview-scroll",
+            "overview-content",
+            "dual-radar-card",
+            "layout-rumble-card",
+            "raw-axes-card",
+        ];
+        let mut handles: HashMap<&'static str, i_slint_backend_testing::ElementHandle> =
+            HashMap::with_capacity(wanted.len());
+        ui.root_element().visit_descendants(|el| {
+            if let Some(id) = el.id()
+                && let Some(short) = id.as_str().strip_prefix("TabOverview::")
+                && let Some(&key) = wanted.iter().find(|&&w| w == short)
+                && !handles.contains_key(key)
+            {
+                handles.insert(key, el);
+                if handles.len() == wanted.len() {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        let rect = |key: &str| {
+            let el = &handles[key];
+            let p = el.absolute_position();
+            let s = el.size();
+            (p.x, p.y, p.x + s.width, p.y + s.height)
+        };
+
+        for (idx, (w, h)) in [(1280.0_f32, 830.0_f32), (920.0_f32, 620.0_f32)]
+            .into_iter()
+            .enumerate()
+        {
+            if idx > 0 {
+                ui.set_overview_scroll_y(0.0);
+                ui.window().set_size(slint::LogicalSize::new(w, h));
+            }
+            let (_, scroll_t, scroll_r, scroll_b) = rect("overview-scroll");
+            let (_, content_t, content_r, content_b) = rect("overview-content");
+            let bottom_limit = h - 28.0 + 0.5;
+            assert!(scroll_b <= bottom_limit);
+            assert!(content_r <= scroll_r + 0.5);
+            let overflow = ((content_b - content_t) - (scroll_b - scroll_t)).max(0.0);
+            if h >= 830.0 {
+                assert!(overflow <= 0.5, "unexpected scroll at {w}x{h}");
+            }
+            if overflow > 0.5 {
+                ui.set_overview_scroll_y(-overflow);
+            }
+            let (_, _, _, radar_b) = rect("dual-radar-card");
+            let (_, _, _, lay_b) = rect("layout-rumble-card");
+            let (_, raw_t, raw_r, raw_b) = rect("raw-axes-card");
+            assert!(raw_r <= w + 0.5 && radar_b <= raw_t + 0.5 && lay_b <= raw_t + 0.5);
+            assert!(raw_b <= bottom_limit);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "headless overview no-banner test exceeded 2 s: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn headless_overview_radar_hidpi_physical_pixels() {
+        let t0 = Instant::now();
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        let empty = std::collections::VecDeque::new();
         let mut left = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE).expect("left radar");
         let mut right = StickRadarRenderer::new(OVERVIEW_RADAR_SIZE).expect("right radar");
-        let empty = std::collections::VecDeque::new();
-        ui.set_overview_left_radar_image(left.render_frame_image(0.0, 0.0, &empty, 5, 100, true));
-        ui.set_overview_right_radar_image(
-            right.render_frame_image(0.2, -0.3, &empty, 5, 100, true),
-        );
+        for dpr in [1.0_f32, 1.25, 1.5, 2.0] {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                    scale_factor: dpr,
+                });
+            let logical_px = 220.0_f32;
+            let phys = compute_overview_radar_phys_size(logical_px, ui.window().scale_factor());
+            let expected = (logical_px * dpr).round() as u32;
+            assert_eq!(phys, expected, "1:1 physical mismatch at dpr={dpr}");
+            left.resize(phys);
+            right.resize(phys);
+            ui.set_overview_left_radar_image(
+                left.render_frame_image(0.0, 0.0, &empty, 5, 100, true),
+            );
+            ui.set_overview_right_radar_image(
+                right.render_frame_image(0.2, -0.3, &empty, 5, 100, true),
+            );
+            assert_eq!(ui.get_overview_left_radar_image().size().width, phys);
+            assert_eq!(ui.get_overview_right_radar_image().size().height, phys);
+        }
+        assert_eq!(compute_overview_radar_phys_size(80.0, 1.0), 120);
+        assert_eq!(compute_overview_radar_phys_size(600.0, 2.0), RADAR_MAX_SIZE);
         assert_eq!(
-            ui.get_overview_left_radar_image().size().width,
+            compute_overview_radar_phys_size(f32::NAN, f32::NAN),
             OVERVIEW_RADAR_SIZE
         );
-        assert_eq!(
-            ui.get_overview_right_radar_image().size().height,
-            OVERVIEW_RADAR_SIZE
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "headless radar HiDPI test exceeded 2 s: {:?}",
+            t0.elapsed()
         );
+    }
+
+    #[test]
+    fn wants_live_stream_stops_when_stream_mode_off_and_mode_switch_guards_circularity() {
+        assert!(should_run_live_stream(
+            true,
+            StateReportMode::Raw,
+            Tab::Overview,
+            false
+        ));
+        assert!(should_run_live_stream(
+            true,
+            StateReportMode::Mapped,
+            Tab::Buttons,
+            true
+        ));
+        assert!(!should_run_live_stream(
+            true,
+            StateReportMode::Raw,
+            Tab::Buttons,
+            false
+        ));
+        assert!(!should_run_live_stream(
+            true,
+            StateReportMode::Raw,
+            Tab::PowerRgb,
+            true
+        ));
+        assert!(!should_run_live_stream(
+            true,
+            StateReportMode::Off,
+            Tab::Overview,
+            false
+        ));
+        assert!(!should_run_live_stream(
+            true,
+            StateReportMode::Off,
+            Tab::Buttons,
+            true
+        ));
+        assert!(!should_run_live_stream(
+            false,
+            StateReportMode::Raw,
+            Tab::Overview,
+            false
+        ));
+
+        assert!(should_reset_circularity_for_mode(
+            Some(StateReportMode::Raw),
+            StateReportMode::Mapped
+        ));
+        assert!(should_reset_circularity_for_mode(
+            Some(StateReportMode::Mapped),
+            StateReportMode::Raw
+        ));
+        assert!(!should_reset_circularity_for_mode(
+            Some(StateReportMode::Raw),
+            StateReportMode::Off
+        ));
+        assert!(!should_reset_circularity_for_mode(
+            Some(StateReportMode::Raw),
+            StateReportMode::Raw
+        ));
+        assert!(!should_reset_circularity_for_mode(
+            None,
+            StateReportMode::Mapped
+        ));
+    }
+
+    #[test]
+    fn reset_live_ui_fields_clears_stale_controller_readouts() {
+        ensure_headless_platform();
+        let ui = AppWindow::new().expect("headless AppWindow::new");
+        ui.set_total_samples_text(SharedString::from("999"));
+        ui.set_pressed_buttons_text(SharedString::from("A  +  B"));
+        ui.set_overview_ls_circ_text(SharedString::from("72/72 • 1.23% RMSE"));
+        ui.set_overview_rs_circ_text(SharedString::from("10/72 (14%) • sweep rim"));
+        ui.set_overview_ls_circ_grade(1);
+        ui.set_overview_rs_circ_grade(2);
+        ui.set_overview_delay_value(SharedString::from("8.0 / 8.1 ms"));
+        ui.set_overview_link_quality_text(SharedString::from("LINK: EXCELLENT"));
+        ui.set_overview_link_quality_grade(1);
+
+        reset_live_ui_fields(&ui);
+        assert_eq!(ui.get_total_samples_text().as_str(), "0");
+        assert_eq!(ui.get_pressed_buttons_text().as_str(), "None");
+        assert_eq!(ui.get_overview_ls_circ_text().as_str(), "No samples");
+        assert_eq!(ui.get_overview_rs_circ_text().as_str(), "No samples");
+        assert_eq!(ui.get_overview_ls_circ_grade(), 0);
+        assert_eq!(ui.get_overview_rs_circ_grade(), 0);
+        assert_eq!(ui.get_overview_delay_value().as_str(), "—");
+        assert_eq!(
+            ui.get_overview_link_quality_text().as_str(),
+            "LINK: WAITING"
+        );
+        assert_eq!(ui.get_overview_link_quality_grade(), 0);
     }
 }

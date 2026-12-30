@@ -32,6 +32,12 @@ pub const PAD_OVERRIDE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const PAD_OVERRIDE_MIN_DIM: u32 = 64;
 pub const PAD_OVERRIDE_MAX_DIM: u32 = 4096;
 pub const BLUEPRINT_BG_RGB: [u8; 3] = [0x0B, 0x13, 0x1E];
+/// Fixed IMU X/Y/Z axis palette matching `Theme.imu-{x,y,z}` in `ui/theme.slint`.
+pub const IMU_AXIS_COLORS: [[u8; 3]; 3] = [
+    [0x38, 0xBD, 0xF8], // X: Sky Blue (#38BDF8)
+    [0x22, 0xC5, 0x5E], // Y: Green (#22C55E)
+    [0xC0, 0x84, 0xFC], // Z: Purple (#C084FC)
+];
 
 #[inline]
 pub fn sanitize_f32(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -704,18 +710,13 @@ impl ImuPlotRenderer {
         let mid_y = top + height * 0.5;
         let half_h = (height * 0.44).max(8.0);
         let inv_scale = 1.0 / scale_max.max(1.0);
-        let colors: [[u8; 3]; 3] = [
-            [0x00, 0xD2, 0xFF], // X: Cyan
-            [0x22, 0xC5, 0x5E], // Y: Green
-            [0xA8, 0x55, 0xF7], // Z: Purple
-        ];
         let stroke = Stroke {
             width: 1.75,
             line_cap: LineCap::Butt,
             line_join: LineJoin::Bevel,
             ..Stroke::default()
         };
-        for axis in 0..3 {
+        for (axis, &[r, g, b]) in IMU_AXIS_COLORS.iter().enumerate() {
             let mut pb = PathBuilder::new();
             for (i, sample) in samples.iter().enumerate() {
                 let x = left + width * (i as f32) * inv_n;
@@ -729,7 +730,6 @@ impl ImuPlotRenderer {
             }
             if let Some(path) = pb.finish() {
                 let mut paint = Paint::default();
-                let [r, g, b] = colors[axis];
                 paint.set_color_rgba8(r, g, b, 0xEE);
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
@@ -1296,6 +1296,23 @@ pub fn move_control_point(
 }
 
 #[cfg(test)]
+pub(crate) fn parse_theme_hex_color(theme_slint: &str, token: &str) -> [u8; 3] {
+    let needle = format!("{token}: #");
+    let rest = theme_slint
+        .split_once(&needle)
+        .map(|(_, r)| r)
+        .unwrap_or_else(|| panic!("missing theme token '{token}'"));
+    let hex = rest
+        .get(..6)
+        .unwrap_or_else(|| panic!("short hex color for '{token}'"));
+    [
+        u8::from_str_radix(&hex[0..2], 16).expect("red hex"),
+        u8::from_str_radix(&hex[2..4], 16).expect("green hex"),
+        u8::from_str_radix(&hex[4..6], 16).expect("blue hex"),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1453,5 +1470,60 @@ mod tests {
         assert_eq!(hsv_to_rgb(85, 100, 100), (0, 255, 0));
         assert_eq!(hsv_to_rgb(170, 100, 100), (0, 0, 255));
         assert_eq!(hsv_to_rgb(42, 0, 50), (128, 128, 128));
+    }
+
+    #[test]
+    fn imu_axis_colors_match_theme_and_render_distinct_series() {
+        let theme = include_str!("../ui/theme.slint");
+        assert_eq!(parse_theme_hex_color(theme, "imu-x"), IMU_AXIS_COLORS[0]);
+        assert_eq!(parse_theme_hex_color(theme, "imu-y"), IMU_AXIS_COLORS[1]);
+        assert_eq!(parse_theme_hex_color(theme, "imu-z"), IMU_AXIS_COLORS[2]);
+
+        let mut imu = ImuPlotRenderer::new(IMU_W, IMU_H).expect("imu alloc");
+        let gyro: VecDeque<[i16; 3]> = std::iter::repeat_n([6000, -2000, -6000], 32).collect();
+        let accel: VecDeque<[i16; 3]> = std::iter::repeat_n([0, 0, 4096], 32).collect();
+        let img = imu.render_frame_image(&gyro, &accel);
+        assert_eq!((img.size().width, img.size().height), (IMU_W, IMU_H));
+
+        // Top band geometry for (IMU_W=680, IMU_H=280): pad_y=10, gap=14 -> sub_h=123,
+        // mid_y=71.5, half_h=54.12, default gyro_peak=8000.
+        let sub_h = ((IMU_H as f32 - 20.0 - 14.0) * 0.5).max(40.0);
+        let mid_y = 10.0 + sub_h * 0.5;
+        let half_h = (sub_h * 0.44).max(8.0);
+        let scale_max = 8000.0 * 1.1;
+        let sample_norms = [6000.0 / scale_max, -2000.0 / scale_max, -6000.0 / scale_max];
+        let well_bg = [0x0Eu8, 0x17u8, 0x26u8];
+        let x = 250usize; // clear of 1/4 (176) and 1/2 (340) gridlines
+        let stride = (IMU_W as usize) * 4;
+        let rgba = imu.frame_pixmap.data();
+
+        for (axis, norm) in sample_norms.iter().enumerate() {
+            let expected_y = (mid_y - norm * half_h).round() as usize;
+            let [sr, sg, sb] = IMU_AXIS_COLORS[axis];
+            let blend = |fg: u8, bg: u8| -> u8 {
+                ((u16::from(fg) * 0xEE + u16::from(bg) * 0x11 + 127) / 255) as u8
+            };
+            let target = [
+                blend(sr, well_bg[0]),
+                blend(sg, well_bg[1]),
+                blend(sb, well_bg[2]),
+            ];
+            let best_dist = (expected_y.saturating_sub(2)..=expected_y + 2)
+                .map(|y| {
+                    let off = y * stride + x * 4;
+                    let px = [rgba[off], rgba[off + 1], rgba[off + 2]];
+                    px.iter()
+                        .zip(target.iter())
+                        .map(|(&a, &b)| u16::from(a.abs_diff(b)))
+                        .max()
+                        .unwrap_or(u16::MAX)
+                })
+                .min()
+                .unwrap_or(u16::MAX);
+            assert!(
+                best_dist <= 12,
+                "axis {axis} at y≈{expected_y} missed target {target:?} (max channel err {best_dist})"
+            );
+        }
     }
 }

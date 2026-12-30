@@ -462,6 +462,18 @@ impl CircularityTracker {
         self.r_max.iter().flatten().count()
     }
 
+    /// Number of edge samples (`r >= EDGE_MIN_RADIUS`) accumulated so far.
+    #[must_use]
+    pub const fn edge_samples(&self) -> u64 {
+        self.edge_samples
+    }
+
+    /// Returns `true` if at least one sample has been recorded.
+    #[must_use]
+    pub const fn has_samples(&self) -> bool {
+        self.total_samples > 0
+    }
+
     /// Finalizes the circularity report and attaches `rest_drift`.
     ///
     /// Computes `rmse` and `max_overshoot` strictly from per-sector edge maxima `r_max[s]`
@@ -1575,10 +1587,23 @@ mod tests {
         assert!(ro.rmse.unwrap() < 1e-12);
 
         // Zero samples must report no_samples, never RMSE.
-        let empty = CircularityTracker::new("right").finalize(RestDriftReport::skipped());
+        let empty_t = CircularityTracker::new("right");
+        assert!(!empty_t.has_samples());
+        assert_eq!(empty_t.edge_samples(), 0);
+        let empty = empty_t.finalize(RestDriftReport::skipped());
         assert_eq!(empty.status, StickCalibrationStatus::NoSamples);
         assert!(empty.rmse.is_none());
         assert!(empty.max_overshoot.is_none());
+
+        // Inner-only sample marks has_samples without incrementing edge_samples.
+        let mut inner = CircularityTracker::new("left");
+        inner.record_sample(0.25, 0.25);
+        assert!(inner.has_samples());
+        assert_eq!(inner.edge_samples(), 0);
+        assert_eq!(inner.covered_sectors(), 0);
+        inner.record_sample(0.95, 0.0);
+        assert_eq!(inner.edge_samples(), 1);
+        assert_eq!(inner.covered_sectors(), 1);
     }
 
     #[test]

@@ -13,13 +13,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use supernova_core::calibration::{StickCalibrationReport, StickCalibrationStatus};
-use supernova_core::fleet::FleetRegistry;
 use supernova_core::latency::{
     IDLE_GAP_THRESHOLD_US, IntervalStats, UsbEndpointInfo, probe_event_usb_endpoint,
-    summarize_intervals,
+    summarize_intervals_in_place,
 };
 use supernova_core::model::{
-    ConnectionKind, DpadLayout, DpadMode, DpadParam, DpadType, HairTriggerMode, LiveState,
+    ConnectionKind, DpadLayout, DpadMode, DpadParam, DpadType, HairTriggerMode,
 };
 use supernova_core::protocol::{IN_REPORT_LEN, OUT_REPORT_LEN};
 use supernova_core::safety::{CONFIG_USAGE_PAGE, PID_DONGLE, PID_WIRED, VENDOR_ID};
@@ -36,6 +35,9 @@ pub const OVERVIEW_RADAR_SIZE: u32 = 220;
 
 /// Fixed ring-buffer capacity for recent active inter-sample `dt` intervals (in µs).
 pub const INTERVAL_RING_CAP: usize = 256;
+
+/// Minimum refresh cadence for Overview link/latency KPI recalculation (~8 Hz max).
+pub const OVERVIEW_LINK_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(125);
 
 /// Active intervals shorter than 4.0 ms indicate coalesced/burst USB or radio packet arrivals.
 pub const BURST_PAIR_THRESHOLD_US: u64 = 4_000;
@@ -175,79 +177,104 @@ impl DiagIntervalRing {
         self.samples_us.len()
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn active_total(&self) -> u64 {
         self.active_total
     }
 
+    /// Copies active intervals into a caller-provided stack buffer and returns the sample count.
+    #[must_use]
+    pub fn copy_active_intervals(&self, dst: &mut [u64; INTERVAL_RING_CAP]) -> usize {
+        let (a, b) = self.samples_us.as_slices();
+        let n = a.len().saturating_add(b.len());
+        if n > INTERVAL_RING_CAP {
+            return 0;
+        }
+        dst[..a.len()].copy_from_slice(a);
+        dst[a.len()..n].copy_from_slice(b);
+        n
+    }
+
     #[must_use]
     pub fn summarize(&self) -> Option<IntervalStats> {
-        let (a, b) = self.samples_us.as_slices();
-        let mut buf = Vec::with_capacity(a.len() + b.len());
-        buf.extend_from_slice(a);
-        buf.extend_from_slice(b);
-        summarize_intervals(&buf)
+        let mut stack_buf = [0_u64; INTERVAL_RING_CAP];
+        let n = self.copy_active_intervals(&mut stack_buf);
+        summarize_intervals_in_place(&mut stack_buf[..n])
     }
 
     /// Computes missed slots, burst pairs, tail spread, and overall link grade from active samples.
     #[must_use]
     pub fn link_quality(&self, stats: Option<IntervalStats>) -> LinkQualityReport {
-        let active_len = self.samples_us.len();
-        let Some(s) = stats else {
-            return LinkQualityReport {
-                grade: LinkQualityGrade::Waiting,
-                missed_slots: 0,
-                burst_pairs: 0,
-                tail_spread_us: 0,
-                max_active_us: 0,
-            };
+        let (a, b) = self.samples_us.as_slices();
+        link_quality_from_parts(a, b, stats)
+    }
+}
+
+/// Computes missed slots, burst pairs, tail spread, and overall link grade from a contiguous interval slice.
+#[must_use]
+pub fn link_quality_for_slice(samples: &[u64], stats: Option<IntervalStats>) -> LinkQualityReport {
+    link_quality_from_parts(samples, &[], stats)
+}
+
+fn link_quality_from_parts(
+    a: &[u64],
+    b: &[u64],
+    stats: Option<IntervalStats>,
+) -> LinkQualityReport {
+    let active_len = a.len().saturating_add(b.len());
+    let Some(s) = stats else {
+        return LinkQualityReport {
+            grade: LinkQualityGrade::Waiting,
+            missed_slots: 0,
+            burst_pairs: 0,
+            tail_spread_us: 0,
+            max_active_us: 0,
         };
-        let tail_spread_us = s.p99_us.saturating_sub(s.p50_us);
-        let max_active_us = s.max_us;
-        if active_len < 8 {
-            return LinkQualityReport {
-                grade: LinkQualityGrade::Waiting,
-                missed_slots: 0,
-                burst_pairs: 0,
-                tail_spread_us,
-                max_active_us,
-            };
-        }
-        let miss_threshold = s.p50_us.saturating_mul(3) / 2;
-        let missed_slots = self
-            .samples_us
-            .iter()
-            .filter(|&&dt| dt > miss_threshold)
-            .count();
-        let burst_pairs = self
-            .samples_us
-            .iter()
-            .filter(|&&dt| dt < BURST_PAIR_THRESHOLD_US)
-            .count();
-        let grade = if s.jitter_us > 3_500.0
-            || tail_spread_us > 8_000
-            || max_active_us > 25_000
-            || missed_slots.saturating_mul(20) > active_len
-            || burst_pairs > 4
-        {
-            LinkQualityGrade::Spikes
-        } else if s.jitter_us <= 500.0
-            && tail_spread_us <= 1_500
-            && missed_slots == 0
-            && burst_pairs == 0
-        {
-            LinkQualityGrade::Excellent
-        } else {
-            LinkQualityGrade::Fair
-        };
-        LinkQualityReport {
-            grade,
-            missed_slots,
-            burst_pairs,
+    };
+    let tail_spread_us = s.p99_us.saturating_sub(s.p50_us);
+    let max_active_us = s.max_us;
+    if active_len < 8 {
+        return LinkQualityReport {
+            grade: LinkQualityGrade::Waiting,
+            missed_slots: 0,
+            burst_pairs: 0,
             tail_spread_us,
             max_active_us,
-        }
+        };
+    }
+    let miss_threshold = s.p50_us.saturating_mul(3) / 2;
+    let missed_slots = a
+        .iter()
+        .chain(b.iter())
+        .filter(|&&dt| dt > miss_threshold)
+        .count();
+    let burst_pairs = a
+        .iter()
+        .chain(b.iter())
+        .filter(|&&dt| dt < BURST_PAIR_THRESHOLD_US)
+        .count();
+    let grade = if s.jitter_us > 3_500.0
+        || tail_spread_us > 8_000
+        || max_active_us > 25_000
+        || missed_slots.saturating_mul(20) > active_len
+        || burst_pairs > 4
+    {
+        LinkQualityGrade::Spikes
+    } else if s.jitter_us <= 500.0
+        && tail_spread_us <= 1_500
+        && missed_slots == 0
+        && burst_pairs == 0
+    {
+        LinkQualityGrade::Excellent
+    } else {
+        LinkQualityGrade::Fair
+    };
+    LinkQualityReport {
+        grade,
+        missed_slots,
+        burst_pairs,
+        tail_spread_us,
+        max_active_us,
     }
 }
 
@@ -463,12 +490,11 @@ impl UsbOverviewMeta {
     /// Must only be called on connect, device switch, or explicit refresh — never in the 16 ms tick.
     #[must_use]
     pub fn collect_live(conn: ConnectionKind, active_hidraw: Option<&str>) -> Self {
-        let fleet = FleetRegistry::load_default().unwrap_or_default();
         let devices = scan_sysfs_at(
             Path::new(SYS_USB_DEVICES),
             Some(Path::new(SYS_HIDRAW)),
-            Some(&fleet),
-            true,
+            None,
+            false,
         );
         let Some(dev) = pick_matching_topology_device(&devices, conn, active_hidraw) else {
             return Self::fallback_for_connection(conn, false);
@@ -509,7 +535,172 @@ pub fn pick_matching_topology_device<'a>(
         .find(|d| d.vid == VENDOR_ID && d.pid == want_pid)
 }
 
-/// Formatted KPI block for the top row of `Diagnostic Overview`.
+/// Independent sub-key state gating Overview widgets to avoid redundant formatting & dirty rects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverviewLinkGateKey {
+    pub pinned_active: bool,
+    pub ring_empty: bool,
+    pub ring_warming: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct OverviewRenderCache {
+    last_total_samples: Option<u64>,
+    last_samples_sub: Option<(bool, bool, u64)>,
+    last_link_key: Option<OverviewLinkGateKey>,
+    last_link_active_total: Option<u64>,
+    last_link_at: Option<Instant>,
+    last_ls_circ: Option<(usize, u64, bool)>,
+    last_rs_circ: Option<(usize, u64, bool)>,
+    last_ls: Option<(u8, u8)>,
+    last_rs: Option<(u8, u8)>,
+    last_triggers: Option<(u8, u8)>,
+    last_imu: Option<([i16; 3], [i16; 3])>,
+    last_buttons: Option<(u8, u8, u8, u8, u8)>,
+}
+
+fn cache_update<T: PartialEq>(slot: &mut Option<T>, val: T) -> bool {
+    if slot.as_ref() == Some(&val) {
+        false
+    } else {
+        *slot = Some(val);
+        true
+    }
+}
+
+impl OverviewRenderCache {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn clear_circularity(&mut self) {
+        self.last_ls_circ = None;
+        self.last_rs_circ = None;
+    }
+
+    pub fn invalidate_link(&mut self) {
+        self.last_link_key = None;
+        self.last_link_active_total = None;
+        self.last_link_at = None;
+    }
+
+    pub fn should_update_total_samples(&mut self, total_samples: u64) -> bool {
+        cache_update(&mut self.last_total_samples, total_samples)
+    }
+
+    pub fn should_update_samples_sub(&mut self, key: (bool, bool, u64)) -> bool {
+        cache_update(&mut self.last_samples_sub, key)
+    }
+
+    pub fn should_update_link(
+        &mut self,
+        key: OverviewLinkGateKey,
+        active_total: u64,
+        now: Instant,
+    ) -> bool {
+        let key_changed = self.last_link_key != Some(key);
+        let data_changed = self.last_link_active_total != Some(active_total);
+        let throttle_elapsed = self
+            .last_link_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= OVERVIEW_LINK_STATS_INTERVAL);
+        let due = key_changed || (data_changed && throttle_elapsed);
+        if due {
+            self.last_link_key = Some(key);
+            self.last_link_active_total = Some(active_total);
+            self.last_link_at = Some(now);
+        }
+        due
+    }
+
+    pub fn should_update_ls_circ(&mut self, key: (usize, u64, bool)) -> bool {
+        cache_update(&mut self.last_ls_circ, key)
+    }
+
+    pub fn should_update_rs_circ(&mut self, key: (usize, u64, bool)) -> bool {
+        cache_update(&mut self.last_rs_circ, key)
+    }
+
+    pub fn should_update_ls(&mut self, key: (u8, u8)) -> bool {
+        cache_update(&mut self.last_ls, key)
+    }
+
+    pub fn should_update_rs(&mut self, key: (u8, u8)) -> bool {
+        cache_update(&mut self.last_rs, key)
+    }
+
+    pub fn should_update_triggers(&mut self, key: (u8, u8)) -> bool {
+        cache_update(&mut self.last_triggers, key)
+    }
+
+    pub fn should_update_imu(&mut self, key: ([i16; 3], [i16; 3])) -> bool {
+        cache_update(&mut self.last_imu, key)
+    }
+
+    pub fn should_update_buttons(&mut self, key: (u8, u8, u8, u8, u8)) -> bool {
+        cache_update(&mut self.last_buttons, key)
+    }
+}
+
+/// Formatted link delay & jitter KPI fields for `Diagnostic Overview`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewLinkKpiView {
+    pub delay_value: String,
+    pub delay_sub: String,
+    pub jitter_value: String,
+    pub jitter_sub: String,
+}
+
+#[must_use]
+pub fn format_overview_link_kpis(
+    stats: Option<IntervalStats>,
+    report: &LinkQualityReport,
+    active_len: usize,
+) -> OverviewLinkKpiView {
+    match stats {
+        Some(s) => OverviewLinkKpiView {
+            delay_value: format!(
+                "{:.1} / {:.1} ms",
+                s.p50_us as f64 / 1000.0,
+                s.mean_us / 1000.0
+            ),
+            delay_sub: format!(
+                "p99 {:.1} • tail +{:.1} • max {:.1} ms",
+                s.p99_us as f64 / 1000.0,
+                report.tail_spread_us as f64 / 1000.0,
+                s.max_us as f64 / 1000.0
+            ),
+            jitter_value: format!("{:.0} µs", s.jitter_us),
+            jitter_sub: format!(
+                "ring {active_len}/{INTERVAL_RING_CAP} • miss {} • burst {}",
+                report.missed_slots, report.burst_pairs
+            ),
+        },
+        None => OverviewLinkKpiView {
+            delay_value: "—".to_owned(),
+            delay_sub: "Waiting for samples".to_owned(),
+            jitter_value: "—".to_owned(),
+            jitter_sub: format!("ring 0/{INTERVAL_RING_CAP} • miss 0 • burst 0"),
+        },
+    }
+}
+
+#[must_use]
+pub fn format_overview_samples_sub(
+    stream_active: bool,
+    idle_throttled: bool,
+    idle_gaps: u64,
+) -> String {
+    if !stream_active {
+        format!("0x0A/0x03 • off • gaps {idle_gaps}")
+    } else if idle_throttled {
+        format!("0x0A/0x03 • idle (~10 Hz) • gaps {idle_gaps}")
+    } else {
+        format!("0x0A/0x03 • live • idle {idle_gaps}")
+    }
+}
+
+/// Formatted KPI block for the top row of `Diagnostic Overview` (used in tests).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewKpiView {
     pub delay_value: String,
@@ -520,6 +711,7 @@ pub struct OverviewKpiView {
     pub samples_sub: String,
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_overview_kpis(
     stats: Option<IntervalStats>,
@@ -530,46 +722,50 @@ pub fn format_overview_kpis(
     stream_active: bool,
     idle_throttled: bool,
 ) -> OverviewKpiView {
-    let (delay_value, delay_sub, jitter_value, jitter_sub) = match stats {
-        Some(s) => (
-            format!(
-                "{:.1} / {:.1} ms",
-                s.p50_us as f64 / 1000.0,
-                s.mean_us / 1000.0
-            ),
-            format!(
-                "p99 {:.1} • tail +{:.1} • max {:.1} ms",
-                s.p99_us as f64 / 1000.0,
-                report.tail_spread_us as f64 / 1000.0,
-                s.max_us as f64 / 1000.0
-            ),
-            format!("{:.0} µs", s.jitter_us),
-            format!(
-                "ring {active_len}/{INTERVAL_RING_CAP} • miss {} • burst {}",
-                report.missed_slots, report.burst_pairs
-            ),
-        ),
-        None => (
-            "—".to_owned(),
-            "Waiting for samples".to_owned(),
-            "—".to_owned(),
-            format!("ring 0/{INTERVAL_RING_CAP} • miss 0 • burst 0"),
-        ),
-    };
-    let samples_sub = if !stream_active {
-        format!("0x0A/0x03 • off • gaps {idle_gaps}")
-    } else if idle_throttled {
-        format!("0x0A/0x03 • idle (~10 Hz) • gaps {idle_gaps}")
-    } else {
-        format!("0x0A/0x03 • live • idle {idle_gaps}")
-    };
+    let link = format_overview_link_kpis(stats, report, active_len);
     OverviewKpiView {
-        delay_value,
-        delay_sub,
-        jitter_value,
-        jitter_sub,
+        delay_value: link.delay_value,
+        delay_sub: link.delay_sub,
+        jitter_value: link.jitter_value,
+        jitter_sub: link.jitter_sub,
         samples_value: total_samples.to_string(),
-        samples_sub,
+        samples_sub: format_overview_samples_sub(stream_active, idle_throttled, idle_gaps),
+    }
+}
+
+/// Elevated RMSE threshold (15%) above which a completed rim sweep renders amber instead of green.
+/// Raw `0x0A/0x03` Hall outer corners normally measure ~12–14% RMSE.
+pub const ELEVATED_CIRCULARITY_RMSE: f64 = 0.15;
+
+/// Semantic badge color grade for `Diagnostic Overview` stick circularity status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircularityBadgeGrade {
+    Muted = 0,
+    Ok = 1,
+    Warn = 2,
+}
+
+impl CircularityBadgeGrade {
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Maps a `StickCalibrationReport` to its semantic status color grade.
+#[must_use]
+pub fn circularity_badge_grade(report: &StickCalibrationReport) -> CircularityBadgeGrade {
+    match report.status {
+        StickCalibrationStatus::NoSamples | StickCalibrationStatus::AxisUnavailable => {
+            CircularityBadgeGrade::Muted
+        }
+        StickCalibrationStatus::InsufficientCoverage => CircularityBadgeGrade::Warn,
+        StickCalibrationStatus::Ok => match report.rmse {
+            Some(rmse) if !rmse.is_finite() || rmse > ELEVATED_CIRCULARITY_RMSE => {
+                CircularityBadgeGrade::Warn
+            }
+            _ => CircularityBadgeGrade::Ok,
+        },
     }
 }
 
@@ -657,32 +853,37 @@ pub fn format_triggers_and_rumble(cfg: &EditableConfig) -> (String, String) {
     (trig, rumble)
 }
 
-/// Formats normalized `[-1.0, +1.0]` axis string alongside raw `u8` (`0..=255`).
+/// Formats normalized `[-1.0, +1.0]` axis string alongside raw `u8` (`0..=255`) for a single stick.
 #[must_use]
-pub fn format_raw_axes(s: LiveState) -> (String, String, String) {
-    let norm = |v: u8| -> f32 { (f32::from(v) - 128.0) / 127.0 };
-    let ls = format!(
-        "LS raw ({:3}, {:3})  norm ({:+.2}, {:+.2})",
-        s.ls_x,
-        s.ls_y,
-        norm(s.ls_x).clamp(-1.0, 1.0),
-        norm(s.ls_y).clamp(-1.0, 1.0)
-    );
-    let rs = format!(
-        "RS raw ({:3}, {:3})  norm ({:+.2}, {:+.2})",
-        s.rs_x,
-        s.rs_y,
-        norm(s.rs_x).clamp(-1.0, 1.0),
-        norm(s.rs_y).clamp(-1.0, 1.0)
-    );
-    let tr = format!(
+pub fn format_raw_stick(label: &str, x: u8, y: u8) -> String {
+    let norm = crate::state::SharedLiveState::norm_axis;
+    format!(
+        "{label} raw ({x:3}, {y:3})  norm ({:+.2}, {:+.2})",
+        norm(x),
+        norm(y)
+    )
+}
+
+/// Formats `LT`/`RT` raw `u8` (`0..=255`) and percentage readout.
+#[must_use]
+pub fn format_raw_triggers(lt: u8, rt: u8) -> String {
+    format!(
         "LT {:3}/255 ({:3}%)   RT {:3}/255 ({:3}%)",
-        s.lt,
-        (u16::from(s.lt) * 100) / 255,
-        s.rt,
-        (u16::from(s.rt) * 100) / 255,
-    );
-    (ls, rs, tr)
+        lt,
+        (u16::from(lt) * 100) / 255,
+        rt,
+        (u16::from(rt) * 100) / 255,
+    )
+}
+
+#[cfg(test)]
+#[must_use]
+pub fn format_raw_axes(s: supernova_core::model::LiveState) -> (String, String, String) {
+    (
+        format_raw_stick("LS", s.ls_x, s.ls_y),
+        format_raw_stick("RS", s.rs_x, s.rs_y),
+        format_raw_triggers(s.lt, s.rt),
+    )
 }
 
 #[cfg(test)]
@@ -690,6 +891,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use supernova_core::calibration::{AxisAsymmetry, CircularityTracker, RestDriftReport};
+    use supernova_core::model::LiveState;
     use supernova_core::usb_env::IdentityConfidence;
 
     fn sample_topo(pid: u16, hidraw: &str, event: &str) -> UsbTopologyDevice {
@@ -1135,10 +1337,21 @@ mod tests {
         let drift = RestDriftReport::skipped();
         let empty = CircularityTracker::new("left").finalize(drift.clone());
         assert_eq!(format_circularity_badge(&empty), "No samples");
+        assert_eq!(
+            circularity_badge_grade(&empty),
+            CircularityBadgeGrade::Muted
+        );
+        assert_eq!(CircularityBadgeGrade::Muted.as_i32(), 0);
 
         let mut partial = CircularityTracker::new("left");
         partial.record_sample(1.0, 0.0);
-        assert!(format_circularity_badge(&partial.finalize(drift.clone())).contains("sweep rim"));
+        let partial_rep = partial.finalize(drift.clone());
+        assert!(format_circularity_badge(&partial_rep).contains("sweep rim"));
+        assert_eq!(
+            circularity_badge_grade(&partial_rep),
+            CircularityBadgeGrade::Warn
+        );
+        assert_eq!(CircularityBadgeGrade::Warn.as_i32(), 2);
 
         let mut full = CircularityTracker::new("left");
         for i in 0..72 {
@@ -1147,6 +1360,8 @@ mod tests {
         }
         let ok_rep = full.finalize(drift.clone());
         assert!(format_circularity_badge(&ok_rep).contains("72/72 • 0.00% RMSE"));
+        assert_eq!(circularity_badge_grade(&ok_rep), CircularityBadgeGrade::Ok);
+        assert_eq!(CircularityBadgeGrade::Ok.as_i32(), 1);
 
         let no_rmse = StickCalibrationReport {
             stick: "left".to_owned(),
@@ -1169,10 +1384,36 @@ mod tests {
             rest_drift: drift,
         };
         assert_eq!(format_circularity_badge(&no_rmse), "72/72");
+        assert_eq!(circularity_badge_grade(&no_rmse), CircularityBadgeGrade::Ok);
+
+        let mut boundary_ok = no_rmse.clone();
+        boundary_ok.rmse = Some(ELEVATED_CIRCULARITY_RMSE);
+        assert_eq!(
+            circularity_badge_grade(&boundary_ok),
+            CircularityBadgeGrade::Ok
+        );
+
+        let mut elevated = no_rmse.clone();
+        elevated.rmse = Some(ELEVATED_CIRCULARITY_RMSE + 0.001);
+        assert_eq!(
+            circularity_badge_grade(&elevated),
+            CircularityBadgeGrade::Warn
+        );
+
+        let mut nan_rmse = no_rmse.clone();
+        nan_rmse.rmse = Some(f64::NAN);
+        assert_eq!(
+            circularity_badge_grade(&nan_rmse),
+            CircularityBadgeGrade::Warn
+        );
 
         let mut unavail = no_rmse;
         unavail.status = StickCalibrationStatus::AxisUnavailable;
         assert_eq!(format_circularity_badge(&unavail), "Axis unavailable");
+        assert_eq!(
+            circularity_badge_grade(&unavail),
+            CircularityBadgeGrade::Muted
+        );
     }
 
     #[test]
@@ -1215,7 +1456,7 @@ mod tests {
 
         let sample = LiveState {
             ls_x: 191,
-            ls_y: 65,
+            ls_y: 64,
             rs_x: 1,
             rs_y: 255,
             lt: 255,
@@ -1229,12 +1470,130 @@ mod tests {
             gyro: [0; 3],
         };
         let (ls, rs, tr) = format_raw_axes(sample);
-        assert!(ls.contains("(191,  65)"));
+        assert!(ls.contains("(191,  64)"));
         assert!(ls.contains("+0.50"));
         assert!(ls.contains("-0.50"));
         assert!(rs.contains("(  1, 255)"));
-        assert!(rs.contains("-1.00"));
+        assert!(rs.contains("-0.99"));
+        assert!(rs.contains("+1.00"));
         assert!(tr.contains("100%"));
         assert!(tr.contains("0%"));
+
+        // Verify boundary raw axis values 0, 1, 128, 255 against SharedLiveState::norm_axis.
+        let bounds = LiveState {
+            ls_x: 0,
+            ls_y: 128,
+            rs_x: 1,
+            rs_y: 255,
+            ..sample
+        };
+        let (ls_b, rs_b, _) = format_raw_axes(bounds);
+        assert!(ls_b.contains("(  0, 128)"));
+        assert!(ls_b.contains("norm (-1.00, +0.00)"));
+        assert!(rs_b.contains("(  1, 255)"));
+        assert!(rs_b.contains("norm (-0.99, +1.00)"));
+    }
+
+    #[test]
+    fn overview_render_cache_gates_subkeys_and_link_throttle() {
+        let mut cache = OverviewRenderCache::default();
+        let t0 = Instant::now();
+
+        assert!(cache.should_update_total_samples(0));
+        assert!(!cache.should_update_total_samples(0));
+        assert!(cache.should_update_total_samples(1));
+        assert!(!cache.should_update_total_samples(1));
+
+        assert!(cache.should_update_samples_sub((true, false, 0)));
+        assert!(!cache.should_update_samples_sub((true, false, 0)));
+        assert!(cache.should_update_samples_sub((true, true, 0)));
+
+        let lk = OverviewLinkGateKey {
+            pinned_active: false,
+            ring_empty: false,
+            ring_warming: true,
+        };
+        assert!(cache.should_update_link(lk, 4, t0));
+        // Within 125 ms with new active sample -> throttled.
+        assert!(!cache.should_update_link(lk, 5, t0 + Duration::from_millis(124)));
+        // At 125 ms with unchanged active_total (idle) -> 0 Hz (skipped).
+        assert!(!cache.should_update_link(lk, 4, t0 + Duration::from_millis(125)));
+        // At 125 ms with new active sample -> allowed (flushes trailing sample).
+        assert!(cache.should_update_link(lk, 5, t0 + Duration::from_millis(125)));
+        // Immediate recalculation when ring crosses < 8 warming boundary or pin toggles.
+        let lk_warmed = OverviewLinkGateKey {
+            ring_warming: false,
+            ..lk
+        };
+        assert!(cache.should_update_link(lk_warmed, 5, t0 + Duration::from_millis(130)));
+        cache.invalidate_link();
+        assert!(cache.should_update_link(lk_warmed, 5, t0 + Duration::from_millis(131)));
+
+        // Circularity sub-keys stay gated at rest and clear cleanly.
+        assert!(cache.should_update_ls_circ((0, 0, false)));
+        assert!(!cache.should_update_ls_circ((0, 0, false)));
+        assert!(cache.should_update_rs_circ((0, 0, false)));
+        assert!(!cache.should_update_rs_circ((0, 0, false)));
+        cache.clear_circularity();
+        assert!(cache.should_update_ls_circ((0, 0, false)));
+        assert!(cache.should_update_rs_circ((0, 0, false)));
+
+        // Raw live readouts gate independently.
+        assert!(cache.should_update_ls((128, 128)));
+        assert!(!cache.should_update_ls((128, 128)));
+        assert!(cache.should_update_rs((128, 128)));
+        assert!(!cache.should_update_rs((128, 128)));
+        assert!(cache.should_update_triggers((0, 0)));
+        assert!(!cache.should_update_triggers((0, 0)));
+        assert!(cache.should_update_imu(([0; 3], [0; 3])));
+        assert!(!cache.should_update_imu(([0; 3], [0; 3])));
+        assert!(cache.should_update_buttons((0, 0, 0, 0, 0)));
+        assert!(!cache.should_update_buttons((0, 0, 0, 0, 0)));
+
+        cache.clear();
+        assert!(cache.should_update_total_samples(1));
+        assert!(cache.should_update_ls((128, 128)));
+        assert!(cache.should_update_rs((128, 128)));
+        assert!(cache.should_update_triggers((0, 0)));
+        assert!(cache.should_update_imu(([0; 3], [0; 3])));
+        assert!(cache.should_update_buttons((0, 0, 0, 0, 0)));
+
+        // Contiguous slice link quality matches DiagIntervalRing::link_quality.
+        let mut buf = [8_000_u64; 16];
+        let stats = summarize_intervals_in_place(&mut buf);
+        let report = link_quality_for_slice(&buf, stats);
+        assert_eq!(report.grade, LinkQualityGrade::Excellent);
+    }
+
+    #[test]
+    fn overview_render_cache_isolates_ls_rs_and_triggers() {
+        let mut cache = OverviewRenderCache::default();
+        assert!(cache.should_update_ls((128, 128)));
+        assert!(cache.should_update_rs((128, 128)));
+        assert!(cache.should_update_triggers((0, 0)));
+
+        // Pressing LT/RT triggers only triggers `should_update_triggers`.
+        assert!(cache.should_update_triggers((200, 0)));
+        assert!(!cache.should_update_ls((128, 128)));
+        assert!(!cache.should_update_rs((128, 128)));
+
+        // Moving LS only triggers `should_update_ls`.
+        assert!(cache.should_update_ls((129, 128)));
+        assert!(!cache.should_update_rs((128, 128)));
+        assert!(!cache.should_update_triggers((200, 0)));
+
+        // Moving RS only triggers `should_update_rs`.
+        assert!(cache.should_update_rs((128, 255)));
+        assert!(!cache.should_update_ls((129, 128)));
+        assert!(!cache.should_update_triggers((200, 0)));
+
+        assert_eq!(
+            format_raw_stick("LS", 128, 128),
+            "LS raw (128, 128)  norm (+0.00, +0.00)"
+        );
+        assert_eq!(
+            format_raw_triggers(255, 0),
+            "LT 255/255 (100%)   RT   0/255 (  0%)"
+        );
     }
 }

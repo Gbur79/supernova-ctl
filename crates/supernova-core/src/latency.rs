@@ -576,28 +576,28 @@ fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> Option<u64> {
     sorted.get(idx).copied()
 }
 
-/// Summarizes active `dt` intervals (µs) using exact nearest-rank P50/P99 and population stddev jitter.
+/// Summarizes active `dt` intervals (µs) in place using exact nearest-rank P50/P99
+/// and population stddev jitter.
 #[must_use]
-pub fn summarize_intervals(intervals_us: &[u64]) -> Option<IntervalStats> {
-    if intervals_us.is_empty() {
+pub fn summarize_intervals_in_place(buf: &mut [u64]) -> Option<IntervalStats> {
+    if buf.is_empty() {
         return None;
     }
-    let mut sorted = intervals_us.to_vec();
-    sorted.sort_unstable();
-    let n = sorted.len();
-    let min_us = *sorted.first()?;
-    let max_us = *sorted.last()?;
-    let p50_us = percentile_nearest_rank(&sorted, 50)?;
-    let p99_us = percentile_nearest_rank(&sorted, 99)?;
+    buf.sort_unstable();
+    let n = buf.len();
+    let min_us = *buf.first()?;
+    let max_us = *buf.last()?;
+    let p50_us = percentile_nearest_rank(buf, 50)?;
+    let p99_us = percentile_nearest_rank(buf, 99)?;
 
-    let sum: f64 = sorted.iter().map(|&v| v as f64).sum();
+    let sum: f64 = buf.iter().map(|&v| v as f64).sum();
     let mean_us = sum / (n as f64);
     let report_rate_hz = if mean_us > 0.0 {
         1_000_000.0 / mean_us
     } else {
         return None;
     };
-    let variance: f64 = sorted
+    let variance: f64 = buf
         .iter()
         .map(|&v| {
             let d = (v as f64) - mean_us;
@@ -616,6 +616,16 @@ pub fn summarize_intervals(intervals_us: &[u64]) -> Option<IntervalStats> {
         mean_us,
         max_us,
     })
+}
+
+/// Summarizes active `dt` intervals (µs) using exact nearest-rank P50/P99 and population stddev jitter.
+#[must_use]
+pub fn summarize_intervals(intervals_us: &[u64]) -> Option<IntervalStats> {
+    if intervals_us.is_empty() {
+        return None;
+    }
+    let mut sorted = intervals_us.to_vec();
+    summarize_intervals_in_place(&mut sorted)
 }
 
 /// State machine tracking `EV_SYN`/`SYN_REPORT` intervals with `SYN_DROPPED` and idle-gap guards.
@@ -1388,6 +1398,44 @@ mod tests {
         assert_eq!(skewed.p50_us, 1_000);
         assert_eq!(skewed.p99_us, 40_000);
         assert!(skewed.mean_us > 8_000.0);
+    }
+
+    #[test]
+    fn summarize_intervals_in_place_covers_zero_one_even_odd_and_256_samples() {
+        assert!(summarize_intervals_in_place(&mut []).is_none());
+        assert!(summarize_intervals_in_place(&mut [0, 0]).is_none());
+
+        let mut one_buf = [8_000_u64];
+        let one = summarize_intervals_in_place(&mut one_buf).unwrap();
+        assert!((one.report_rate_hz - 125.0).abs() < 1e-9);
+        assert_eq!(one.p50_us, 8_000);
+        assert_eq!(one.p99_us, 8_000);
+        assert!((one.jitter_us - 0.0).abs() < 1e-9);
+
+        // Even count, unsorted input -> sorted in place, nearest-rank P50/P99 & population sigma.
+        let mut even_buf = [12_000_u64, 4_000, 10_000, 6_000];
+        let even = summarize_intervals_in_place(&mut even_buf).unwrap();
+        assert_eq!(even_buf, [4_000, 6_000, 10_000, 12_000]);
+        assert_eq!(even.min_us, 4_000);
+        assert_eq!(even.max_us, 12_000);
+        assert_eq!(even.p50_us, 6_000);
+        assert_eq!(even.p99_us, 12_000);
+        assert!((even.mean_us - 8_000.0).abs() < 1e-9);
+        assert!((even.jitter_us - 10_000_000.0_f64.sqrt()).abs() < 1e-9);
+
+        // Odd count, unsorted input.
+        let mut odd_buf = [15_000_u64, 5_000, 11_000, 7_000, 9_000];
+        let odd = summarize_intervals_in_place(&mut odd_buf).unwrap();
+        assert_eq!(odd_buf, [5_000, 7_000, 9_000, 11_000, 15_000]);
+        assert_eq!(odd.p50_us, 9_000);
+        assert_eq!(odd.p99_us, 15_000);
+        assert!((odd.mean_us - 9_400.0).abs() < 1e-9);
+
+        // Full 256-sample ring buffer parity against allocating wrapper.
+        let mut ring_input: Vec<u64> = (0..256).map(|i| 7_500 + ((i * 37) % 1_500)).collect();
+        let expected = summarize_intervals(&ring_input).unwrap();
+        let actual = summarize_intervals_in_place(&mut ring_input).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

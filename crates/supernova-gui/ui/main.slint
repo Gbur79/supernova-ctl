@@ -183,8 +183,8 @@ export component AppWindow inherits Window {
     title: "supernova-gui — SUPER NOVA (T4NPro)";
     icon: root.app-icon;
     background: Theme.bg-app;
-    preferred-width: 1280px;
-    preferred-height: 830px;
+    preferred-width: 1440px;
+    preferred-height: 860px;
     min-width: 920px;
     min-height: 620px;
 
@@ -256,6 +256,9 @@ export component AppWindow inherits Window {
     in property <string> overview-rs-pos-text: "X: 128  Y: 128";
     in property <string> overview-ls-circ-text: "No samples";
     in property <string> overview-rs-circ-text: "No samples";
+    in property <int> overview-ls-circ-grade: 0;
+    in property <int> overview-rs-circ-grade: 0;
+    in-out property <length> overview-scroll-y: 0px;
     in property <string> overview-vid-pid-text: "3537:100e";
     in property <string> overview-vendor-hid-text: "0xFFA0 • OUT 32 B / IN 64 B";
     in property <string> overview-link-text: "—";
@@ -535,6 +538,7 @@ export component AppWindow inherits Window {
     callback overview-refresh-usb();
     callback overview-reset-stats();
     callback overview-toggle-pin();
+    callback overview-radar-resized(length);
     callback fleet-device-selected(int);
     callback open-rename-modal();
     callback save-pad-profile(string, int, int);
@@ -1250,6 +1254,9 @@ export component AppWindow inherits Window {
                     rs-pos-text: root.overview-rs-pos-text;
                     ls-circ-text: root.overview-ls-circ-text;
                     rs-circ-text: root.overview-rs-circ-text;
+                    ls-circ-grade: root.overview-ls-circ-grade;
+                    rs-circ-grade: root.overview-rs-circ-grade;
+                    scroll-y <=> root.overview-scroll-y;
                     vid-pid-text: root.overview-vid-pid-text;
                     vendor-hid-text: root.overview-vendor-hid-text;
                     link-text: root.overview-link-text;
@@ -1275,6 +1282,7 @@ export component AppWindow inherits Window {
                     refresh-usb => { root.overview-refresh-usb(); }
                     reset-stats => { root.overview-reset-stats(); }
                     toggle-pin => { root.overview-toggle-pin(); }
+                    radar-resized(s) => { root.overview-radar-resized(s); }
                 }
             }
 
@@ -1404,8 +1412,8 @@ export component AppWindow inherits Window {
                                                 padding: 5px;
                                                 spacing: 2px;
                                                 Text { text: diff.block; font-size: Theme.fs-meta; font-weight: 700; font-family: Theme.font-mono; color: Theme.amber; overflow: elide; }
-                                                Text { text: "− " + diff.before; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #FCA5A5; overflow: elide; }
-                                                Text { text: "+ " + diff.after; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #86EFAC; overflow: elide; }
+                                                Text { text: "− " + diff.before; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.red-accent; overflow: elide; }
+                                                Text { text: "+ " + diff.after; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.green-accent; overflow: elide; }
                                             }
                                         }
                                     }

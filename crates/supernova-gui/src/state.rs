@@ -476,6 +476,11 @@ impl SharedLiveState {
         ((f32::from(raw) - 127.5) / 127.5).clamp(-1.0, 1.0)
     }
 
+    #[must_use]
+    const fn is_stick_centered(x: u8, y: u8) -> bool {
+        matches!(x, 127..=129) && matches!(y, 127..=129)
+    }
+
     pub fn push_sample(
         &mut self,
         state: LiveState,
@@ -521,10 +526,14 @@ impl SharedLiveState {
 
         self.ls_stats.push(lx, ly);
         self.rs_stats.push(rx, ry);
-        self.ls_sector_cal
-            .record_sample(f64::from(lx), f64::from(ly));
-        self.rs_sector_cal
-            .record_sample(f64::from(rx), f64::from(ry));
+        if !Self::is_stick_centered(state.ls_x, state.ls_y) {
+            self.ls_sector_cal
+                .record_sample(f64::from(lx), f64::from(ly));
+        }
+        if !Self::is_stick_centered(state.rs_x, state.rs_y) {
+            self.rs_sector_cal
+                .record_sample(f64::from(rx), f64::from(ry));
+        }
         self.diag_intervals.push_timestamp(now);
 
         let filtered_accel = [
@@ -633,6 +642,7 @@ impl SharedLiveState {
 
     pub fn reset_trails_and_stats(&mut self) {
         self.seq = self.seq.wrapping_add(1);
+        self.total_samples = 0;
         self.hz_estimate = 0.0;
         self.window_start = None;
         self.window_count = 0;
@@ -647,6 +657,24 @@ impl SharedLiveState {
         self.ls_sector_cal = CircularityTracker::new("left");
         self.rs_sector_cal = CircularityTracker::new("right");
         self.diag_intervals.reset();
+    }
+
+    pub fn reset_stick_circularity_stats(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.ls_stats.reset();
+        self.rs_stats.reset();
+        self.ls_sector_cal = CircularityTracker::new("left");
+        self.rs_sector_cal = CircularityTracker::new("right");
+    }
+
+    pub fn reset_session(&mut self) {
+        self.stream_active = false;
+        self.latest = None;
+        self.prev = None;
+        self.last_sample_at = None;
+        self.raw_frames.clear();
+        self.reset_trails_and_stats();
+        self.reset_imu_state();
     }
 
     pub fn reset_imu_state(&mut self) {
@@ -1085,12 +1113,77 @@ mod tests {
         );
         assert!(live.is_idle_throttled(t_idle));
 
-        // Reset clears stats and hz_estimate; mark_stream_off clears everything.
+        // Reset clears stats, total_samples, and hz_estimate; mark_stream_off clears stream_active.
         live.reset_trails_and_stats();
+        assert_eq!(live.total_samples, 0);
         assert!((live.hz_estimate - 0.0).abs() < 1e-6);
         assert_eq!(live.diag_intervals.active_len(), 0);
         live.mark_stream_off();
         assert!(!live.stream_active);
+    }
+
+    #[test]
+    fn push_sample_ignores_centered_deadzone_for_sector_cal_and_reset_session_clears_pad_state() {
+        let mut live = SharedLiveState::default();
+        let t0 = Instant::now();
+        let centered = LiveState {
+            ls_x: 128,
+            ls_y: 128,
+            rs_x: 127,
+            rs_y: 129,
+            lt: 0,
+            rt: 0,
+            btn_b10: 0,
+            btn_b11: 0,
+            btn_b12: 0,
+            btn_b13: 0,
+            btn_b14: 0,
+            accel: [10, 20, 30],
+            gyro: [1, 2, 3],
+        };
+        let mut raw = [0_u8; IN_REPORT_LEN];
+        raw[0] = 0x0A;
+        live.on_stream_resumed(t0);
+        live.push_sample(centered, Some(&raw), t0);
+        assert_eq!(live.total_samples, 1);
+        assert!(!live.ls_sector_cal.has_samples());
+        assert!(!live.rs_sector_cal.has_samples());
+        assert_eq!(live.raw_frames.len(), 1);
+
+        // Moving one axis outside 127..=129 feeds that stick's CircularityTracker only.
+        let moved_ls = LiveState {
+            ls_x: 130,
+            ..centered
+        };
+        live.push_sample(moved_ls, Some(&raw), t0 + Duration::from_millis(8));
+        assert!(live.ls_sector_cal.has_samples());
+        assert!(!live.rs_sector_cal.has_samples());
+
+        // Switching Raw <-> Mapped clears circularity stats while keeping session sample counter.
+        let moved_rs = LiveState {
+            rs_x: 255,
+            ..moved_ls
+        };
+        live.push_sample(moved_rs, Some(&raw), t0 + Duration::from_millis(16));
+        assert_eq!(live.rs_sector_cal.covered_sectors(), 1);
+        live.reset_stick_circularity_stats();
+        assert!(!live.ls_sector_cal.has_samples());
+        assert!(!live.rs_sector_cal.has_samples());
+        assert_eq!(live.rs_stats.outer_samples(), 0);
+        assert_eq!(live.total_samples, 3);
+
+        // Disconnecting / connecting a new pad resets full session state.
+        live.reset_session();
+        assert!(!live.stream_active);
+        assert!(live.latest.is_none());
+        assert!(live.prev.is_none());
+        assert_eq!(live.total_samples, 0);
+        assert!(live.raw_frames.is_empty());
+        assert!(live.ls_trail.is_empty());
+        assert!(live.rs_trail.is_empty());
+        assert!(live.accel_history.is_empty());
+        assert!(live.gyro_history.is_empty());
+        assert_eq!(live.diag_intervals.active_len(), 0);
     }
 
     #[test]

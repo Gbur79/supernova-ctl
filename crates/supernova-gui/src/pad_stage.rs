@@ -19,6 +19,9 @@ use crate::render::BLUEPRINT_BG_RGB;
 use crate::render::{PingPongRgbCanvas, sanitize_f32};
 use crate::ui_helpers::{is_button_pressed, key_overlay_kind};
 
+/// Electric green actuation ring/bar RGB (`Theme.actuation-emerald: #22E58A`).
+pub const ACTUATION_EMERALD_RGB: [u8; 3] = [0x22, 0xE5, 0x8A];
+
 /// Anchor definition for the 3-zone HUD stage (normalized `0.0..=1.0` of `2000×1280`).
 #[derive(Debug, Clone, Copy)]
 pub struct HudAnchor {
@@ -505,9 +508,10 @@ impl PadStageRenderer {
 
             // Pressed channel (unmistakable electric green halo + ring + bright leader line).
             if pressed {
+                let [er, eg, eb] = ACTUATION_EMERALD_RGB;
                 if let Some(path) = Self::leader_path(w, h, a) {
                     let mut p = Paint::default();
-                    p.set_color_rgba8(0x22, 0xE5, 0x8A, 0xF2);
+                    p.set_color_rgba8(er, eg, eb, 0xF2);
                     self.frame_pixmap.stroke_path(
                         &path,
                         &p,
@@ -521,7 +525,7 @@ impl PadStageRenderer {
                     ax,
                     ay,
                     radius * 1.02,
-                    [0x22, 0xE5, 0x8A],
+                    ACTUATION_EMERALD_RGB,
                     2.8 * scale,
                     true,
                 );
@@ -677,6 +681,34 @@ mod tests {
             rgba[idx + 1] > rgba[idx],
             "expected green halo on pressed X"
         );
+        // Verify pressed ring stroke thickness (2.8 * scale ≈ 2.3 px) and exact radius (radius * 1.02).
+        let g_at = |x: usize| rgba[(py * 640 + x) * 4 + 1];
+        assert!(
+            g_at(px - 20) < 75,
+            "outer edge should be halo only: {}",
+            g_at(px - 20)
+        );
+        assert!(
+            (160..=200).contains(&g_at(px - 19)),
+            "ring outer shoulder: {}",
+            g_at(px - 19)
+        );
+        assert!(g_at(px - 18) > 200, "ring peak: {}", g_at(px - 18));
+        assert!(
+            (120..=165).contains(&g_at(px - 17)),
+            "ring inner shoulder: {}",
+            g_at(px - 17)
+        );
+        let sum_green_excess: u32 = (px.saturating_sub(22)..=px + 22)
+            .map(|x| {
+                let off = (py * 640 + x) * 4;
+                u32::from(rgba[off + 1].saturating_sub(rgba[off]))
+            })
+            .sum();
+        assert!(
+            (3400..=3850).contains(&sum_green_excess),
+            "unexpected pressed X ring green excess: {sum_green_excess}"
+        );
 
         let out =
             std::env::temp_dir().join(format!("supernova-hud-test-{}.ppm", std::process::id()));
@@ -747,6 +779,15 @@ mod tests {
             shared,
             BUTTON_ANCHORS.len(),
             "every BUTTON_ANCHORS id must have a matching HUD_ANCHORS entry"
+        );
+    }
+
+    #[test]
+    fn actuation_emerald_matches_theme_token() {
+        let theme = include_str!("../ui/theme.slint");
+        assert_eq!(
+            crate::render::parse_theme_hex_color(theme, "actuation-emerald"),
+            ACTUATION_EMERALD_RGB
         );
     }
 }

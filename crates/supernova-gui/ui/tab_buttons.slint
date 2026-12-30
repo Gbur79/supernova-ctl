@@ -61,7 +61,7 @@ component RailCard inherits Rectangle {
 
     border-radius: 6px;
     border-width: root.pressed ? 2px : (root.selected ? 1.5px : 1px);
-    border-color: root.pressed ? #22E58A :
+    border-color: root.pressed ? Theme.actuation-emerald :
                   root.selected ? #FFFFFF :
                   root.kind == 2 ? Theme.purple.with-alpha(0.75) :
                   root.kind == 1 ? Theme.amber.with-alpha(0.75) :
@@ -95,10 +95,10 @@ component RailCard inherits Rectangle {
                 text: root.pressed ? "ON" : (root.selected ? "EDIT" : root.status);
                 font-size: 11px;
                 font-family: Theme.font-mono;
-                color: root.pressed ? #22E58A :
+                color: root.pressed ? Theme.actuation-emerald :
                        root.selected ? #FFFFFF :
-                       root.kind == 2 ? #D8B4FE :
-                       root.kind == 1 ? #FCD34D : Theme.text-muted;
+                       root.kind == 2 ? Theme.purple-accent :
+                       root.kind == 1 ? Theme.amber-accent : Theme.text-muted;
                 vertical-alignment: center;
             }
         }
@@ -127,7 +127,7 @@ component MiniChip inherits Rectangle {
                   root.kind == 2 ? Theme.purple :
                   root.kind == 1 ? Theme.amber :
                   ta.has-hover ? Theme.accent : Theme.border;
-    background: root.pressed ? #22C55E :
+    background: root.pressed ? Theme.green :
                 root.selected ? #26364D :
                 root.kind == 2 ? Theme.purple-soft :
                 root.kind == 1 ? Theme.amber-soft :
@@ -252,10 +252,10 @@ export component TabButtons inherits HorizontalLayout {
                 color: Theme.text-primary;
                 vertical-alignment: center;
             }
-            VerticalLayout { alignment: center; StatusPill { text: "Green: Pressed"; fg: #86EFAC; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.7); } }
+            VerticalLayout { alignment: center; StatusPill { text: "Green: Pressed"; fg: Theme.green-accent; bg: Theme.green-soft; border-col: Theme.green.with-alpha(0.7); } }
             VerticalLayout { alignment: center; StatusPill { text: "White: Selected"; fg: #FFFFFF; bg: #FFFFFF1A; border-col: #E6EDF3AA; } }
-            VerticalLayout { alignment: center; StatusPill { text: "Purple: Macro"; fg: #D8B4FE; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
-            VerticalLayout { alignment: center; StatusPill { text: "Amber: Remap"; fg: #FCD34D; bg: Theme.amber-soft; border-col: Theme.amber.with-alpha(0.5); } }
+            VerticalLayout { alignment: center; StatusPill { text: "Purple: Macro"; fg: Theme.purple-accent; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
+            VerticalLayout { alignment: center; StatusPill { text: "Amber: Remap"; fg: Theme.amber-accent; bg: Theme.amber-soft; border-col: Theme.amber.with-alpha(0.5); } }
             Rectangle { horizontal-stretch: 1; background: transparent; }
             VerticalLayout {
                 alignment: center;
@@ -322,7 +322,7 @@ export component TabButtons inherits HorizontalLayout {
                                     x: 0; y: 0;
                                     height: parent.height;
                                     width: parent.width * clamp(root.lt-norm, 0.0, 1.0);
-                                    background: #22E58A;
+                                    background: Theme.actuation-emerald;
                                 }
                             }
                         }
@@ -506,7 +506,7 @@ export component TabButtons inherits HorizontalLayout {
                                     y: 0;
                                     height: parent.height;
                                     width: parent.width * clamp(root.rt-norm, 0.0, 1.0);
-                                    background: #22E58A;
+                                    background: Theme.actuation-emerald;
                                 }
                             }
                         }
@@ -926,7 +926,7 @@ export component TabButtons inherits HorizontalLayout {
                         }
                         VerticalLayout { alignment: center; SegmentButton { text: "L4 (0x24)"; selected: root.macro-slot-key == 36; btn-height: 24px; clicked => { root.macro-slot-changed(36); } } }
                         VerticalLayout { alignment: center; SegmentButton { text: "R4 (0x25)"; selected: root.macro-slot-key == 37; btn-height: 24px; clicked => { root.macro-slot-changed(37); } } }
-                        VerticalLayout { alignment: center; StatusPill { text: "0x01/0x01–02"; fg: #D8B4FE; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
+                        VerticalLayout { alignment: center; StatusPill { text: "0x01/0x01–02"; fg: Theme.purple-accent; bg: Theme.purple-soft; border-col: Theme.purple.with-alpha(0.5); } }
                     }
 
                     HorizontalLayout {
@@ -942,7 +942,7 @@ export component TabButtons inherits HorizontalLayout {
                             VerticalLayout { alignment: center; SegmentButton { text: "Hold"; selected: root.macro-trigger == 2; btn-height: 24px; clicked => { root.macro-trigger-changed(2); } } }
                             VerticalLayout { alignment: center; SegmentButton { text: "Loop"; selected: root.macro-trigger == 3; btn-height: 24px; clicked => { root.macro-trigger-changed(3); } } }
                         }
-                        Text { width: Theme.row-value-w; text: root.macro-steps.length + "/32"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: #D8B4FE; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: Theme.row-value-w; text: root.macro-steps.length + "/32"; font-size: Theme.fs-meta; font-family: Theme.font-mono; color: Theme.purple-accent; horizontal-alignment: right; vertical-alignment: center; }
                     }
 
                     HorizontalLayout {
